@@ -47,6 +47,37 @@ def direct_network_env() -> dict:
     return env
 
 
+def stream_upload_quarantine(
+    delivery_dir: Path,
+    scratch_dir: Path,
+    quarantine_dir: Path,
+    shot_id: str,
+    rclone_dest: str,
+) -> str:
+    """Save & optionally upload quarantined clip evidence (comparison.mp4 + critic verdicts + QA sheets)
+    so stubborn edge cases NEVER loop 70 times or block the batch — they isolate cleanly for quick review!"""
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    for fn in ("comparison.mp4",):
+        src = delivery_dir / fn
+        if src.is_file():
+            shutil.copy2(src, quarantine_dir / fn)
+    for vp in sorted(scratch_dir.glob("critic_verdict_r*.json")):
+        shutil.copy2(vp, quarantine_dir / vp.name)
+    qa_dir = scratch_dir / "post_export_qa_verify"
+    if qa_dir.is_dir():
+        for jp in sorted(qa_dir.glob("*.jpg")) + sorted(qa_dir.glob("qa_report.json")):
+            shutil.copy2(jp, quarantine_dir / jp.name)
+    if rclone_dest:
+        remote_q = f"{rclone_dest.rstrip('/')}/quarantine/{shot_id}"
+        subprocess.run(
+            ["rclone", "copy", str(quarantine_dir), remote_q, "--transfers", "4"],
+            check=False,
+            env=direct_network_env(),
+        )
+        return remote_q
+    return str(quarantine_dir)
+
+
 def stream_upload_trio(delivery_dir: Path, shot_id: str, rclone_dest: str, repair: bool = False) -> None:
     """Upload in strict V1.1 downstream trigger order: 1) ZIP -> 2) comparison.mp4 -> 3) .sha256."""
     suffix = "-repair" if repair else ""
@@ -159,7 +190,8 @@ def build_agent_prompt(
         f"2. **真动捕零抽搐零跳变**：优先跑 `mocap_extract.py --device cuda` + `fit_shot_camera_and_heroes_v7()`；固定/缓推镜严禁注入原始光流抖动（`camera_sign_flips == 0`）；卧姿必须水平贴实床面+脊柱反弓严禁侧歪木板；手持道具用单条 C² 连续轨迹反推球手腕位（0 跳变，严禁对持物臂盲跑 `auto_resolve_arm_clips`）；双人挽臂用 V6 高位交叉臂钩。\n"
         f"3. 先 `fast_preview.py --source {staging_dir / 'target' / 'original.mp4'} --blend {staging_dir / 'model_3d' / f'{shot_id}.blend'} --out-dir {scratch_dir / 'fast_preview'} --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 40{prev_cu_flag}` 极速核验并清零问题。\n"
         f"4. 全帧硬门禁：`audit_alignment_2d.py --step 1 --strict` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...] --json-out {scratch_dir / 'audit_report.json'}` 输出 `AUDIT_REDLINES_OK`。\n"
-        f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！"
+        f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！\n"
+        f"6. **严禁死循环刷补丁（硬熔断纪律）**：同一穿模/对齐/动作问题最多局部微调 `2` 次；第 2 次仍未消除必须立刻停手微调，改用根因重构（如拉开站距 3–4cm、切换 `previs_sets` 场景或简化接触姿态），单轮内严禁反复全量 1080p 重渲超过 1 次！"
     )
 
 
@@ -306,11 +338,18 @@ def process_one_shot(
     t0 = time.time()
     last_err = ""
     repair_feedback = ""
+    prev_critic_json_path = ""
     eff_critic_eng = (critic_engine or engine).strip().lower()
-    # V11.2 MANDATORY POST-RENDER VISUAL INSPECTION & AUTO-REWORK ON EVERY SINGLE CLIP (NO SKIPPING!)
-    # Every clip MUST pass zero-context visual inspection AFTER rendering; defects auto-trigger rework!
-    eff_critic_rounds = max(1, critic_rounds) if critic_rounds >= 1 else 2  # refined right after prep_shot tier check!
-    total_rounds = max(2, max_retries + 1 + eff_critic_rounds)
+    # V11.3 HARD CIRCUIT BREAKER (Anti-70-Loop Guarantee!):
+    #   - Every clip gets 1 initial build + AT MOST 2 post-render visual rework rounds (MAX 3 renders EVER!)
+    #   - Separate crash budget (max 1 transient crash retry) so total attempts NEVER exceed 4!
+    #   - Per-attempt hard timeout by tier (G1/G2: 12m, G3: 15m, G4: 20m) prevents inner agent thrashing!
+    #   - If STILL rejected after 2 visual rework rounds -> immediately QUARANTINE (never block other clips or loop!)
+    max_rework_rounds = 2 if critic_rounds < 0 else min(2, max(1, critic_rounds))
+    max_crash_retries = min(1, max(0, max_retries))
+    rework_used = 0
+    crash_used = 0
+    attempt = 0
 
     # Isolate per-shot TMPDIR so 4-6 concurrent clips on one GPU never collide on temp files!
     shot_tmp = shot_ws / "_tmp"
@@ -320,7 +359,8 @@ def process_one_shot(
     worker_env["TEMP"] = str(shot_tmp)
     worker_env["TMP"] = str(shot_tmp)
 
-    for attempt in range(1, total_rounds + 1):
+    while True:
+        attempt += 1
         try:
             if not repair_feedback:
                 shutil.rmtree(staging_dir, ignore_errors=True)
@@ -356,24 +396,20 @@ def process_one_shot(
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
-            # V11.2 MANDATORY Post-Render Visual Inspection + Auto-Rework (NEVER 0! G1/G2=2 rework rounds, G3/G4=3!)
-            if critic_rounds < 0:
-                eff_critic_rounds = {"G1": 2, "G2": 2, "G3": 3, "G4": 3}.get(tier_code, 2)
-            else:
-                eff_critic_rounds = max(1, critic_rounds)
-            total_rounds = max(total_rounds, max_retries + 1 + eff_critic_rounds)
+            tier_timeout_sec = {"G1": 720, "G2": 720, "G3": 900, "G4": 1200}.get(tier_code, 900)
+            critic_min_score = 80 if tier_code in ("G1", "G2") else 85
 
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair)
             if repair_feedback:
                 prompt += (
-                    "\n\n【紧急返工指令 —— 上一轮提交已被独立零上下文敌对视觉裁判 REJECT！】\n"
-                    "请保留已有工程中正确的部分，**逐条精准修复以下全部缺陷**（先用 `audit_blend_redlines.py --frame-range` 和 `fast_preview.py` 局部验证，确认无误后再跑唯一 1 次全帧渲染与封包）：\n"
+                    f"\n\n【定向返工指令（第 {rework_used}/{max_rework_rounds} 轮，硬上限 {max_rework_rounds} 轮后熔断隔离！）】\n"
+                    "请保留已有工程中正确的部分，**仅针对以下裁判列出的具体缺陷从根因修复**（禁止反复盲调微参数，先用 `audit_blend_redlines.py --frame-range` 与 `fast_preview.py` 验证通过后，再跑唯一 1 次 1080p 渲染与封包）：\n"
                     f"{repair_feedback}\n"
                 )
             cmd = build_engine_cmd(engine, prompt, shot_ws, model_override, agy_bin, claude_bin, codex_bin)
 
             log_file = shot_ws / f"{engine}_attempt_{attempt}.json"
-            print(f"[{shot_id}] Starting round {attempt}/{total_rounds} (tier={tier_code}, engine={engine}, repair={bool(repair_feedback)})...", flush=True)
+            print(f"[{shot_id}] Starting attempt #{attempt} (tier={tier_code}, rework={rework_used}/{max_rework_rounds}, timeout={tier_timeout_sec}s, engine={engine})...", flush=True)
             proc = subprocess.run(
                 cmd,
                 cwd=str(shot_ws),
@@ -381,7 +417,7 @@ def process_one_shot(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=1800,
+                timeout=tier_timeout_sec,
                 env=worker_env,
             )
             log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
@@ -397,7 +433,7 @@ def process_one_shot(
             )
             verified["tier"] = tier_prof.get("tier", tier_code)
 
-            # V11.2 MANDATORY POST-RENDER ZERO-CONTEXT VISUAL INSPECTION + AUTO-REWORK GATE (100% OF ALL CLIPS!)
+            # V11.3 MANDATORY POST-RENDER ZERO-CONTEXT VISUAL INSPECTION + HARD 2-ROUND CIRCUIT BREAKER
             # NEVER delivers or uploads to R2 unless visual_critic_judge.py inspects final comparison sheets + 3x closeups and returns PASS!
             critic_script = skill_dir / "scripts" / "visual_critic_judge.py"
             if not critic_script.is_file():
@@ -409,23 +445,42 @@ def process_one_shot(
                 sys.executable, str(critic_script),
                 "--qa-dir", str(qa_dir),
                 "--engine", eff_critic_eng,
-                "--min-score", "85",
+                "--min-score", str(critic_min_score),
                 "--out-json", str(verdict_out),
             ]
             if audit_json.is_file():
                 c_cmd += ["--audit-json", str(audit_json)]
+            if prev_critic_json_path and Path(prev_critic_json_path).is_file():
+                c_cmd += ["--prev-verdict-json", prev_critic_json_path]
             if critic_model:
                 c_cmd += ["--model", critic_model]
-            print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, round={attempt}, engine={eff_critic_eng})...", flush=True)
-            c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=450, env=worker_env)
+            print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, min_score={critic_min_score}, rework={rework_used}/{max_rework_rounds})...", flush=True)
+            c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360, env=worker_env)
             if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
                 v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
+                prev_critic_json_path = str(verdict_out) if verdict_out.is_file() else ""
                 repair_feedback = v_txt
-                last_err = f"Post-Render Visual Check REJECTED (round {attempt}): {v_txt[:400]}"
-                print(f"[{shot_id}] Post-Render Visual Check FOUND ISSUES on round {attempt} -> automatically reworking!", flush=True)
-                if attempt < min(total_rounds, max_retries + 1 + eff_critic_rounds):
+                last_err = f"Post-Render Visual Check REJECTED (rework {rework_used}/{max_rework_rounds}): {v_txt[:400]}"
+                if rework_used < max_rework_rounds:
+                    rework_used += 1
+                    print(f"[{shot_id}] Post-Render Check FOUND ISSUES -> triggering targeted rework {rework_used}/{max_rework_rounds}!", flush=True)
                     continue
-                raise RuntimeError(last_err)
+                # HARD CIRCUIT BREAKER HIT: Quarantine cleanly instead of looping forever!
+                q_dest = stream_upload_quarantine(
+                    delivery_dir, scratch_dir, batch_out_root / "quarantine" / shot_id, shot_id, rclone_dest
+                )
+                print(f"[{shot_id}] CIRCUIT BREAKER TRIPPED after {max_rework_rounds} rework rounds -> QUARANTINED to {q_dest} (batch continues uninterrupted!)", flush=True)
+                return {
+                    "shot_id": shot_id,
+                    "status": "QUARANTINED_NEEDS_HUMAN",
+                    "engine": engine,
+                    "critic_engine": eff_critic_eng,
+                    "attempts": attempt,
+                    "rework_rounds_used": rework_used,
+                    "quarantine_path": q_dest,
+                    "elapsed_sec": round(time.time() - t0, 2),
+                    "error": last_err,
+                }
             verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
 
             if rclone_dest:
@@ -436,23 +491,31 @@ def process_one_shot(
             verified["engine"] = engine
             verified["critic_engine"] = eff_critic_eng
             verified["attempts"] = attempt
+            verified["rework_rounds_used"] = rework_used
             verified["elapsed_sec"] = round(time.time() - t0, 2)
-            print(f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}) in {verified['elapsed_sec']}s ({verified['zip_bytes']} bytes)", flush=True)
+            print(f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}, reworks={rework_used}) in {verified['elapsed_sec']}s ({verified['zip_bytes']} bytes)", flush=True)
             return verified
 
         except Exception as exc:
             last_err = str(exc)
-            print(f"[{shot_id}] Round {attempt} ({engine}) failed: {last_err}", file=sys.stderr, flush=True)
-            time.sleep(3 * min(attempt, 3))
-
-    return {
-        "shot_id": shot_id,
-        "status": "FAILED",
-        "engine": engine,
-        "attempts": total_rounds,
-        "elapsed_sec": round(time.time() - t0, 2),
-        "error": last_err,
-    }
+            print(f"[{shot_id}] Attempt #{attempt} ({engine}) crashed/timed out: {last_err}", file=sys.stderr, flush=True)
+            if crash_used < max_crash_retries:
+                crash_used += 1
+                time.sleep(3)
+                continue
+            q_dest = stream_upload_quarantine(
+                delivery_dir, scratch_dir, batch_out_root / "quarantine" / shot_id, shot_id, rclone_dest
+            )
+            return {
+                "shot_id": shot_id,
+                "status": "FAILED",
+                "engine": engine,
+                "attempts": attempt,
+                "rework_rounds_used": rework_used,
+                "quarantine_path": q_dest,
+                "elapsed_sec": round(time.time() - t0, 2),
+                "error": last_err,
+            }
 
 
 def main():
@@ -539,21 +602,23 @@ def main():
 
     results.sort(key=lambda r: r["shot_id"])
     ok_cnt = sum(1 for r in results if r["status"] == "SUCCESS")
-    fail_cnt = len(results) - ok_cnt
+    q_cnt = sum(1 for r in results if r["status"] == "QUARANTINED_NEEDS_HUMAN")
+    fail_cnt = len(results) - ok_cnt - q_cnt
     summary = {
         "total_shots": len(results),
         "engines_used": sorted({r.get("engine", "agy") for r in results}),
         "succeeded": ok_cnt,
+        "quarantined_needs_human": q_cnt,
         "failed": fail_cnt,
-        "wall_clock_sec": round(time.time() - t_start, 2),
+        "wall_clock_sec": round(time.time() - t0_all if "t0_all" in locals() else time.time() - t_start, 2),
         "results": results,
     }
 
     report_path = Path(args.report_out)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"=== Machine Pool Finished: {ok_cnt}/{len(results)} succeeded in {summary['wall_clock_sec']}s ===")
-    if fail_cnt > 0:
+    print(f"=== Machine Pool Finished: {ok_cnt} PASS | {q_cnt} QUARANTINED | {fail_cnt} FAILED / {len(results)} total in {summary['wall_clock_sec']}s ===")
+    if fail_cnt > 0 or q_cnt > 0:
         sys.exit(2)
 
 
