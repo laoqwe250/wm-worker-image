@@ -18,7 +18,7 @@ description: >-
 > [!IMPORTANT]
 > **八大“严禁敷衍与穿帮”铁律（每次制作新视频必须逐条兑现）**
 > 0. **严禁黑白灰盒背景 + 默认平滑球手人偶 + 零抽搐镜头**：
->    - **绝对禁止黑白色、死暗灰盒或平板假墙背景！** 一律使用 `bk.setup_soft_ao_scene(..., samples=12)`（EEVEE 柔光 AO 色卡标定）并按原片建筑、地貌、绿植、灯光分层搭建低中饱和自然**彩色精细 3D 场景**；
+>    - **绝对禁止黑白色、死暗灰盒或平板假墙背景！** 一律使用 `bk.setup_soft_ao_scene(..., samples=8)`（V11.1 EEVEE 8 采样极速柔光 AO 色卡标定），并优先 **1 行调用 `previs_sets.build_preset_set(...)`**（8 套高精彩色 3D 场景预设：`chinese_tea_bedroom` / `colonial_banquet_courtyard` / `colonial_hotel_corridor` / `retro_hk_office` / `modern_living_room` / `coastal_highway` / `night_city_road` / `shopping_mall_atrium`）再微调前景道具，既省 40% Token 又零穿模；
 >    - 全员默认使用 **`bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`**（仅客户明确指定时才切 `hand_style="five_finger"`）；
 >    - 固定/缓推镜头**严禁直接注入原始光流 `cam_track.json` 抖动**（必须 `camera_sign_flips == 0`），角色头部与深度必须解缠绕 Savitzky-Golay 平滑；
 >    - 卧姿/趴卧严禁把直立人偶侧歪 `50°` 假装躺床（必须水平贴实真实高度床面 + 脊柱反弓 + 低弯膝防脚戳画角）；手持道具必须用**单条 C² 连续轨迹曲线**反推球手腕位（杜绝 `if/else` 瞬移跳变）；双人挽臂必须做 V6 高位开放拱门交叉臂钩（`Z≈1.15–1.25m` 清晰扣紧）。

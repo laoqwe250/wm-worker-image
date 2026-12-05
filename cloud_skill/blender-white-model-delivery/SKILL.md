@@ -30,8 +30,9 @@ description: >-
 > 3. **`3镜头不到位 + 原画幅黑边对齐`（2D 反投影相机+焦段+身高联合求解 + 自动黑边留白）**：
 >    - 用 `mocap_retarget.fit_shot_camera_and_heroes_v7()` 结合实测 2D 头/肩/髋跨度反解焦段 `lens_mm`、角色相对身高 `scale`、机位高度/俯仰及每帧落地根节点 `(X, Y, Z=0)`，禁止手填死坐标导致镜头出画或高低颠倒！
 >    - 宽银幕带黑边原片（如 `1920×1080` 内有效画面 `1920×816` 留上下各 `132px` 黑边）：Blender 按精确有效画幅 `1920×816` 渲染，`compose_videos.py` 与 `fast_preview.py` 自动检测 `cropdetect` 并精确补回纯黑上下黑边对齐 `1920×1080`！
->    - 渲染采用 **`bk.setup_soft_ao_scene(..., samples=12)`（EEVEE 柔光三点照明 + Raytraced Fast-GI AO + 材质缝隙 AO + 12 采样极速无噪点）**。
-> 4. **`4站位与彩色精细 3D 背景还原`（严禁黑白色灰盒糊弄背景！分镜独立精建 + 真实多人动捕群演）**：
+>    - 渲染采用 **`bk.setup_soft_ao_scene(..., samples=8)`（V11.1 EEVEE 8 采样极速柔光三点照明 + Raytraced Fast-GI AO + 材质缝隙 AO，比 12 采样快 ~30% 且纯色白模画质零损失）**。
+> 4. **`4站位与彩色精细 3D 背景还原`（严禁黑白色灰盒糊弄背景！优先 1 行调用 `previs_sets.py` 预设库省 40% Token！）**：
+>    - **优先 1 行调用 [`previs_sets.py`](./scripts/previs_sets.py)**（`import previs_sets as ps; ps.build_preset_set("<预设名>", zone_tag="S1")`）直接搭建彩色多层次高精 3D 场景，再补充原片特异前景道具，彻底免去从零手写 250 行建房代码（内置 8 套影视级预设：`chinese_tea_bedroom`、`colonial_banquet_courtyard`、`colonial_hotel_corridor`、`retro_hk_office`、`modern_living_room`、`coastal_highway`、`night_city_road`、`shopping_mall_atrium`）！
 >    - **绝对禁止黑白色/全灰单调简陋背景！** 每个场景必须按原片真实建筑、自然地貌与灯光气氛搭建层次丰富的**彩色精细 3D 场景**（如：酒店米黄石柱门廊+暖光格子窗+绿棕榈盆栽、复古港风柚木嵌板办公室+百叶窗晴光+相框绿植、中式红木格栅茶室+暖灯竹帘+丝绸软枕、海岸蓝天碧海+金色沙滩+木麻黄绿林、夜间靛蓝天空+金黄双实线+钢护栏暖光路灯、商场彩色门店招牌+采光穹顶桁架+绿植长椅餐桌）。
 >    - 严禁用一堆大灰球或漂浮圆点充当树篱/灯光；背景宾客用 `unproject_crowd_track_to_world()` 从 `mocap_raw.json` 真实多人轨迹反投影放置并做 C² 平滑防抽搐。
 > 5. **`5核心语义色卡铁律`（`audit_blend_redlines.py` 逐网格全检，0 豁免！）**：

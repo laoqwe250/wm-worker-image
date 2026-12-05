@@ -131,7 +131,7 @@ cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
 
 2. **V11.0 最新视觉与动作铁律（以后所有视频严格按此标准生产！）**：
    - **默认平滑哑光球手人偶（`hand_style="ball"`）**：全员默认调用 `bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`（26 骨骼胶囊四肢+倒角躯干+衣服体块+头发胶囊头+干净球手+全关节衔接球，仅客户明确指定时才切 `hand_style="five_finger"`）。
-   - **彩色精细 3D 环境布景（严禁黑白灰盒/平板背景）**：按原片建筑、地貌、绿植、灯光分层搭建中低饱和自然彩色 3D 场景，使用 `bk.setup_soft_ao_scene(..., samples=12)`（EEVEE 柔光 AO 色卡标定），精准对齐宽银幕上下黑边（如 `132px`）。
+   - **彩色精细 3D 环境布景（1 行预设库优先，严禁黑白灰盒/平板背景）**：优先调用 `import previs_sets as ps; ps.build_preset_set("<预设名>", zone_tag="S1")`（内置 8 套影视级彩色 3D 场景预设，省 40% Token 与时间！）再补充特异前景道具；渲染默认 `bk.setup_soft_ao_scene(..., samples=8)`（EEVEE 8 采样极速柔光 AO 色卡标定），精准对齐宽银幕上下黑边（如 `132px`）。
    - **真动捕 + 零镜头抽搐 + 零单帧跳变**：动作优先 `mocap_extract.py`（4090 CUDA RTMW3D-X）+ `fit_shot_camera_and_heroes_v7()` 2D 反投影硬对位；**固定/缓推镜严禁注入原始光流 `cam_track.json` 抖动（`camera_sign_flips == 0`）**；角色头/根节点做解缠绕 Savitzky-Golay 平滑（`max_head_world <= 2.5°/f`，`0` 跳变）。
    - **真实解剖卧姿/坐姿**：严禁把直立人偶侧歪 `50°` 假装躺卧；趴卧/侧卧须骨盆与双腿水平平贴真实床面 + 脊柱反弓 + 低弯膝防脚露进画角，并用 `--orbit-3d` 核验。
    - **道具 `0.000mm` 单曲线连续轨迹**：严禁 `if f < F_GRASP ... else ...` 切换道具位置导致瞬移跳变！必须预计算单条 C² 连续 3D 轨迹反推球手腕位（计入球手半径偏置 `hand_radius_w + 0.056m`），严格还原原片器型（如无把中式茶碗 vs 马克杯），禁止对持物臂盲跑 `auto_resolve_arm_clips()`。

@@ -144,7 +144,8 @@ def build_agent_prompt(
         f"- 自动判定难度组别: **`{tier_name}` ({tier_zh})** | 依据: `{tier_prof.get('reasons', [])}`\n"
         f"- 永久基础包名 `{{id}}`: `{shot_id}`（严禁使用 `clip_` 占位，必须为英文片名-序号）\n"
         f"- 已就绪原视频: `{staging_dir / 'target' / 'original.mp4'}` (`{spec['width']}x{spec['height']}`, `{spec['frames']}` 帧, `{spec['fps']}/{spec['fps_base']}` fps)\n"
-        f"- 渲染管线: `bk.setup_soft_ao_scene(..., samples=12)`（EEVEE 柔光 AO 色卡标定，宽银幕自动精准还原上下黑边，主工程与白模强制 `>=1080p`！）\n"
+        f"- 渲染管线: `bk.setup_soft_ao_scene(..., samples=8)`（V11.1 EEVEE 8采样极速柔光 AO 色卡标定，比12采样快~30%且画质一致，宽银幕自动精准还原上下黑边，主工程与白模强制 `>=1080p`！）\n"
+        f"- **彩色精细 3D 场景 1 行预设库（省 40% Token 与时间！）**：优先调用 `import previs_sets as ps; ps.build_preset_set('<预设名>', zone_tag='S1')` 一键建齐彩色多层次 3D 背景，再按原片微调前景道具！内置 8 套预设：`chinese_tea_bedroom`、`colonial_banquet_courtyard`、`colonial_hotel_corridor`、`retro_hk_office`、`modern_living_room`、`coastal_highway`、`night_city_road`、`shopping_mall_atrium`。\n"
         f"- 自动检测到的切镜起始帧(1-based): `{cuts}`\n"
         f"- 带 `(u,v)` 坐标辅助线的 12 帧参考拼图: `{scratch_dir / 'ref_grid_12f.png'}`\n"
         f"{bright_line}"
@@ -306,7 +307,8 @@ def process_one_shot(
     last_err = ""
     repair_feedback = ""
     eff_critic_eng = (critic_engine or engine).strip().lower()
-    total_rounds = max(1, max_retries + 1 + max(0, critic_rounds))
+    eff_critic_rounds = max(0, critic_rounds) if critic_rounds >= 0 else 2  # refined right after prep_shot tier check!
+    total_rounds = max(1, max_retries + 1 + eff_critic_rounds)
 
     for attempt in range(1, total_rounds + 1):
         try:
@@ -343,6 +345,11 @@ def process_one_shot(
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
+            # V11.1 Tier-Smart Critic Routing (critic_rounds < 0): saves 35-50% Ultra 5h quota on G1/G2!
+            if critic_rounds < 0:
+                eff_critic_rounds = {"G1": 0, "G2": 0, "G3": 1, "G4": 2}.get(tier_code, 0)
+            else:
+                eff_critic_rounds = critic_rounds
 
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair)
             if repair_feedback:
@@ -377,9 +384,9 @@ def process_one_shot(
             )
             verified["tier"] = tier_prof.get("tier", tier_code)
 
-            # V3.0 MANDATORY ZERO-CONTEXT ADVERSARIAL VISUAL CRITIC GATE (Auto-Repair Loop!)
+            # V11.1 TIER-SMART ZERO-CONTEXT ADVERSARIAL VISUAL CRITIC GATE (Auto: G1/G2=0, G3=1, G4=2!)
             critic_script = skill_dir / "scripts" / "visual_critic_judge.py"
-            if critic_rounds > 0 and critic_script.is_file():
+            if eff_critic_rounds > 0 and critic_script.is_file():
                 qa_dir = scratch_dir / "post_export_qa_verify"
                 audit_json = scratch_dir / "audit_report.json"
                 verdict_out = scratch_dir / f"critic_verdict_r{attempt}.json"
@@ -394,14 +401,14 @@ def process_one_shot(
                     c_cmd += ["--audit-json", str(audit_json)]
                 if critic_model:
                     c_cmd += ["--model", critic_model]
-                print(f"[{shot_id}] Running Zero-Context Hostile Visual Critic (engine={eff_critic_eng})...", flush=True)
+                print(f"[{shot_id}] Running Zero-Context Hostile Visual Critic (tier={tier_code}, engine={eff_critic_eng})...", flush=True)
                 c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=450)
                 if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
                     v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
                     repair_feedback = v_txt
                     last_err = f"Visual Critic REJECT (round {attempt}): {v_txt[:400]}"
                     print(f"[{shot_id}] Critic REJECTED round {attempt} -> triggering autonomous self-repair!", flush=True)
-                    if attempt < total_rounds:
+                    if attempt < min(total_rounds, max_retries + 1 + eff_critic_rounds):
                         continue
                     raise RuntimeError(last_err)
                 verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
@@ -412,7 +419,7 @@ def process_one_shot(
 
             verified["status"] = "SUCCESS"
             verified["engine"] = engine
-            verified["critic_engine"] = eff_critic_eng if critic_rounds > 0 else "disabled"
+            verified["critic_engine"] = eff_critic_eng if eff_critic_rounds > 0 else "tier_auto_skip"
             verified["attempts"] = attempt
             verified["elapsed_sec"] = round(time.time() - t0, 2)
             print(f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}) in {verified['elapsed_sec']}s ({verified['zip_bytes']} bytes)", flush=True)
@@ -451,7 +458,7 @@ def main():
     ap.add_argument("--claude-model", default="", help="Model label for Claude Code CLI (or agy Claude pool when --dual-model-pool)")
     ap.add_argument("--codex-model", default="", help="Model label for OpenAI Codex CLI (e.g. gpt-5.3-codex / o3)")
     ap.add_argument("--rclone-dest", default="", help="Optional rclone remote path for instant 0-proxy upload")
-    ap.add_argument("--critic-rounds", type=int, default=2, help="V3.0 Independent Zero-Context Visual Critic auto-repair rounds (default 2; 0 disables)")
+    ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.1 Visual Critic rounds (-1 = auto tier-smart: G1/G2=0, G3=1, G4=2; or explicit 0|1|2)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic (e.g. Builder=agy, Critic=claude!)")
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")

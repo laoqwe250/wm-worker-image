@@ -279,7 +279,7 @@ def setup_soft_ao_scene(
     style="indoor_soft_ao",
     bg_color=None,
     exposure=0.0,
-    samples=12,
+    samples=8,
     ao_distance=0.65,
     motion_blur=False,
 ):
