@@ -1,0 +1,19 @@
+# Secrets & private OAuth / API configs — NEVER commit!
+cluster_config.json
+persisted_slots/
+tools/
+batch_deliveries/
+.venv/
+rclone.conf
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.mp4
+*.zip
+*.rar
+*.blend
+*.tar.gz
+accounts_*.csv
+adspower_bulk_import*.csv
+!fingerprint_browser/accounts_template.csv

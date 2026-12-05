@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# init_worker_slot.sh
+# Per-Machine Anti-Ban Isolation, Static ISP Proxy & Persistent Auth Slot Mounter
+#
+# Enforces the strict 4-way binding from Turns 17-20:
+#   1 Cloud Machine == 1 Slot (slot_01 / slot_02) == 1 Dedicated US Static ISP IP == 1 Account
+#
+# Key guarantees:
+#   - Locks hostname (`wm-slot-01`) so CLI token encryption salt never changes after Terminate.
+#   - Symlinks BOTH `/root/.gemini` and `/root/.local/share/keyrings` to persistent volume
+#     (`/workspace` on RunPod or `/root/autodl-fs` on AutoDL) so daily restarts need ZERO re-login.
+#   - Injects proxy ONLY into `/usr/local/bin/agy-worker` (never globally!), keeping video/R2
+#     uploads & downloads on 0-MB direct gigabit bandwidth.
+#   - Supports direct Static ISP Proxy (RunPod US) AND Chain Proxy (AutoDL China -> Transit -> Static ISP).
+# ==============================================================================
+set -euo pipefail
+
+SLOT=""
+PERSIST_ROOT=""
+STATIC_PROXY=""
+TRANSIT_PROXY=""
+GEMINI_KEY=""
+ANTHROPIC_KEY=""
+ANTHROPIC_BASE_URL=""
+OPENAI_KEY=""
+OPENAI_BASE_URL=""
+SKILL_SRC="/opt/wm_cluster/cloud_skill/blender-white-model-delivery"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --slot)               SLOT="$2"; shift 2 ;;
+    --persist-root)       PERSIST_ROOT="$2"; shift 2 ;;
+    --static-proxy)       STATIC_PROXY="$2"; shift 2 ;;
+    --transit-proxy)      TRANSIT_PROXY="$2"; shift 2 ;;
+    --api-key)            GEMINI_KEY="$2"; shift 2 ;;
+    --anthropic-api-key)  ANTHROPIC_KEY="$2"; shift 2 ;;
+    --anthropic-base-url) ANTHROPIC_BASE_URL="$2"; shift 2 ;;
+    --openai-api-key)     OPENAI_KEY="$2"; shift 2 ;;
+    --openai-base-url)    OPENAI_BASE_URL="$2"; shift 2 ;;
+    --skill-src)          SKILL_SRC="$2"; shift 2 ;;
+    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [[ -z "$SLOT" ]]; then
+  echo "ERROR: --slot (e.g. slot_01 or slot_02) is required." >&2
+  exit 1
+fi
+
+# Auto-detect persistent volume if not explicitly passed
+if [[ -z "$PERSIST_ROOT" ]]; then
+  if [[ -d "/workspace" ]]; then
+    PERSIST_ROOT="/workspace/wm_cluster"
+  elif [[ -d "/root/autodl-fs" ]]; then
+    PERSIST_ROOT="/root/autodl-fs/wm_cluster"
+  else
+    PERSIST_ROOT="/data/wm_cluster"
+  fi
+fi
+
+FIXED_HOSTNAME="wm-${SLOT//_/-}"
+echo "=== [1/5] Locking deterministic hostname -> ${FIXED_HOSTNAME} ==="
+hostname "$FIXED_HOSTNAME" 2>/dev/null || echo "WARN: Container lacks CAP_SYS_ADMIN for hostname; exporting HOSTNAME=${FIXED_HOSTNAME}"
+export HOSTNAME="$FIXED_HOSTNAME"
+
+SLOT_DIR="${PERSIST_ROOT}/slots/${SLOT}"
+mkdir -p "${SLOT_DIR}/dot_gemini/antigravity-cli" \
+         "${SLOT_DIR}/dot_gemini/config/skills" \
+         "${SLOT_DIR}/dot_claude" \
+         "${SLOT_DIR}/dot_codex" \
+         "${SLOT_DIR}/keyrings" \
+         "/root/.local/share" \
+         "/data/workspaces"
+
+echo "=== [2/5] Mounting persistent auth & keyring directories (agy + claude + codex) -> ${SLOT_DIR} ==="
+if [[ -e /root/.gemini && ! -L /root/.gemini ]]; then
+  cp -rn /root/.gemini/* "${SLOT_DIR}/dot_gemini/" 2>/dev/null || true
+  rm -rf /root/.gemini
+fi
+ln -sfn "${SLOT_DIR}/dot_gemini" /root/.gemini
+
+if [[ -e /root/.claude && ! -L /root/.claude ]]; then
+  cp -rn /root/.claude/* "${SLOT_DIR}/dot_claude/" 2>/dev/null || true
+  rm -rf /root/.claude
+fi
+ln -sfn "${SLOT_DIR}/dot_claude" /root/.claude
+if [[ -e /root/.claude.json && ! -L /root/.claude.json ]]; then
+  cp -n /root/.claude.json "${SLOT_DIR}/dot_claude/claude.json" 2>/dev/null || true
+  rm -f /root/.claude.json
+fi
+[[ -f "${SLOT_DIR}/dot_claude/claude.json" ]] || printf '{}\n' > "${SLOT_DIR}/dot_claude/claude.json"
+ln -sfn "${SLOT_DIR}/dot_claude/claude.json" /root/.claude.json
+
+if [[ -e /root/.codex && ! -L /root/.codex ]]; then
+  cp -rn /root/.codex/* "${SLOT_DIR}/dot_codex/" 2>/dev/null || true
+  rm -rf /root/.codex
+fi
+ln -sfn "${SLOT_DIR}/dot_codex" /root/.codex
+
+if [[ -e /root/.local/share/keyrings && ! -L /root/.local/share/keyrings ]]; then
+  cp -rn /root/.local/share/keyrings/* "${SLOT_DIR}/keyrings/" 2>/dev/null || true
+  rm -rf /root/.local/share/keyrings
+fi
+ln -sfn "${SLOT_DIR}/keyrings" /root/.local/share/keyrings
+
+echo "=== [3/5] Installing V5.3 4-Tier Fast Skills & Shared Global Rules for agy + Claude Code + OpenAI Codex ==="
+SKILL_PARENT_SRC="$(dirname "$SKILL_SRC")"
+if [[ -d "$SKILL_PARENT_SRC" ]]; then
+  for sk in "$SKILL_PARENT_SRC"/*; do
+    if [[ -d "$sk" ]]; then
+      sk_name="$(basename "$sk")"
+      rm -rf "/root/.gemini/config/skills/${sk_name}"
+      cp -r "$sk" "/root/.gemini/config/skills/${sk_name}"
+    fi
+  done
+fi
+# Single-source-of-truth skills symlink into BOTH Claude Code (~/.claude/skills) and OpenAI Codex (~/.codex/skills)!
+rm -rf /root/.claude/skills /root/.codex/skills
+ln -sfn /root/.gemini/config/skills /root/.claude/skills
+ln -sfn /root/.gemini/config/skills /root/.codex/skills
+
+cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
+# 云端 RTX 4090 全自动 Blender 影视级视频白模与防降智永久铁律（V11.0 球手 + 彩色精建场景 + 真动捕零抽搐）
+
+1. **防降智与证据优先铁律（7 套精简必读 Skill，零无关膨胀）**：
+   - 白模生产三件套：`/root/.gemini/config/skills/blender-white-model-delivery/SKILL.md`、`blender-previs-craft/SKILL.md`、`blender-hand-animation/SKILL.md`；
+   - 防降智守卫四件套：`/root/.gemini/config/skills/agy-anti-downgrade/SKILL.md`、`verification-before-completion/SKILL.md`、`systematic-debugging/SKILL.md`、`pua/SKILL.md`；
+   - **严禁未经刚跑通的命令行实证 + `read_file` 目视检查对比图与 3× 特写就宣称“已完成/已修复”！**
+   - **同一几何/动作缺陷连续 2 次参数微调无效必须立即熔断**，退回根因重构几何/轨迹；严禁 `except: pass` 静默吞错；一镜一干净进程，开局定档不中途硬切。
+
+2. **V11.0 最新视觉与动作铁律（以后所有视频严格按此标准生产！）**：
+   - **默认平滑哑光球手人偶（`hand_style="ball"`）**：全员默认调用 `bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`（26 骨骼胶囊四肢+倒角躯干+衣服体块+头发胶囊头+干净球手+全关节衔接球，仅客户明确指定时才切 `hand_style="five_finger"`）。
+   - **彩色精细 3D 环境布景（严禁黑白灰盒/平板背景）**：按原片建筑、地貌、绿植、灯光分层搭建中低饱和自然彩色 3D 场景，使用 `bk.setup_soft_ao_scene(..., samples=12)`（EEVEE 柔光 AO 色卡标定），精准对齐宽银幕上下黑边（如 `132px`）。
+   - **真动捕 + 零镜头抽搐 + 零单帧跳变**：动作优先 `mocap_extract.py`（4090 CUDA RTMW3D-X）+ `fit_shot_camera_and_heroes_v7()` 2D 反投影硬对位；**固定/缓推镜严禁注入原始光流 `cam_track.json` 抖动（`camera_sign_flips == 0`）**；角色头/根节点做解缠绕 Savitzky-Golay 平滑（`max_head_world <= 2.5°/f`，`0` 跳变）。
+   - **真实解剖卧姿/坐姿**：严禁把直立人偶侧歪 `50°` 假装躺卧；趴卧/侧卧须骨盆与双腿水平平贴真实床面 + 脊柱反弓 + 低弯膝防脚露进画角，并用 `--orbit-3d` 核验。
+   - **道具 `0.000mm` 单曲线连续轨迹**：严禁 `if f < F_GRASP ... else ...` 切换道具位置导致瞬移跳变！必须预计算单条 C² 连续 3D 轨迹反推球手腕位（计入球手半径偏置 `hand_radius_w + 0.056m`），严格还原原片器型（如无把中式茶碗 vs 马克杯），禁止对持物臂盲跑 `auto_resolve_arm_clips()`。
+   - **双人挽臂 V6 高位交叉臂钩**：必须做外拱臂弯 + 内臂从腋下穿入并把前臂与球手清晰抬至对方肘窝正前方高位（`Z≈1.15–1.25m`），0 悬空、0 穿模；客户已认可的动作版本只增量保留、严禁推倒退化。
+
+3. **六大审核红线与 V1.1 交付底线（全帧 `step=1 --strict` 零妥协）**：
+   - 0. `audit_alignment_2d.py --strict`（头 `<=3% W`、肩 `<=4%`、腕 `<=5%`、高低零颠倒）；
+   - 1. `audit_blend_redlines.py --step 1 --strict`（全员含群演、道具、家具与单网格自穿 Guard H 均为 `0 CLIP, 0 FLOOR PEN, 0 TWITCH`）；
+   - 2. 完整关节球 + 纯旋转 IK，0 脱节、0 空集合；
+   - 3. `>=1080p`、`W×2H` (`vstack_2h`) 原片在上白模在下对比视频、无损原音频拷贝、精准黑边；
+   - 4. 站位/朝向/遮挡/动静分离与原片逐拍一致；
+   - 5. **色卡铁律**：**全部角色胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白 `ROLE_MARKER_WHITE`，身前交互道具明黄 `PROP_FRONT_YELLOW`，全部人物（含群演）用红/蓝/绿/黄/紫五色**；包内含 `<0.1mm` 实测 `meta/reconstruction_report.json`，输出 `PACK_AND_CHECK_OK` 与 `QA_COMPARE_OK` 并目视验收全部拼图与 3× 特写！
+RULES_EOF
+cp -f /root/.gemini/config/GEMINI.md /data/workspaces/AGENTS.md
+cp -f /root/.gemini/config/GEMINI.md /data/workspaces/CLAUDE.md
+cp -f /root/.gemini/config/GEMINI.md /root/.claude/CLAUDE.md
+cp -f /root/.gemini/config/GEMINI.md /root/.codex/AGENTS.md
+
+SETTINGS_FILE="/root/.gemini/antigravity-cli/settings.json"
+python3 - "$SETTINGS_FILE" "$GEMINI_KEY" <<'PY'
+import json, os, sys
+settings_path, api_key = sys.argv[1], sys.argv[2]
+cfg = {}
+if os.path.isfile(settings_path):
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
+
+cfg.update({
+    "agentMode": "auto",
+    "toolPermission": "always-proceed",
+    "artifactReviewPolicy": "always-proceed",
+    "allowNonWorkspaceAccess": True,
+    "useG1Credits": True,
+    "notifications": False,
+    "showTips": False,
+    "showFeedbackSurvey": False,
+})
+if api_key:
+    cfg["modelProvider"] = "gemini"
+else:
+    cfg.pop("modelProvider", None)
+
+os.makedirs(os.path.dirname(settings_path), exist_ok=True)
+with open(settings_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+
+echo "=== [4/5] Configuring Isolated Per-Command Static ISP Proxy ==="
+EFFECTIVE_PROXY="$STATIC_PROXY"
+
+# If running in mainland China (e.g. AutoDL) with both transit_proxy and static_proxy:
+# spin up a local pure-Python chain relay 127.0.0.1:18080 -> transit_proxy -> static_proxy!
+if [[ -n "$TRANSIT_PROXY" && -n "$STATIC_PROXY" ]]; then
+  pkill -f "pproxy.*18080" 2>/dev/null || true
+  nohup python3 -m pproxy -l "http://127.0.0.1:18080" -r "${TRANSIT_PROXY}__${STATIC_PROXY}" \
+    >/tmp/pproxy_${SLOT}.log 2>&1 &
+  sleep 1.5
+  EFFECTIVE_PROXY="http://127.0.0.1:18080"
+  echo "Started local chain-proxy 127.0.0.1:18080 -> Transit -> Dedicated Static ISP"
+fi
+
+ENV_FILE="${SLOT_DIR}/worker_env.sh"
+cat > "$ENV_FILE" <<EOF
+export HOSTNAME="${FIXED_HOSTNAME}"
+export PATH="/usr/local/bin:/root/.local/bin:\$PATH"
+export NO_PROXY="localhost,127.0.0.1,::1"
+export no_proxy="localhost,127.0.0.1,::1"
+EOF
+
+if [[ -n "$EFFECTIVE_PROXY" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export HTTPS_PROXY="${EFFECTIVE_PROXY}"
+export HTTP_PROXY="${EFFECTIVE_PROXY}"
+export https_proxy="${EFFECTIVE_PROXY}"
+export http_proxy="${EFFECTIVE_PROXY}"
+EOF
+fi
+
+if [[ -n "$GEMINI_KEY" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export GEMINI_API_KEY="${GEMINI_KEY}"
+EOF
+fi
+if [[ -n "$ANTHROPIC_KEY" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export ANTHROPIC_API_KEY="${ANTHROPIC_KEY}"
+EOF
+fi
+if [[ -n "$ANTHROPIC_BASE_URL" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL}"
+EOF
+fi
+if [[ -n "$OPENAI_KEY" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export OPENAI_API_KEY="${OPENAI_KEY}"
+export CODEX_API_KEY="${OPENAI_KEY}"
+EOF
+fi
+if [[ -n "$OPENAI_BASE_URL" ]]; then
+  cat >> "$ENV_FILE" <<EOF
+export OPENAI_BASE_URL="${OPENAI_BASE_URL}"
+EOF
+fi
+chmod 600 "$ENV_FILE"
+
+cat > /usr/local/bin/wm-keyring-up <<EOF
+# Ensure headless D-Bus + unlocked gnome-keyring-daemon are alive so OAuth tokens
+# persist via standard Freedesktop Secret Service across container ID changes.
+KEYRING_DIR="\${HOME:-/root}/.local/share/keyrings"
+mkdir -p "\$KEYRING_DIR"
+chmod 700 "\$KEYRING_DIR"
+if [[ ! -f "\$KEYRING_DIR/default" ]]; then
+  printf 'login' > "\$KEYRING_DIR/default"
+fi
+if [[ ! -f "\$KEYRING_DIR/login.keyring" ]]; then
+  cat > "\$KEYRING_DIR/login.keyring" <<'KR'
+[keyring]
+display-name=login
+ctime=1700000000
+mtime=0
+lock-on-idle=false
+lock-after=false
+KR
+  chmod 600 "\$KEYRING_DIR/login.keyring" || true
+fi
+
+DBUS_ENV_FILE="/tmp/wm_dbus_${SLOT}.env"
+if [[ -f "\$DBUS_ENV_FILE" ]]; then
+  source "\$DBUS_ENV_FILE"
+fi
+if [[ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]] || ! kill -0 "\${DBUS_SESSION_BUS_PID:-0}" 2>/dev/null; then
+  if command -v dbus-launch >/dev/null 2>&1; then
+    dbus-launch --sh-syntax > "\$DBUS_ENV_FILE"
+    source "\$DBUS_ENV_FILE"
+  fi
+fi
+if command -v gnome-keyring-daemon >/dev/null 2>&1 && ! pgrep -x gnome-keyring-d >/dev/null 2>&1; then
+  eval "\$(printf '' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"
+  export GNOME_KEYRING_CONTROL
+fi
+EOF
+chmod +x /usr/local/bin/wm-keyring-up
+
+cat > /usr/local/bin/agy-worker <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${ENV_FILE}"
+source /usr/local/bin/wm-keyring-up
+
+exec /usr/local/bin/agy "\$@"
+EOF
+chmod +x /usr/local/bin/agy-worker
+
+cat > /usr/local/bin/claude-worker <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${ENV_FILE}"
+source /usr/local/bin/wm-keyring-up
+export IS_SANDBOX=1
+export DISABLE_AUTOUPDATER=1
+export CLAUDE_CODE_EFFORT_LEVEL=high
+export CLAUDE_CONFIG_DIR="${SLOT_DIR}/dot_claude"
+
+exec /usr/local/bin/claude "\$@"
+EOF
+chmod +x /usr/local/bin/claude-worker
+
+cat > /usr/local/bin/codex-worker <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+source "${ENV_FILE}"
+export CODEX_HOME="${SLOT_DIR}/dot_codex"
+
+exec /usr/local/bin/codex "\$@"
+EOF
+chmod +x /usr/local/bin/codex-worker
+
+echo "=== [5/5] Verifying Dedicated Static Egress IP ==="
+if [[ -n "$EFFECTIVE_PROXY" ]]; then
+  IP_JSON="$(curl -fsSL --max-time 15 -x "$EFFECTIVE_PROXY" https://ipinfo.io/json || true)"
+  if [[ -z "$IP_JSON" ]]; then
+    echo "ERROR: Static proxy connectivity check failed via ${EFFECTIVE_PROXY}" >&2
+    exit 2
+  fi
+  echo "Static Proxy Egress Verified: $IP_JSON"
+else
+  IP_JSON="$(curl -fsSL --max-time 10 https://ipinfo.io/json || true)"
+  echo "Direct Egress Info (No Static Proxy configured): $IP_JSON"
+fi
+
+echo "INIT_WORKER_SLOT_OK slot=${SLOT}"

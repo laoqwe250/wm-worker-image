@@ -1,0 +1,43 @@
+# ==============================================================================
+# Dockerfile.wm-worker-v11 — Pre-Baked Zero-Wait RTX 4090 White-Model Worker
+# Build & push once (e.g. docker build -f cloud_scripts/Dockerfile.wm-worker-v11 -t <user>/wm-worker:v11 .)
+# and set as RunPod template `wm-white-model-worker` imageName for 15-second boot
+# across ANY number of 4090s & ANY Google/Claude/Codex accounts!
+# ==============================================================================
+FROM runpod/pytorch:2.2.0-cu1320-torch280-ubuntu2404
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    BLENDER_VERSION=5.3.0 \
+    CLAUDE_CODE_EFFORT_LEVEL=high \
+    PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+
+WORKDIR /opt/wm_cluster
+COPY cloud_skill /opt/wm_cluster/cloud_skill
+COPY cloud_scripts /opt/wm_cluster/cloud_scripts
+
+# 1. Normalize shell script LF endings
+RUN find /opt/wm_cluster/cloud_scripts -name "*.sh" -exec sed -i 's/\r$//' {} + \
+    && chmod +x /opt/wm_cluster/cloud_scripts/*.sh
+
+# 2. Pre-install Blender 5.3.0, EGL, FFmpeg, Noto CJK, Node 22, rclone, agy/claude/codex CLIs
+RUN bash /opt/wm_cluster/cloud_scripts/bootstrap_base_image.sh
+
+# 3. Pre-install GPU CUDA Mocap Stack (RTMW3D-X ONNX + YOLOX + MediaPipe + onnxruntime-gpu, NO CPU shadowing!)
+RUN python3 -m pip install --no-cache-dir --upgrade --break-system-packages \
+      rtmlib mediapipe transformers accelerate huggingface_hub scipy opencv-python-headless pillow numpy zstandard pproxy \
+    && (python3 -m pip uninstall -y --break-system-packages onnxruntime || true) \
+    && python3 -m pip install --no-cache-dir --force-reinstall --no-deps --break-system-packages onnxruntime-gpu \
+    && mkdir -p /root/.cache/rtmlib/hub/checkpoints /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models \
+    && curl -fSL --retry 3 -o /root/.cache/rtmlib/hub/checkpoints/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx \
+       "https://huggingface.co/Soykaf/RTMW3D-x/resolve/main/onnx/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx" \
+    && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/yolo11n-pose.onnx \
+       "https://huggingface.co/MikeLud/ObjectDetectionYOLO11-ONNX/resolve/main/yolo11n-pose.onnx" \
+    && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/hand_landmarker.task \
+       "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+
+# 4. Pre-install ALL 7 lean V11 white-model + anti-downgrade skills into agy/claude/codex global paths
+RUN mkdir -p /root/.gemini/config/skills /root/.claude /root/.codex /data/workspaces \
+    && cp -r /opt/wm_cluster/cloud_skill/* /root/.gemini/config/skills/ \
+    && ln -sfn /root/.gemini/config/skills /root/.claude/skills \
+    && ln -sfn /root/.gemini/config/skills /root/.codex/skills \
+    && rm -rf /root/.gemini/antigravity-cli /root/.claude.json /root/.local/share/keyrings

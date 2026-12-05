@@ -1,0 +1,14 @@
+.venv/
+batch_deliveries/
+persisted_slots/
+tools/
+cluster_config.json
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.mp4
+*.zip
+*.rar
+*.blend
+*.tar.gz

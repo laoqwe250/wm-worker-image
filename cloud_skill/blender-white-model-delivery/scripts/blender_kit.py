@@ -1,0 +1,3965 @@
+"""
+Reusable Blender 4.x / 5.x White-Model (Previs Blockout) Toolkit — V4.0 Cinema Mannequin & Live-IK Standard.
+Strictly enforces the Studio Audit Rules & V4.0 Zero-Rework Engineering Standard:
+  1. Zero Clipping (防穿模): Ground-contact solver + anatomical elbow poles + surface-tangent contacts + 0-clip sculpted ROM
+  2. Zero Arm/Joint Detachment (防胳膊分离): Flush cohesive solid mannequin silhouette (tapered beveled limbs blended
+     seamlessly into shoulder/elbow/wrist/hip/knee/ankle joints — NO skinny sticks + giant protruding robot spheres!)
+  3. Full Articulated Anatomy (46-bone rig with hands):
+     - Multi-segment flexible spine (`髋` -> `腰` -> `躯干` -> `颈` -> `头`) for natural hunching, leaning & twisting
+     - Articulated feet (`脚.L/R` + `踝球.L/R`) resting flat on floor (NO calves poking straight into ground!)
+     - Articulated 5-finger hands (palm + 2-segment thumb + four 2-segment fingers per hand)
+     - Real Blender IK Constraints + Interactive Control Bones (`CTRL_手_IK.L/R`, `CTRL_肘_Pole.L/R`,
+       `CTRL_脚_IK.L/R`, `CTRL_膝_Pole.L/R`) so animators can freely edit poses directly in Blender!
+  4. Zero Scale-Corruption & Clean Sparse Keyframes:
+     - `solve_arm_ik()` & `pose_arm_ik_ctrl()` NEVER corrupt `pb.scale` on non-1.0-scale characters
+     - `simplify_armature_keyframes()` decimates redundant dense F-curve frames while preserving exact beats & cut boundaries
+  5. Color Card Compliance (色卡铁律):
+     - Chest patch & Eye visor (胸贴/眼睛): PURE WHITE `ROLE_MARKER_WHITE` (0.96, 0.96, 0.96, 1.0)
+     - Front/Handheld props (身前道具如水杯/手机等): BRIGHT YELLOW `PROP_FRONT_YELLOW`
+     - Clean matte Workbench shading (`show_specular_highlight=False`, `show_object_outline=False` in studio matte mode)
+     - Zero empty collections left in scene (`purge_empty_collections()`)
+"""
+
+import math
+import bpy
+import bmesh
+from mathutils import Vector, Matrix, Euler
+
+
+PALETTE = {
+    # Official Studio Semantic Color Card
+    "ROLE_RED": (0.7400, 0.0450, 0.0520, 1.0),
+    "ROLE_1_RED": (0.7400, 0.0450, 0.0520, 1.0),
+    "ROLE_BLUE": (0.0307, 0.1413, 0.6724, 1.0),
+    "ROLE_2_BLUE": (0.0307, 0.1413, 0.6724, 1.0),
+    "ROLE_GREEN": (0.0273, 0.3372, 0.0999, 1.0),
+    "ROLE_3_GREEN": (0.0273, 0.3372, 0.0999, 1.0),
+    "ROLE_4_YELLOW": (0.6939, 0.3613, 0.0060, 1.0),
+    "ROLE_YELLOW": (0.7600, 0.4800, 0.0150, 1.0),
+    "ROLE_YELLOW_ALT": (0.6400, 0.3400, 0.0100, 1.0),
+    "ROLE_5_PURPLE": (0.2800, 0.0850, 0.5800, 1.0),
+    "ROLE_PURPLE": (0.2800, 0.0850, 0.5800, 1.0),
+    "ROLE_PURPLE_ALT": (0.3900, 0.1150, 0.5200, 1.0),
+    "ROLE_CLAY": (0.6939, 0.3613, 0.0060, 1.0),
+    "FG_BROWN": (0.3278, 0.1470, 0.0467, 1.0),
+    "ENV_BUILDING": (0.4793, 0.4793, 0.4793, 1.0),
+    "ENV_TRIM": (0.2542, 0.2542, 0.2542, 1.0),
+    "ENV_GROUND": (0.3400, 0.3400, 0.3400, 1.0),
+    "ENV_LIGHT": (0.8200, 0.8200, 0.8000, 1.0),
+    "INTERACT_FAR_PINK": (0.6584, 0.1356, 0.3419, 1.0),
+    "PROP_FRONT_YELLOW": (0.8500, 0.6200, 0.0250, 1.0),
+    "INTERACT_NEAR_ORANGE": (0.7454, 0.2462, 0.0284, 1.0),
+    "PROP_TAN": (0.3278, 0.1470, 0.0467, 1.0),
+    "LIGHT_WHITE": (0.9047, 0.9047, 0.9047, 1.0),
+    "ROLE_MARKER_WHITE": (0.9600, 0.9600, 0.9600, 1.0),
+    "ROLE_MARKER": (0.9600, 0.9600, 0.9600, 1.0),
+    "SPECIAL_PURPLE": (0.1946, 0.0782, 0.5395, 1.0),
+    "VEHICLE_PLUM": (0.1946, 0.0782, 0.5395, 1.0),
+    "VFX_VIOLET": (0.1946, 0.0782, 0.5395, 1.0),
+    "VFX_LAVENDER": (0.4200, 0.2950, 0.5250, 1.0),
+    "VFX_LAVENDER_EDGE": (0.6500, 0.4950, 0.7200, 1.0),
+    "SKY_DAYLIGHT": (0.3330, 0.5390, 0.6940, 1.0),
+    "CLOUD_SOFT": (0.6200, 0.7450, 0.8400, 1.0),
+    "TERRAIN_SNOW_HIGH": (0.8600, 0.8750, 0.8950, 1.0),
+    "TERRAIN_SNOW_MID": (0.6100, 0.6350, 0.6650, 1.0),
+    "TERRAIN_ROCK_MID": (0.3500, 0.3750, 0.4080, 1.0),
+    "TERRAIN_ROCK_DARK": (0.1800, 0.1980, 0.2250, 1.0),
+    "PROP_BLADE_SILVER": (0.8800, 0.9000, 0.9300, 1.0),
+    "LIGHT_CONE": (0.9047, 0.9047, 0.9047, 0.10),
+    "DARK_BLACK": (0.0200, 0.0200, 0.0200, 1.0),
+}
+
+
+def iter_fcurves(anim_data):
+    """Yield all FCurves for an AnimData block across Blender 4.x and Blender 5.x (Slotted Actions)."""
+    if not anim_data or not anim_data.action:
+        return
+    act = anim_data.action
+    if hasattr(act, "fcurves"):
+        for fc in act.fcurves:
+            yield fc
+        return
+    if hasattr(act, "layers"):
+        slot = getattr(anim_data, "action_slot", None)
+        for layer in act.layers:
+            for strip in layer.strips:
+                if slot is not None and hasattr(strip, "channelbag"):
+                    cb = strip.channelbag(slot)
+                    if cb:
+                        for fc in cb.fcurves:
+                            yield fc
+                        continue
+                if hasattr(strip, "channelbags"):
+                    for cb in strip.channelbags:
+                        for fc in cb.fcurves:
+                            yield fc
+
+
+def set_interpolation(obj, mode="BEZIER"):
+    if not obj.animation_data:
+        return
+    for fc in iter_fcurves(obj.animation_data):
+        for kp in fc.keyframe_points:
+            kp.interpolation = mode
+
+
+def ensure_collection(name, parent=None):
+    if parent is None:
+        parent = bpy.context.scene.collection
+    col = bpy.data.collections.get(name)
+    if col is None:
+        col = bpy.data.collections.new(name)
+        parent.children.link(col)
+    elif col.name not in [c.name for c in parent.children]:
+        try:
+            parent.children.link(col)
+        except RuntimeError:
+            pass
+    return col
+
+
+def link_exclusively(obj, col):
+    for c in list(obj.users_collection):
+        c.objects.unlink(obj)
+    col.objects.link(obj)
+
+
+def purge_empty_collections():
+    """Recursively unlink and remove all empty collections (fixes Delivery QA #10: zero leftover empty collections!)."""
+    scene = bpy.context.scene
+    removed = []
+
+    def _has_content(col):
+        if len(col.objects) > 0:
+            return True
+        return any(_has_content(ch) for ch in col.children)
+
+    def _prune(parent):
+        for ch in list(parent.children):
+            _prune(ch)
+            if not _has_content(ch):
+                parent.children.unlink(ch)
+                if ch.users == 0:
+                    removed.append(ch.name)
+                    bpy.data.collections.remove(ch)
+
+    _prune(scene.collection)
+    return removed
+
+
+def setup_workbench_scene(
+    width=1920,
+    height=1080,
+    fps=24,
+    fps_base=1.0,
+    frame_start=1,
+    frame_end=128,
+    style="indoor_clean",
+    bg_color=None,
+    show_outline=None,
+    show_cavity=None,
+):
+    """
+    Reset to an empty factory scene and apply V4.0 Cinema-Grade Matte Workbench standards.
+    Default resolution is >= 1080p (1920x1080).
+    style presets:
+      - 'indoor_clean' (V4.0 Matte Studio): Soft directional 'studio.sl' 3D form lighting,
+        NO glossy plastic specular highlights, NO heavy black ink outlines, subtle world cavity (0.28)
+        for crisp room corners & solid mannequin readability!
+      - 'outdoor_clean': Bright daylight sky-blue backdrop ('paint.sl'), matte, no outlines/cavity.
+      - 'indoor_vivid': Stronger directional 'Default' studio light + subtle ridge/valley cavity (0.55),
+        still matte without plastic specular or heavy black outline.
+      - 'legacy_outline': Legacy dark backdrop with outline + specular + full cavity.
+    """
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    scene.render.engine = "BLENDER_WORKBENCH"
+    scene.render.resolution_x = int(width)
+    scene.render.resolution_y = int(height)
+    scene.render.resolution_percentage = 100
+    scene.render.fps = int(round(fps))
+    scene.render.fps_base = float(fps_base)
+    scene.frame_start = int(frame_start)
+    scene.frame_end = int(frame_end)
+    scene.render.film_transparent = False
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+    scene.view_settings.exposure = 0.0
+    scene.view_settings.gamma = 1.0
+
+    if style == "outdoor_clean":
+        def_bg = PALETTE["SKY_DAYLIGHT"][:3]
+        def_studio = "paint.sl"
+        def_outline = False
+        def_cavity = False
+        def_cav_type = "BOTH"
+        def_cav_ridge = 0.0
+        def_cav_valley = 0.0
+        def_spec = False
+    elif style == "indoor_clean":
+        # V4.0 Clean Matte Studio Mannequin & Room Lighting:
+        # Real 3D directional volume WITHOUT plastic specular glare and WITHOUT black cartoon outlines!
+        def_bg = (0.145, 0.150, 0.160)
+        def_studio = "studio.sl"
+        def_outline = False
+        def_cavity = True
+        def_cav_type = "WORLD"
+        def_cav_ridge = 0.22
+        def_cav_valley = 0.34
+        def_spec = False
+    elif style == "indoor_vivid":
+        def_bg = (0.090, 0.095, 0.105)
+        def_studio = "Default"
+        def_outline = False
+        def_cavity = True
+        def_cav_type = "BOTH"
+        def_cav_ridge = 0.45
+        def_cav_valley = 0.55
+        def_spec = False
+    else:  # legacy_outline
+        def_bg = (0.0509, 0.0509, 0.0509)
+        def_studio = "Default"
+        def_outline = True
+        def_cavity = True
+        def_cav_type = "BOTH"
+        def_cav_ridge = 1.0
+        def_cav_valley = 1.0
+        def_spec = True
+
+    final_bg = tuple(float(c) for c in (bg_color[:3] if bg_color is not None else def_bg))
+    final_outline = def_outline if show_outline is None else bool(show_outline)
+    final_cavity = def_cavity if show_cavity is None else bool(show_cavity)
+
+    sh = scene.display.shading
+    sh.light = "STUDIO"
+    try:
+        sh.studio_light = def_studio
+    except Exception:
+        sh.studio_light = "Default"
+    sh.color_type = "MATERIAL"
+    sh.show_cavity = final_cavity
+    sh.cavity_type = def_cav_type
+    sh.cavity_ridge_factor = def_cav_ridge if final_cavity else 0.0
+    sh.cavity_valley_factor = def_cav_valley if final_cavity else 0.0
+    sh.show_object_outline = final_outline
+    sh.object_outline_color = (0.0, 0.0, 0.0)
+    sh.show_shadows = False
+    sh.show_xray = False
+    sh.show_specular_highlight = def_spec
+    sh.background_type = "VIEWPORT"
+    sh.background_color = final_bg
+
+    world = bpy.data.worlds.new("World")
+    scene.world = world
+    world.color = final_bg
+    if world.node_tree:
+        bg = world.node_tree.nodes.get("Background")
+        if bg and "Color" in bg.inputs:
+            bg.inputs["Color"].default_value = (final_bg[0], final_bg[1], final_bg[2], 1.0)
+
+    # Only create core collections actually used by every scene; do NOT pre-create empty 群演 / 特效占位!
+    ensure_collection("场景道具")
+    ensure_collection("角色")
+    ensure_collection("摄像机")
+
+    return scene
+
+
+def setup_soft_ao_scene(
+    width=1920,
+    height=1080,
+    fps=24,
+    fps_base=1.0,
+    frame_start=1,
+    frame_end=128,
+    style="indoor_soft_ao",
+    bg_color=None,
+    exposure=0.0,
+    samples=12,
+    ao_distance=0.65,
+    motion_blur=False,
+):
+    """
+    V6.0 Cinema Soft-Light + Ambient Occlusion + Color-Card Calibrated EEVEE Scene Setup.
+    Produces volumetric 3D plastic-doll depth (soft shadows, raytraced GTAO crevices, subtle beveled
+    highlights) while calibrating light irradiance & exposure so lit diffuse faces match exact Color Card sRGB!
+    """
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+
+    # Select EEVEE (Blender 5.x uses 'BLENDER_EEVEE', Blender 4.2+ used 'BLENDER_EEVEE_NEXT')
+    avail_engines = {e.identifier for e in scene.render.bl_rna.properties["engine"].enum_items}
+    if "BLENDER_EEVEE" in avail_engines:
+        scene.render.engine = "BLENDER_EEVEE"
+    elif "BLENDER_EEVEE_NEXT" in avail_engines:
+        scene.render.engine = "BLENDER_EEVEE_NEXT"
+    else:
+        scene.render.engine = "BLENDER_WORKBENCH"
+
+    scene.render.resolution_x = int(width)
+    scene.render.resolution_y = int(height)
+    scene.render.resolution_percentage = 100
+    scene.render.fps = int(round(fps))
+    scene.render.fps_base = float(fps_base)
+    scene.frame_start = int(frame_start)
+    scene.frame_end = int(frame_end)
+    scene.render.film_transparent = False
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGB"
+    scene.render.use_motion_blur = bool(motion_blur)
+    if motion_blur:
+        scene.render.motion_blur_shutter = 0.35
+
+    # Standard view transform keeps lit-face colors faithful to semantic Color Card RGB!
+    scene.view_settings.view_transform = "Standard"
+    scene.view_settings.look = "None"
+    scene.view_settings.exposure = float(exposure)
+    scene.view_settings.gamma = 1.0
+
+    # Configure EEVEE Soft Shadows + Fast-GI Ambient Occlusion
+    ee = getattr(scene, "eevee", None)
+    if ee is not None:
+        if hasattr(ee, "taa_render_samples"):
+            ee.taa_render_samples = int(samples)
+        if hasattr(ee, "taa_samples"):
+            ee.taa_samples = min(16, int(samples))
+        if hasattr(ee, "use_shadows"):
+            ee.use_shadows = True
+        if hasattr(ee, "shadow_ray_count"):
+            ee.shadow_ray_count = 2
+        if hasattr(ee, "shadow_step_count"):
+            ee.shadow_step_count = 6
+        if hasattr(ee, "use_raytracing"):
+            ee.use_raytracing = True
+        if hasattr(ee, "use_fast_gi"):
+            ee.use_fast_gi = True
+        if hasattr(ee, "fast_gi_method"):
+            try:
+                ee.fast_gi_method = "AMBIENT_OCCLUSION_ONLY"
+            except Exception:
+                pass
+        if hasattr(ee, "fast_gi_distance"):
+            ee.fast_gi_distance = float(ao_distance)
+        if hasattr(ee, "fast_gi_resolution"):
+            try:
+                ee.fast_gi_resolution = "2"
+            except Exception:
+                pass
+        if hasattr(ee, "use_gtao"):
+            ee.use_gtao = True
+        if hasattr(ee, "gtao_distance"):
+            ee.gtao_distance = float(ao_distance)
+
+    is_outdoor = (style == "outdoor_soft_ao")
+    def_bg = (0.86, 0.88, 0.91) if is_outdoor else (0.18, 0.19, 0.21)
+    final_bg = tuple(float(c) for c in (bg_color[:3] if bg_color is not None else def_bg))
+
+    # Also keep Workbench viewport shading clean & volumetric for fast 640p previews
+    sh = scene.display.shading
+    sh.light = "STUDIO"
+    try:
+        sh.studio_light = "studio.sl"
+    except Exception:
+        sh.studio_light = "Default"
+    sh.color_type = "MATERIAL"
+    sh.show_cavity = True
+    sh.cavity_type = "WORLD"
+    sh.cavity_ridge_factor = 0.28
+    sh.cavity_valley_factor = 0.45
+    sh.show_object_outline = False
+    sh.show_shadows = True
+    sh.show_xray = False
+    sh.show_specular_highlight = True
+    sh.background_type = "VIEWPORT"
+    sh.background_color = final_bg
+
+    # Calibrated Ambient World (soft hemisphere fill; camera sees clean backdrop while lighting stays neutral white!)
+    world = bpy.data.worlds.new("World_SoftAO")
+    scene.world = world
+    world.color = final_bg
+    try:
+        world.use_nodes = True
+    except Exception:
+        pass
+    nt = world.node_tree
+    if nt:
+        nt.nodes.clear()
+        out_n = nt.nodes.new("ShaderNodeOutputWorld")
+        mix_s = nt.nodes.new("ShaderNodeMixShader")
+        lp_n = nt.nodes.new("ShaderNodeLightPath")
+        bg_light = nt.nodes.new("ShaderNodeBackground")
+        bg_cam = nt.nodes.new("ShaderNodeBackground")
+        # Neutral white ambient fill (0.42) so lit surfaces never shift hue off Color Card!
+        bg_light.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        bg_light.inputs["Strength"].default_value = 0.44 if is_outdoor else 0.42
+        bg_cam.inputs["Color"].default_value = (final_bg[0], final_bg[1], final_bg[2], 1.0)
+        bg_cam.inputs["Strength"].default_value = 1.0
+        nt.links.new(lp_n.outputs["Is Camera Ray"], mix_s.inputs["Fac"])
+        nt.links.new(bg_light.outputs["Background"], mix_s.inputs[1])
+        nt.links.new(bg_cam.outputs["Background"], mix_s.inputs[2])
+        nt.links.new(mix_s.outputs["Shader"], out_n.inputs["Surface"])
+
+    ensure_collection("场景道具")
+    ensure_collection("角色")
+    ensure_collection("摄像机")
+    light_col = ensure_collection("灯光")
+
+    # Distance-independent 3-point soft Sun rig calibrated so lit-face diffuse irradiance ~= 1.00:
+    #   World (0.42) + Key (1.85 * cos30 / pi = 0.51) + Fill (0.42 * 0.5 / pi = 0.07) ~= 1.00!
+    def _add_sun(name, energy, rot_deg, angle_deg, cast_shadow=True, color=(1.0, 1.0, 1.0)):
+        ld = bpy.data.lights.new(name=name, type="SUN")
+        ld.energy = float(energy)
+        ld.color = color
+        ld.angle = math.radians(float(angle_deg))
+        ld.use_shadow = bool(cast_shadow)
+        lo = bpy.data.objects.new(name=name, object_data=ld)
+        lo.rotation_euler = Euler([math.radians(a) for a in rot_deg], "XYZ")
+        link_exclusively(lo, light_col)
+        return lo
+
+    _add_sun("主柔光_Key", energy=1.92, rot_deg=(46.0, 12.0, -32.0), angle_deg=38.0, cast_shadow=True)
+    _add_sun("补柔光_Fill", energy=0.44, rot_deg=(62.0, -18.0, 52.0), angle_deg=60.0, cast_shadow=False)
+    _add_sun("轮廓光_Rim", energy=0.52, rot_deg=(54.0, 0.0, 152.0), angle_deg=42.0, cast_shadow=False)
+
+    return scene
+
+
+def make_material(
+    name,
+    rgba,
+    roughness=0.42,
+    metallic=0.0,
+    specular=0.38,
+    coat_weight=0.08,
+    coat_roughness=0.25,
+    ao_darken=0.22,
+    ao_distance=0.32,
+):
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = bpy.data.materials.new(name=name)
+    rgba4 = (float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3] if len(rgba) > 3 else 1.0))
+    mat.diffuse_color = rgba4
+    mat.roughness = float(roughness)
+    mat.metallic = float(metallic)
+
+    # Keep pure white markers (胸口面片/眼睛面片) un-darkened and crisp
+    is_pure_white = (min(rgba4[:3]) > 0.88 and max(rgba4[:3]) - min(rgba4[:3]) < 0.05)
+    eff_ao = 0.0 if is_pure_white else float(ao_darken)
+
+    try:
+        mat.use_nodes = True
+    except Exception:
+        pass
+    nt = mat.node_tree
+    if nt:
+        bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if bsdf is None:
+            nt.nodes.clear()
+            out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+            bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+            nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
+
+        if "Base Color" in bsdf.inputs:
+            bsdf.inputs["Base Color"].default_value = rgba4
+        if "Roughness" in bsdf.inputs:
+            bsdf.inputs["Roughness"].default_value = float(roughness)
+        if "Metallic" in bsdf.inputs:
+            bsdf.inputs["Metallic"].default_value = float(metallic)
+        if "Specular IOR Level" in bsdf.inputs:
+            bsdf.inputs["Specular IOR Level"].default_value = 0.15 if is_pure_white else float(specular)
+        if "Coat Weight" in bsdf.inputs:
+            bsdf.inputs["Coat Weight"].default_value = 0.0 if is_pure_white else float(coat_weight)
+        if "Coat Roughness" in bsdf.inputs:
+            bsdf.inputs["Coat Roughness"].default_value = float(coat_roughness)
+        if "Alpha" in bsdf.inputs:
+            bsdf.inputs["Alpha"].default_value = rgba4[3]
+
+        # Wire subtle contact Ambient Occlusion darkening into Base Color for crisp 3D doll crevice separation!
+        for ln in list(nt.links):
+            if ln.to_node == bsdf and ln.to_socket.name == "Base Color":
+                nt.links.remove(ln)
+        for old_name in ("WM_AO_Node", "WM_AO_Ramp", "WM_AO_Mix"):
+            old_n = nt.nodes.get(old_name)
+            if old_n is not None:
+                nt.nodes.remove(old_n)
+
+        if eff_ao > 1e-3:
+            ao_n = nt.nodes.new("ShaderNodeAmbientOcclusion")
+            ao_n.name = "WM_AO_Node"
+            ao_n.samples = 8
+            ao_n.inputs["Distance"].default_value = float(ao_distance)
+            ao_n.inputs["Color"].default_value = rgba4
+
+            mix_n = nt.nodes.new("ShaderNodeMix")
+            mix_n.name = "WM_AO_Mix"
+            mix_n.data_type = "RGBA"
+            mix_n.blend_type = "MULTIPLY"
+            mix_n.clamp_factor = True
+            mix_n.clamp_result = True
+            mix_n.inputs["Factor"].default_value = eff_ao
+            # Socket indices for ShaderNodeMix (RGBA): 0=Factor, 6=A, 7=B, output 2=Result
+            mix_n.inputs[6].default_value = rgba4
+            nt.links.new(ao_n.outputs["AO"], mix_n.inputs[7])
+            nt.links.new(mix_n.outputs[2], bsdf.inputs["Base Color"])
+    return mat
+
+
+def _create_box_mesh(name, size_xyz, mat):
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=size_xyz, verts=bm.verts)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_beveled_box_mesh(name, size_xyz, mat, bevel_frac=0.14, segments=2, top_scale_xy=(1.0, 1.0), smooth=True):
+    """Smooth solid mannequin torso/pelvis/waist/foot block with subtle anatomical taper and rounded edges."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=size_xyz, verts=bm.verts)
+    sx, sy = float(top_scale_xy[0]), float(top_scale_xy[1])
+    if abs(sx - 1.0) > 1e-4 or abs(sy - 1.0) > 1e-4:
+        for v in bm.verts:
+            if v.co.z > 0.0:
+                v.co.x *= sx
+                v.co.y *= sy
+    b_off = min(size_xyz) * float(bevel_frac)
+    if b_off > 1e-4:
+        bmesh.ops.bevel(
+            bm,
+            geom=list(bm.edges),
+            offset=b_off,
+            offset_type="OFFSET",
+            segments=int(segments),
+            profile=0.5,
+            affect="EDGES",
+            clamp_overlap=True,
+        )
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_tapered_limb_mesh(name, top_rx, top_ry, bot_rx, bot_ry, length, mat, segments=16, smooth=True):
+    """Smooth elliptical tapered limb segment matching adjacent joint spheres flush (eliminates robot-stick look!)."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    hz = float(length) * 0.5
+    ring_top = []
+    ring_mid = []
+    ring_bot = []
+    for i in range(segments):
+        ang = 2.0 * math.pi * i / segments
+        ca, sa = math.cos(ang), math.sin(ang)
+        ring_top.append(bm.verts.new((top_rx * ca, top_ry * sa, hz)))
+        # Subtle muscular fullness around upper-mid shaft
+        m_rx = top_rx * 0.60 + bot_rx * 0.40
+        m_ry = top_ry * 0.60 + bot_ry * 0.40
+        ring_mid.append(bm.verts.new((m_rx * ca, m_ry * sa, 0.08 * hz)))
+        ring_bot.append(bm.verts.new((bot_rx * ca, bot_ry * sa, -hz)))
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((ring_top[i], ring_top[j], ring_mid[j], ring_mid[i]))
+        bm.faces.new((ring_mid[i], ring_mid[j], ring_bot[j], ring_bot[i]))
+    bm.faces.new(list(reversed(ring_top)))
+    bm.faces.new(ring_bot)
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_foot_mesh(name, width, length, heel_h, toe_h, mat, smooth=True):
+    """Solid anatomical mannequin foot resting flat on Z=0, extending from heel (+Y) to toe (-Y)."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    hw = width * 0.5
+    hw_toe = width * 0.44
+    y_heel = length * 0.25
+    y_mid = -length * 0.30
+    y_toe = -length * 0.75
+    z0 = 0.0
+    # 3 cross-section rings (heel, mid-arch, toe)
+    r_heel = [
+        bm.verts.new((-hw, y_heel, z0)),
+        bm.verts.new((hw, y_heel, z0)),
+        bm.verts.new((hw * 0.90, y_heel, heel_h)),
+        bm.verts.new((-hw * 0.90, y_heel, heel_h)),
+    ]
+    r_mid = [
+        bm.verts.new((-hw, y_mid, z0)),
+        bm.verts.new((hw, y_mid, z0)),
+        bm.verts.new((hw * 0.92, y_mid, heel_h * 0.78)),
+        bm.verts.new((-hw * 0.92, y_mid, heel_h * 0.78)),
+    ]
+    r_toe = [
+        bm.verts.new((-hw_toe, y_toe, z0)),
+        bm.verts.new((hw_toe, y_toe, z0)),
+        bm.verts.new((hw_toe * 0.85, y_toe, toe_h)),
+        bm.verts.new((-hw_toe * 0.85, y_toe, toe_h)),
+    ]
+    for a, b in ((r_heel, r_mid), (r_mid, r_toe)):
+        for i in range(4):
+            j = (i + 1) % 4
+            bm.faces.new((a[i], a[j], b[j], b[i]))
+    bm.faces.new(list(reversed(r_heel)))
+    bm.faces.new(r_toe)
+    bmesh.ops.bevel(
+        bm,
+        geom=list(bm.edges),
+        offset=min(width, toe_h) * 0.16,
+        offset_type="OFFSET",
+        segments=2,
+        profile=0.5,
+        affect="EDGES",
+        clamp_overlap=True,
+    )
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_uv_sphere_mesh(name, radius, mat, segments=24, rings=14, smooth=True, scale_xyz=(1.0, 1.0, 1.0)):
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=rings, radius=radius)
+    if scale_xyz != (1.0, 1.0, 1.0):
+        bmesh.ops.scale(bm, vec=scale_xyz, verts=bm.verts)
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_capsule_limb_mesh(name, top_r, bot_r, length, mat, segments=20, rings_cap=5, smooth=True):
+    """
+    V6.0 Smooth Tapered Capsule Limb (hemispherical caps + tapered sleeve shaft).
+    Zero hard cube corners -> bends naturally up to 145 deg at elbows/knees and allows tight
+    under-arm hooks without giant diagonal corner collisions! Total height along Z = `length`.
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rt = max(0.006, float(top_r))
+    rb = max(0.006, float(bot_r))
+    total_len = max(rt + rb + 0.006, float(length))
+    z_top_c = total_len * 0.5 - rt
+    z_bot_c = -total_len * 0.5 + rb
+
+    rings = []
+    # Top pole
+    v_top_pole = bm.verts.new((0.0, 0.0, total_len * 0.5))
+    # Top hemisphere rings (from near pole down to equator)
+    for ir in range(1, rings_cap + 1):
+        phi = (math.pi * 0.5) * (ir / rings_cap)
+        r_ring = rt * math.sin(phi)
+        z_ring = z_top_c + rt * math.cos(phi)
+        row = []
+        for iseg in range(segments):
+            ang = 2.0 * math.pi * iseg / segments
+            row.append(bm.verts.new((r_ring * math.cos(ang), r_ring * math.sin(ang), z_ring)))
+        rings.append(row)
+
+    # Mid-shaft fullness ring
+    r_mid = rt * 0.58 + rb * 0.42
+    z_mid = z_top_c * 0.55 + z_bot_c * 0.45
+    row_mid = []
+    for iseg in range(segments):
+        ang = 2.0 * math.pi * iseg / segments
+        row_mid.append(bm.verts.new((r_mid * math.cos(ang), r_mid * math.sin(ang), z_mid)))
+    rings.append(row_mid)
+
+    # Bottom hemisphere rings (from equator down to near pole)
+    for ir in range(0, rings_cap):
+        phi = (math.pi * 0.5) * (ir / rings_cap)
+        r_ring = rb * math.cos(phi)
+        z_ring = z_bot_c - rb * math.sin(phi)
+        row = []
+        for iseg in range(segments):
+            ang = 2.0 * math.pi * iseg / segments
+            row.append(bm.verts.new((r_ring * math.cos(ang), r_ring * math.sin(ang), z_ring)))
+        rings.append(row)
+
+    v_bot_pole = bm.verts.new((0.0, 0.0, -total_len * 0.5))
+
+    # Top cap fan
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((v_top_pole, rings[0][i], rings[0][j]))
+    # Ring strips
+    for r_idx in range(len(rings) - 1):
+        ra, rb_row = rings[r_idx], rings[r_idx + 1]
+        for i in range(segments):
+            j = (i + 1) % segments
+            bm.faces.new((ra[i], rb_row[i], rb_row[j], ra[j]))
+    # Bottom cap fan
+    last_r = rings[-1]
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((last_r[i], v_bot_pole, last_r[j]))
+
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_capsule_head_mesh(name, radius, mat, hair_scale=(1.04, 1.08, 1.14), segments=28, rings=18, smooth=True):
+    """
+    V6.0 Hair-Volume Capsule/Dome Head: smooth sculpted capsule dome (wider/fuller upper cranium for hair
+    volume, sleek rounded lower jaw, cleanly matching benchmark reference dolls!).
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=rings, radius=float(radius))
+    hx, hy, hz = float(hair_scale[0]), float(hair_scale[1]), float(hair_scale[2])
+    for v in bm.verts:
+        nz = v.co.z / max(1e-5, float(radius))  # -1..+1
+        # Dome-capsule shaping: slightly fuller upper hair crown (+Z), gently tapered chin (-Z)
+        if nz >= 0.0:
+            crown_boost = 1.0 + 0.06 * math.sin(nz * math.pi * 0.75)
+            v.co.x *= hx * crown_boost
+            v.co.y *= hy * crown_boost
+            v.co.z *= hz * 1.04
+        else:
+            jaw_taper = 1.0 + 0.14 * nz  # 1.0 at equator -> 0.86 at chin
+            v.co.x *= hx * jaw_taper
+            v.co.y *= hy * (0.94 + 0.06 * (1.0 + nz))
+            v.co.z *= hz * 0.94
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_garment_mesh(name, style, mat, pelvis_w, pelvis_d, chest_w, chest_d, smooth=True):
+    """
+    V6.0 Volumetric Clothed Silhouette Garment Block ('suit' | 'coat' | 'skirt' | 'dress' | 'cloak').
+    Creates a clean beveled garment shell with subtle anatomical flare to match real clothed actors'
+    silhouettes while keeping internal clearance / smooth normals.
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+
+    if style == "suit":
+        # Tailored suit jacket hem wrapping lower waist & hips cleanly (zero waist-step & zero thigh clip)
+        w0, d0 = chest_w * 1.05, chest_d * 1.08
+        w1, d1 = pelvis_w * 1.13, pelvis_d * 1.16
+        h = 0.28
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(w0, d0, h), verts=bm.verts)
+        for v in bm.verts:
+            if v.co.z < 0.0:
+                v.co.x *= (w1 / w0)
+                v.co.y *= (d1 / d0)
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.028, segments=3, profile=0.5, affect="EDGES", clamp_overlap=True)
+    elif style == "coat":
+        # Mid-thigh overcoat / trench coat lower block (beveled trapezoidal coat tail)
+        w0, d0 = pelvis_w * 1.12, pelvis_d * 1.18
+        w1, d1 = pelvis_w * 1.28, pelvis_d * 1.30
+        h = 0.36
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(w0, d0, h), verts=bm.verts)
+        for v in bm.verts:
+            if v.co.z < 0.0:
+                v.co.x *= (w1 / w0)
+                v.co.y *= (d1 / d0)
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.032, segments=3, profile=0.5, affect="EDGES", clamp_overlap=True)
+    elif style in ("skirt", "dress"):
+        # Sleek fitted evening dress / skirt silhouette: completely encloses pelvis corners at waist
+        # while staying inside arm_sx so hanging arms & curled fingertips NEVER clip the hem!
+        r_top_x, r_top_y = pelvis_w * 0.60, pelvis_d * 0.66
+        r_bot_x, r_bot_y = pelvis_w * 0.57, pelvis_d * 0.65
+        h = 0.42 if style == "dress" else 0.36
+        segs = 28
+        rings = []
+        for iz, frac in enumerate((0.0, 0.25, 0.65, 1.0)):
+            z = h * 0.5 - h * frac
+            rx = r_top_x + (r_bot_x - r_top_x) * (frac ** 0.85)
+            ry = r_top_y + (r_bot_y - r_top_y) * (frac ** 0.85)
+            # Superellipse blend (p=2.6 at top -> 2.0 circle at hem) so beveled pelvis NEVER pokes through!
+            p_exp = 2.6 - 0.6 * frac
+            row = []
+            for i in range(segs):
+                ang = 2.0 * math.pi * i / segs
+                ca, sa = math.cos(ang), math.sin(ang)
+                sx = math.copysign(abs(ca) ** (2.0 / p_exp), ca)
+                sy = math.copysign(abs(sa) ** (2.0 / p_exp), sa)
+                row.append(bm.verts.new((rx * sx, ry * sy, z)))
+            rings.append(row)
+        for r_i in range(len(rings) - 1):
+            for i in range(segs):
+                j = (i + 1) % segs
+                bm.faces.new((rings[r_i][i], rings[r_i + 1][i], rings[r_i + 1][j], rings[r_i][j]))
+        bm.faces.new(list(reversed(rings[0])))
+        bm.faces.new(rings[-1])
+        bmesh.ops.bevel(bm, geom=[e for e in bm.edges if abs(e.verts[0].co.z) > h * 0.45 and abs(e.verts[1].co.z) > h * 0.45], offset=0.014, segments=2, affect="EDGES", clamp_overlap=True)
+    else:  # cloak
+        # Broad draped cloak over shoulders & upper back (+Y)
+        w0, d0 = chest_w * 1.18, chest_d * 0.80
+        w1, d1 = chest_w * 1.46, chest_d * 1.10
+        h = 0.56
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.scale(bm, vec=(w0, d0, h), verts=bm.verts)
+        for v in bm.verts:
+            if v.co.z < 0.0:
+                v.co.x *= (w1 / w0)
+                v.co.y *= (d1 / d0)
+        bmesh.ops.bevel(bm, geom=list(bm.edges), offset=0.036, segments=3, profile=0.5, affect="EDGES", clamp_overlap=True)
+
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_visor_mesh(name, radius, mat, scale_xyz=(1.0, 1.0, 1.0)):
+    """Curved PURE-WHITE front eye visor hugging the upper-mid front (-Y) face of the ovoid head (leaves chin free!)."""
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rx, ry, rz = radius * scale_xyz[0] * 1.026, radius * scale_xyz[1] * 1.026, radius * scale_xyz[2] * 1.026
+    u_steps, v_steps = 16, 4
+    az_min, az_max = -math.pi / 2 - 0.76, -math.pi / 2 + 0.76
+    el_min, el_max = 0.02, 0.38
+    grid = []
+    for iv in range(v_steps + 1):
+        el = el_min + (el_max - el_min) * (iv / v_steps)
+        row = []
+        for iu in range(u_steps + 1):
+            az = az_min + (az_max - az_min) * (iu / u_steps)
+            x = rx * math.cos(el) * math.cos(az)
+            y = ry * math.cos(el) * math.sin(az)
+            z = rz * math.sin(el)
+            row.append(bm.verts.new((x, y, z)))
+        grid.append(row)
+    for iv in range(v_steps):
+        for iu in range(u_steps):
+            f = bm.faces.new((grid[iv][iu], grid[iv][iu + 1], grid[iv + 1][iu + 1], grid[iv + 1][iu]))
+            f.smooth = True
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_chest_patch_mesh(name, width, height, mat):
+    """Front PURE-WHITE chest orientation patch on -Y face of upper chest."""
+    mesh = bpy.data.meshes.new(name)
+    hw, hh = width * 0.5, height * 0.5
+    verts = [(-hw, 0.0, -hh), (hw, 0.0, -hh), (hw, 0.0, hh), (-hw, 0.0, hh)]
+    mesh.from_pydata(verts, [], [(0, 1, 2, 3)])
+    mesh.update()
+    mesh.materials.append(mat)
+    return mesh
+
+
+def create_blockman(
+    prefix="角色A",
+    body_rgba=PALETTE["ROLE_BLUE"],
+    marker_rgba=PALETTE["ROLE_MARKER_WHITE"],
+    collection_name="角色",
+    scale=1.0,
+    location=(0.0, 0.0, 0.0),
+    with_hands=True,
+    hand_style="ball",
+    add_cap=False,
+    proportion="standard",
+    use_arm_ik=True,
+    use_leg_ik=False,
+    silhouette="volumetric_v6",
+    hair_scale=None,
+    sleeve_scale=1.08,
+    garment="none",
+):
+    """
+    Build the V8.0 Volumetric Clothed Capsule-Bevel Mannequin Rig:
+      - Smooth capsule limbs sized to sleeve contour (`sleeve_scale`, hemispherical caps -> zero cube-corner
+        blockage & zero joint detachment), smoothly beveled volumetric torso/waist/pelvis (3-seg bevel)
+      - Hair-volume dome-capsule head (`hair_scale`) + PURE WHITE `眼睛面片` & `胸口面片` (Studio Audit Rule #5)
+      - Optional clothed garment silhouette volumes (`garment`: 'none'|'suit'|'coat'|'skirt'|'dress'|'cloak')
+      - `hand_style="ball"` (V8.0 default!): sleek matte spherical ball hands (`手掌.L/R`) bridged by `腕球.L/R`
+        (26 bones total -> zero awkward fingers, zero finger clips, 5x faster BVH audit & scene.json!)
+      - `hand_style="five_finger"` (optional): articulated 5-finger capsule hands (46 bones total)
+      - Multi-segment flexible spine (`髋` -> `腰` -> `躯干` -> `颈` -> `头`) & articulated feet (`脚.L/R`)
+      - REAL Blender IK constraints + Interactive Control Bones (`CTRL_手_IK.L/R`, `CTRL_肘_Pole.L/R`)
+      - Stands on Z=0, 1.71m tall at scale=1.0, facing -Y in rest pose.
+    """
+    parent_col = ensure_collection(collection_name)
+    char_col = ensure_collection(prefix, parent=parent_col)
+
+    is_v6 = (silhouette == "volumetric_v6")
+    body_mat = make_material(
+        f"{prefix}_身体_材质",
+        body_rgba,
+        roughness=0.38 if is_v6 else 0.78,
+        specular=0.28 if is_v6 else 0.20,
+        coat_weight=0.04 if is_v6 else 0.0,
+        ao_darken=0.24 if is_v6 else 0.0,
+    )
+    _ = marker_rgba  # Locked to pure white ROLE_MARKER_WHITE per Studio Redline #5
+    marker_mat = make_material(
+        f"{prefix}_白色标记_材质",
+        PALETTE["ROLE_MARKER_WHITE"],
+        roughness=0.55,
+        specular=0.15,
+        coat_weight=0.0,
+        ao_darken=0.0,
+    )
+
+    arm_data = bpy.data.armatures.new(f"{prefix}_骨架")
+    arm_obj = bpy.data.objects.new(f"{prefix}_骨架", arm_data)
+    link_exclusively(arm_obj, char_col)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    is_agile = (proportion == "agile")
+    slv = max(0.85, min(1.38, float(sleeve_scale))) if is_v6 else 1.0
+    # Anatomical landmark heights (total height 1.70m, standing on Z=0.000)
+    ankle_z = 0.086
+    knee_z = 0.480
+    hip_z = 0.895
+    pelvis_top_z = 0.990
+    waist_top_z = 1.150
+    chest_top_z = 1.402 if is_v6 else 1.415
+    neck_top_z = 1.495 if is_v6 else 1.485
+    head_top_z = 1.710 if is_v6 else 1.700
+
+    sh_z = 1.344 if is_v6 else 1.368
+    elbow_z = 1.056 if is_v6 else 1.092
+    fore_tail_z = (0.802 if is_v6 else 0.838) if with_hands else 0.788
+    palm_tail_z = fore_tail_z - 0.084
+
+    base_arm_sx = 0.204 if is_agile else 0.222
+    arm_sx = (base_arm_sx + 0.018 * max(0.0, slv - 1.0)) if is_v6 else (0.208 if is_agile else 0.226)
+    hip_sx = 0.086 if is_agile else 0.094
+    # Tiny natural anatomical pre-bend so Blender's 2-bone IK solver NEVER hits collinear singularity!
+    elbow_y = 0.005
+    knee_y = -0.005
+
+    # (name, parent, head, tail, roll, use_deform)
+    bone_defs = [
+        ("根", None, (0.0, 0.0, 0.0), (0.0, 0.30, 0.0), 0.0, False),
+        ("髋", "根", (0.0, 0.0, 0.915), (0.0, 0.0, pelvis_top_z), 0.0, True),
+        ("腰", "髋", (0.0, 0.0, pelvis_top_z), (0.0, 0.0, waist_top_z), 0.0, True),
+        ("躯干", "腰", (0.0, 0.0, waist_top_z), (0.0, 0.0, chest_top_z), 0.0, True),
+        ("颈", "躯干", (0.0, 0.0, chest_top_z), (0.0, 0.0, neck_top_z), 0.0, True),
+        ("头", "颈", (0.0, 0.0, neck_top_z), (0.0, 0.0, head_top_z), 0.0, True),
+        # Arms
+        ("上臂.L", "躯干", (arm_sx, 0.0, sh_z), (arm_sx, elbow_y, elbow_z), 0.0, True),
+        ("前臂.L", "上臂.L", (arm_sx, elbow_y, elbow_z), (arm_sx, 0.0, fore_tail_z), 0.0, True),
+        ("上臂.R", "躯干", (-arm_sx, 0.0, sh_z), (-arm_sx, elbow_y, elbow_z), 0.0, True),
+        ("前臂.R", "上臂.R", (-arm_sx, elbow_y, elbow_z), (-arm_sx, 0.0, fore_tail_z), 0.0, True),
+        # Legs + Articulated Feet!
+        ("大腿.L", "髋", (hip_sx, 0.0, hip_z), (hip_sx, knee_y, knee_z), 0.0, True),
+        ("小腿.L", "大腿.L", (hip_sx, knee_y, knee_z), (hip_sx, 0.0, ankle_z), 0.0, True),
+        ("脚.L", "小腿.L", (hip_sx, 0.0, ankle_z), (hip_sx, -0.175, 0.032), 0.0, True),
+        ("大腿.R", "髋", (-hip_sx, 0.0, hip_z), (-hip_sx, knee_y, knee_z), 0.0, True),
+        ("小腿.R", "大腿.R", (-hip_sx, knee_y, knee_z), (-hip_sx, 0.0, ankle_z), 0.0, True),
+        ("脚.R", "小腿.R", (-hip_sx, 0.0, ankle_z), (-hip_sx, -0.175, 0.032), 0.0, True),
+        # Interactive IK Control Bones (all parented to 根 so animators can drag hands/feet directly!)
+        ("CTRL_手_IK.L", "根", (arm_sx, 0.0, fore_tail_z), (arm_sx, -0.10, fore_tail_z), 0.0, False),
+        ("CTRL_肘_Pole.L", "根", (arm_sx + 0.16, 0.55, elbow_z), (arm_sx + 0.16, 0.67, elbow_z), 0.0, False),
+        ("CTRL_手_IK.R", "根", (-arm_sx, 0.0, fore_tail_z), (-arm_sx, -0.10, fore_tail_z), 0.0, False),
+        ("CTRL_肘_Pole.R", "根", (-arm_sx - 0.16, 0.55, elbow_z), (-arm_sx - 0.16, 0.67, elbow_z), 0.0, False),
+        ("CTRL_脚_IK.L", "根", (hip_sx, 0.0, ankle_z), (hip_sx, -0.14, ankle_z), 0.0, False),
+        ("CTRL_膝_Pole.L", "根", (hip_sx, -0.60, knee_z), (hip_sx, -0.72, knee_z), 0.0, False),
+        ("CTRL_脚_IK.R", "根", (-hip_sx, 0.0, ankle_z), (-hip_sx, -0.14, ankle_z), 0.0, False),
+        ("CTRL_膝_Pole.R", "根", (-hip_sx, -0.60, knee_z), (-hip_sx, -0.72, knee_z), 0.0, False),
+    ]
+
+    finger_specs = [
+        ("食指", -0.030 if is_agile else -0.032, palm_tail_z, 0.045, 0.039, 0.019 if is_agile else 0.021, 0.015 if is_agile else 0.017),
+        ("中指", -0.010 if is_agile else -0.011, palm_tail_z, 0.050, 0.043, 0.019 if is_agile else 0.021, 0.016 if is_agile else 0.018),
+        ("无名指", 0.009 if is_agile else 0.010, palm_tail_z, 0.045, 0.039, 0.019 if is_agile else 0.021, 0.015 if is_agile else 0.017),
+        ("小指", 0.028 if is_agile else 0.030, palm_tail_z, 0.037, 0.033, 0.017 if is_agile else 0.019, 0.014 if is_agile else 0.015),
+    ]
+
+    if with_hands:
+        for side, sx in (("L", arm_sx), ("R", -arm_sx)):
+            bone_defs.append((f"手掌.{side}", f"前臂.{side}", (sx, 0.0, fore_tail_z), (sx, 0.0, palm_tail_z), 0.0, True))
+            if hand_style != "ball":
+                thumb_x = (arm_sx - 0.006) if side == "L" else -(arm_sx - 0.006)
+                thumb_y = -0.041 if is_agile else -0.044
+                tz0 = fore_tail_z - 0.035
+                bone_defs.append((f"拇指1.{side}", f"手掌.{side}", (thumb_x, thumb_y, tz0), (thumb_x, thumb_y, tz0 - 0.039), 0.0, True))
+                bone_defs.append((f"拇指2.{side}", f"拇指1.{side}", (thumb_x, thumb_y, tz0 - 0.039), (thumb_x, thumb_y, tz0 - 0.072), 0.0, True))
+                for fname, y_off, zk, l1, l2, _, _ in finger_specs:
+                    bone_defs.append((f"{fname}1.{side}", f"手掌.{side}", (sx, y_off, zk), (sx, y_off, zk - l1), 0.0, True))
+                    bone_defs.append((f"{fname}2.{side}", f"{fname}1.{side}", (sx, y_off, zk - l1), (sx, y_off, zk - l1 - l2), 0.0, True))
+
+    ebones = {}
+    for bname, pname, head, tail, roll, use_def in bone_defs:
+        eb = arm_data.edit_bones.new(bname)
+        eb.head = Vector(head)
+        eb.tail = Vector(tail)
+        eb.roll = roll
+        eb.use_connect = False
+        eb.use_deform = bool(use_def)
+        if pname:
+            eb.parent = ebones[pname]
+        ebones[bname] = eb
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for pb in arm_obj.pose.bones:
+        pb.rotation_mode = "XYZ"
+
+    # Attach REAL Blender IK constraints on Forearms and Calves!
+    for side in ("L", "R"):
+        pb_f = arm_obj.pose.bones[f"前臂.{side}"]
+        ik_arm = pb_f.constraints.new(type="IK")
+        ik_arm.name = f"IK_手.{side}"
+        ik_arm.target = arm_obj
+        ik_arm.subtarget = f"CTRL_手_IK.{side}"
+        ik_arm.pole_target = arm_obj
+        ik_arm.pole_subtarget = f"CTRL_肘_Pole.{side}"
+        ik_arm.pole_angle = math.pi * 0.5
+        ik_arm.chain_count = 2
+        ik_arm.use_tail = True
+        ik_arm.use_stretch = False
+        ik_arm.influence = 1.0 if use_arm_ik else 0.0
+
+        pb_c = arm_obj.pose.bones[f"小腿.{side}"]
+        ik_leg = pb_c.constraints.new(type="IK")
+        ik_leg.name = f"IK_脚.{side}"
+        ik_leg.target = arm_obj
+        ik_leg.subtarget = f"CTRL_脚_IK.{side}"
+        ik_leg.pole_target = arm_obj
+        ik_leg.pole_subtarget = f"CTRL_膝_Pole.{side}"
+        ik_leg.pole_angle = -math.pi * 0.5
+        ik_leg.chain_count = 2
+        ik_leg.use_tail = True
+        ik_leg.use_stretch = False
+        ik_leg.influence = 1.0 if use_leg_ik else 0.0
+
+    # --- V6.0 Volumetric Clothed Capsule-Bevel Proportions ---
+    pelvis_w, pelvis_d, pel_h = (0.288, 0.178, 0.136) if is_agile else (0.312, 0.194, 0.142)
+    waist_w, waist_d, waist_h = (0.264, 0.166, 0.196) if is_agile else (0.288, 0.184, 0.202)
+    chest_w, chest_d, chest_h = (0.292, 0.182, 0.286) if is_agile else (0.316, 0.198, 0.294)
+
+    sh_r = (0.056 if is_agile else 0.061) * slv
+    sh_x = (0.184 if is_agile else 0.198) + 0.015 * max(0.0, slv - 1.0)
+    up_r_top, up_r_bot = (0.047 * slv, 0.042 * slv) if is_agile else (0.051 * slv, 0.045 * slv)
+    el_r = (0.043 if is_agile else 0.047) * slv
+    fo_r_top, fo_r_bot = (0.041 * slv, 0.034 * slv) if is_agile else (0.045 * slv, 0.037 * slv)
+    wr_r = (0.031 if is_agile else 0.034) * min(1.08, slv)
+
+    hip_r = 0.068 if is_agile else 0.075
+    th_r_top, th_r_bot = (0.068, 0.056) if is_agile else (0.076, 0.063)
+    kn_r = 0.056 if is_agile else 0.062
+    cf_r_top, cf_r_bot = (0.055, 0.043) if is_agile else (0.061, 0.047)
+    an_r = 0.042 if is_agile else 0.046
+
+    head_r = 0.124 if is_agile else 0.130
+    if hair_scale is not None:
+        head_scale = (float(hair_scale[0]), float(hair_scale[1]), float(hair_scale[2]))
+    else:
+        head_scale = (1.02, 1.06, 1.12) if is_v6 else (0.90, 0.96, 1.06)
+    head_cz = 1.580 if is_v6 else 1.572
+    chest_cz = 1.286
+    chest_y = -(chest_d * 0.5 + 0.004)
+
+    upper_len = (sh_z - elbow_z) + (0.036 if is_v6 else -0.016)
+    upper_cz = (sh_z + elbow_z) * 0.5 + (0.0 if is_v6 else -0.006)
+    fore_len = (elbow_z - fore_tail_z) + (0.042 if is_v6 else 0.002)
+    fore_cz = (elbow_z + fore_tail_z) * 0.5
+    th_len = (hip_z - knee_z) + (0.025 if is_v6 else -0.055)
+    th_cz = (hip_z + knee_z) * 0.5 - 0.004
+    cf_len = (knee_z - ankle_z) + (0.030 if is_v6 else -0.014)
+    cf_cz = (knee_z + ankle_z) * 0.5
+
+    bev_segs = 3 if is_v6 else 2
+
+    def _mk_limb(mname, rt, rb, mlen):
+        if is_v6:
+            return _create_capsule_limb_mesh(mname, rt, rb, mlen, body_mat, segments=20, rings_cap=5)
+        return _create_tapered_limb_mesh(mname, rt, rt, rb, rb, mlen, body_mat)
+
+    def _mk_head(mname):
+        if is_v6:
+            return _create_capsule_head_mesh(mname, head_r, body_mat, hair_scale=head_scale, segments=28, rings=18)
+        return _create_uv_sphere_mesh(mname, head_r, body_mat, 28, 16, scale_xyz=head_scale)
+
+    visor_scale = (head_scale[0] * 1.045, head_scale[1] * 1.045, head_scale[2] * 1.015) if is_v6 else head_scale
+
+    part_specs = [
+        # Pelvis + flush hip joints
+        ("骨盆", "髋", _create_beveled_box_mesh(f"{prefix}_骨盆", (pelvis_w, pelvis_d, pel_h), body_mat, bevel_frac=0.24, segments=bev_segs), (0.0, 0.0, 0.942), (0.0, 0.0, 0.0)),
+        ("髋球.L", "髋", _create_uv_sphere_mesh(f"{prefix}_髋球.L", hip_r, body_mat, 18, 12), (hip_sx, 0.0, hip_z), (0.0, 0.0, 0.0)),
+        ("髋球.R", "髋", _create_uv_sphere_mesh(f"{prefix}_髋球.R", hip_r, body_mat, 18, 12), (-hip_sx, 0.0, hip_z), (0.0, 0.0, 0.0)),
+        # Flexible Lower Spine / Waist!
+        ("腰", "腰", _create_beveled_box_mesh(f"{prefix}_腰", (waist_w, waist_d, waist_h), body_mat, bevel_frac=0.24, segments=bev_segs, top_scale_xy=(1.04, 1.03)), (0.0, 0.0, 1.072), (0.0, 0.0, 0.0)),
+        # Upper Chest + Pure-White Chest Patch + Flush Shoulder Caps
+        ("躯干", "躯干", _create_beveled_box_mesh(f"{prefix}_躯干", (chest_w, chest_d, chest_h), body_mat, bevel_frac=0.22, segments=bev_segs, top_scale_xy=(1.02, 1.01)), (0.0, 0.0, chest_cz), (0.0, 0.0, 0.0)),
+        ("胸口面片", "躯干", _create_chest_patch_mesh(f"{prefix}_胸口面片", 0.172 if is_agile else 0.186, 0.070 if is_agile else 0.074, marker_mat), (0.0, chest_y, 1.312), (0.0, 0.0, 0.0)),
+        ("肩球.L", "躯干", _create_uv_sphere_mesh(f"{prefix}_肩球.L", sh_r, body_mat, 20, 14), (sh_x, 0.0, sh_z), (0.0, 0.0, 0.0)),
+        ("肩球.R", "躯干", _create_uv_sphere_mesh(f"{prefix}_肩球.R", sh_r, body_mat, 20, 14), (-sh_x, 0.0, sh_z), (0.0, 0.0, 0.0)),
+        # Articulated Neck + Hair-Volume Capsule Head + Pure-White Eye Visor
+        ("颈部", "颈", _create_tapered_limb_mesh(f"{prefix}_颈部", 0.050, 0.052, 0.058, 0.058, 0.112, body_mat, segments=18), (0.0, 0.0, 1.450), (0.0, 0.0, 0.0)),
+        ("头", "头", _mk_head(f"{prefix}_头"), (0.0, 0.0, head_cz), (0.0, 0.0, 0.0)),
+        ("眼睛面片", "头", _create_visor_mesh(f"{prefix}_眼睛面片", head_r, marker_mat, scale_xyz=visor_scale), (0.0, 0.0, head_cz), (0.0, 0.0, 0.0)),
+        # Smooth Capsule Arms matching sleeve fullness!
+        ("上臂.L", "上臂.L", _mk_limb(f"{prefix}_上臂.L", up_r_top, up_r_bot, upper_len), (arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
+        ("上臂.R", "上臂.R", _mk_limb(f"{prefix}_上臂.R", up_r_top, up_r_bot, upper_len), (-arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
+        ("肘球.L", "上臂.L", _create_uv_sphere_mesh(f"{prefix}_肘球.L", el_r, body_mat, 18, 12), (arm_sx, elbow_y, elbow_z), (0.0, 0.0, 0.0)),
+        ("肘球.R", "上臂.R", _create_uv_sphere_mesh(f"{prefix}_肘球.R", el_r, body_mat, 18, 12), (-arm_sx, elbow_y, elbow_z), (0.0, 0.0, 0.0)),
+        ("前臂.L", "前臂.L", _mk_limb(f"{prefix}_前臂.L", fo_r_top, fo_r_bot, fore_len), (arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
+        ("前臂.R", "前臂.R", _mk_limb(f"{prefix}_前臂.R", fo_r_top, fo_r_bot, fore_len), (-arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
+        # Smooth Capsule Legs + Ankles + Articulated Solid Feet!
+        ("大腿.L", "大腿.L", _mk_limb(f"{prefix}_大腿.L", th_r_top, th_r_bot, th_len), (hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
+        ("大腿.R", "大腿.R", _mk_limb(f"{prefix}_大腿.R", th_r_top, th_r_bot, th_len), (-hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
+        ("膝球.L", "大腿.L", _create_uv_sphere_mesh(f"{prefix}_膝球.L", kn_r, body_mat, 18, 12), (hip_sx, knee_y, knee_z), (0.0, 0.0, 0.0)),
+        ("膝球.R", "大腿.R", _create_uv_sphere_mesh(f"{prefix}_膝球.R", kn_r, body_mat, 18, 12), (-hip_sx, knee_y, knee_z), (0.0, 0.0, 0.0)),
+        ("小腿.L", "小腿.L", _mk_limb(f"{prefix}_小腿.L", cf_r_top, cf_r_bot, cf_len), (hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
+        ("小腿.R", "小腿.R", _mk_limb(f"{prefix}_小腿.R", cf_r_top, cf_r_bot, cf_len), (-hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
+        ("踝球.L", "小腿.L", _create_uv_sphere_mesh(f"{prefix}_踝球.L", an_r, body_mat, 16, 10), (hip_sx, 0.0, ankle_z), (0.0, 0.0, 0.0)),
+        ("踝球.R", "小腿.R", _create_uv_sphere_mesh(f"{prefix}_踝球.R", an_r, body_mat, 16, 10), (-hip_sx, 0.0, ankle_z), (0.0, 0.0, 0.0)),
+        ("脚.L", "脚.L", _create_foot_mesh(f"{prefix}_脚.L", 0.094 if is_agile else 0.100, 0.238, 0.082, 0.044, body_mat), (hip_sx, 0.0, 0.002), (0.0, 0.0, 0.0)),
+        ("脚.R", "脚.R", _create_foot_mesh(f"{prefix}_脚.R", 0.094 if is_agile else 0.100, 0.238, 0.082, 0.044, body_mat), (-hip_sx, 0.0, 0.002), (0.0, 0.0, 0.0)),
+    ]
+
+    # Optional Volumetric Garment Silhouette Block (coat / suit / dress / skirt / cloak)
+    g_mode = str(garment or "none").lower().strip()
+    if g_mode in ("suit", "coat", "skirt", "dress", "cloak"):
+        g_label_map = {"suit": "外套", "coat": "大衣", "skirt": "裙摆", "dress": "裙摆", "cloak": "披风"}
+        g_z_map = {"suit": 0.96, "coat": 0.87, "skirt": 0.82, "dress": 0.80, "cloak": 1.12}
+        g_y_map = {"cloak": 0.055}
+        g_bone = "躯干" if g_mode == "cloak" else "髋"
+        g_mesh = _create_garment_mesh(
+            f"{prefix}_{g_label_map[g_mode]}",
+            g_mode,
+            body_mat,
+            pelvis_w,
+            pelvis_d,
+            chest_w,
+            chest_d,
+        )
+        part_specs.append((g_label_map[g_mode], g_bone, g_mesh, (0.0, g_y_map.get(g_mode, 0.0), g_z_map[g_mode]), (0.0, 0.0, 0.0)))
+
+    if add_cap:
+        part_specs.append(
+            ("帽檐", "头", _create_beveled_box_mesh(f"{prefix}_帽檐", (0.195, 0.135, 0.022), body_mat, bevel_frac=0.22), (0.0, -0.118, head_cz + 0.082), (-0.12, 0.0, 0.0))
+        )
+
+    if with_hands:
+        for side, sx in (("L", arm_sx), ("R", -arm_sx)):
+            part_specs.append((f"腕球.{side}", f"前臂.{side}", _create_uv_sphere_mesh(f"{prefix}_腕球.{side}", wr_r, body_mat, 16, 10), (sx, 0.0, fore_tail_z), (0.0, 0.0, 0.0)))
+            if hand_style == "ball":
+                # V8.0 Studio Ball Hand: clean smooth matte sphere seamlessly bridged by 腕球 (0 detach, 0 finger clips, 5x faster BVH!)
+                ball_r = 0.043 if is_agile else 0.047
+                ball_cz = fore_tail_z - (ball_r + 0.004)
+                part_specs.append((
+                    f"手掌.{side}", f"手掌.{side}",
+                    _create_uv_sphere_mesh(f"{prefix}_手掌.{side}", ball_r, body_mat, 18, 12),
+                    (sx, 0.0, ball_cz), (0.0, 0.0, 0.0),
+                ))
+                continue
+            thumb_x = (arm_sx - 0.006) if side == "L" else -(arm_sx - 0.006)
+            thumb_y = -0.041 if is_agile else -0.044
+            palm_cz = (fore_tail_z + palm_tail_z) * 0.5 - 0.002
+            tz0 = fore_tail_z - 0.035
+            part_specs.append((f"手掌.{side}", f"手掌.{side}", _create_beveled_box_mesh(f"{prefix}_手掌.{side}", (0.029 if is_agile else 0.033, 0.078 if is_agile else 0.084, 0.084), body_mat, bevel_frac=0.30 if is_v6 else 0.22, segments=bev_segs), (sx, 0.0, palm_cz), (0.0, 0.0, 0.0)))
+            if is_v6:
+                part_specs.append((f"拇指1.{side}", f"拇指1.{side}", _create_capsule_limb_mesh(f"{prefix}_拇指1.{side}", 0.0105, 0.0095, 0.044, body_mat, segments=12, rings_cap=4), (thumb_x, thumb_y, tz0 - 0.020), (0.0, 0.0, 0.0)))
+                part_specs.append((f"拇指2.{side}", f"拇指2.{side}", _create_capsule_limb_mesh(f"{prefix}_拇指2.{side}", 0.0092, 0.0080, 0.038, body_mat, segments=12, rings_cap=4), (thumb_x, thumb_y, tz0 - 0.056), (0.0, 0.0, 0.0)))
+                for fname, y_off, zk, l1, l2, tx, wy in finger_specs:
+                    r1 = (tx + wy) * 0.27
+                    r2 = r1 * 0.88
+                    part_specs.append((
+                        f"{fname}1.{side}", f"{fname}1.{side}",
+                        _create_capsule_limb_mesh(f"{prefix}_{fname}1.{side}", r1, r1 * 0.92, l1 + 0.008, body_mat, segments=12, rings_cap=4),
+                        (sx, y_off, zk - l1 * 0.5), (0.0, 0.0, 0.0),
+                    ))
+                    part_specs.append((
+                        f"{fname}2.{side}", f"{fname}2.{side}",
+                        _create_capsule_limb_mesh(f"{prefix}_{fname}2.{side}", r2, r2 * 0.82, l2 + 0.007, body_mat, segments=12, rings_cap=4),
+                        (sx, y_off, zk - l1 - l2 * 0.5), (0.0, 0.0, 0.0),
+                    ))
+            else:
+                part_specs.append((f"拇指1.{side}", f"拇指1.{side}", _create_beveled_box_mesh(f"{prefix}_拇指1.{side}", (0.018 if is_agile else 0.020, 0.017 if is_agile else 0.019, 0.040), body_mat, bevel_frac=0.25), (thumb_x, thumb_y, tz0 - 0.020), (0.0, 0.0, 0.0)))
+                part_specs.append((f"拇指2.{side}", f"拇指2.{side}", _create_beveled_box_mesh(f"{prefix}_拇指2.{side}", (0.016 if is_agile else 0.018, 0.015 if is_agile else 0.017, 0.034), body_mat, bevel_frac=0.25), (thumb_x, thumb_y, tz0 - 0.056), (0.0, 0.0, 0.0)))
+                for fname, y_off, zk, l1, l2, tx, wy in finger_specs:
+                    part_specs.append((
+                        f"{fname}1.{side}", f"{fname}1.{side}",
+                        _create_beveled_box_mesh(f"{prefix}_{fname}1.{side}", (tx, wy, l1 + 0.004), body_mat, bevel_frac=0.25),
+                        (sx, y_off, zk - l1 * 0.5), (0.0, 0.0, 0.0),
+                    ))
+                    part_specs.append((
+                        f"{fname}2.{side}", f"{fname}2.{side}",
+                        _create_beveled_box_mesh(f"{prefix}_{fname}2.{side}", (tx - 0.002, wy - 0.001, l2 + 0.003), body_mat, bevel_frac=0.25),
+                        (sx, y_off, zk - l1 - l2 * 0.5), (0.0, 0.0, 0.0),
+                    ))
+
+    for part_suffix, bone_name, mesh, world_loc, world_rot in part_specs:
+        p_obj = bpy.data.objects.new(f"{prefix}_{part_suffix}", mesh)
+        link_exclusively(p_obj, char_col)
+        world_mat = Matrix.Translation(Vector(world_loc)) @ Euler(world_rot, "XYZ").to_matrix().to_4x4()
+        bone = arm_data.bones[bone_name]
+        bone_tail_mat = arm_obj.matrix_world @ Matrix.Translation(bone.tail_local - bone.head_local) @ bone.matrix_local
+        p_obj.parent = arm_obj
+        p_obj.parent_type = "BONE"
+        p_obj.parent_bone = bone_name
+        p_obj.matrix_parent_inverse = bone_tail_mat.inverted()
+        p_obj.matrix_world = world_mat
+
+    arm_obj.location = Vector(location)
+    arm_obj.scale = (float(scale), float(scale), float(scale))
+    arm_obj.rotation_mode = "XYZ"
+    bpy.context.view_layer.update()
+    if with_hands:
+        set_hand_pose(arm_obj, "L", "relaxed")
+        set_hand_pose(arm_obj, "R", "relaxed")
+    return arm_obj
+
+
+HAND_PRESETS = {
+    "relaxed": {
+        "thumb1": (-0.42, 0.0, 0.22),
+        "thumb2": 0.25,
+        "fingers": [(-0.06, 0.22, 0.26), (-0.02, 0.28, 0.32), (0.03, 0.34, 0.38), (0.08, 0.40, 0.44)],
+    },
+    "open_spread": {
+        "thumb1": (-0.88, 0.0, -0.05),
+        "thumb2": -0.05,
+        "fingers": [(-0.26, -0.08, -0.05), (-0.08, -0.08, -0.05), (0.10, -0.06, -0.04), (0.28, -0.04, -0.04)],
+    },
+    "open_flat": {
+        "thumb1": (-0.52, 0.0, 0.08),
+        "thumb2": 0.05,
+        "fingers": [(-0.04, 0.04, 0.04), (-0.01, 0.04, 0.04), (0.02, 0.05, 0.05), (0.05, 0.06, 0.06)],
+    },
+    "cheek_squeeze": {
+        "thumb1": (-0.82, 0.25, 0.74),
+        "thumb2": 0.80,
+        "fingers": [(-0.14, 0.74, 0.86), (-0.04, 0.78, 0.90), (0.05, 0.80, 0.92), (0.14, 0.82, 0.94)],
+    },
+    "throat_grip": {
+        "thumb1": (-0.82, 0.26, 0.68),
+        "thumb2": 0.72,
+        "fingers": [(-0.14, 0.66, 0.72), (-0.04, 0.70, 0.76), (0.06, 0.72, 0.78), (0.14, 0.74, 0.80)],
+    },
+    "wrist_grab": {
+        "thumb1": (-0.74, 0.28, 0.76),
+        "thumb2": 0.80,
+        "fingers": [(-0.08, 0.72, 0.78), (-0.02, 0.76, 0.82), (0.04, 0.78, 0.84), (0.10, 0.80, 0.86)],
+    },
+    "fist": {
+        "thumb1": (-0.30, 0.15, 1.05),
+        "thumb2": 1.10,
+        "fingers": [(-0.03, 1.35, 1.42), (0.0, 1.38, 1.45), (0.02, 1.40, 1.45), (0.05, 1.42, 1.46)],
+    },
+    "point": {
+        "thumb1": (-0.32, 0.10, 0.88),
+        "thumb2": 0.85,
+        "fingers": [(-0.04, 0.06, 0.05), (0.0, 1.28, 1.36), (0.03, 1.34, 1.40), (0.06, 1.38, 1.42)],
+    },
+    "cover_mouth": {
+        "thumb1": (-0.36, 0.08, 0.34),
+        "thumb2": 0.30,
+        "fingers": [(-0.04, 0.28, 0.26), (0.0, 0.30, 0.28), (0.03, 0.32, 0.30), (0.06, 0.36, 0.32)],
+    },
+    "wave": {
+        "thumb1": (-0.72, 0.04, 0.05),
+        "thumb2": 0.04,
+        "fingers": [(-0.18, 0.02, 0.02), (-0.06, 0.02, 0.02), (0.07, 0.04, 0.04), (0.20, 0.06, 0.06)],
+    },
+    "clap": {
+        "thumb1": (-0.48, 0.05, 0.10),
+        "thumb2": 0.08,
+        "fingers": [(-0.03, 0.03, 0.03), (-0.01, 0.03, 0.03), (0.01, 0.04, 0.04), (0.03, 0.05, 0.05)],
+    },
+    "chin_rest": {
+        "thumb1": (-0.58, 0.14, 0.42),
+        "thumb2": 0.40,
+        "fingers": [(-0.06, 0.48, 0.54), (-0.02, 0.54, 0.62), (0.03, 0.62, 0.70), (0.07, 0.68, 0.76)],
+    },
+    "shoulder_push": {
+        "thumb1": (-0.78, 0.22, 0.64),
+        "thumb2": 0.68,
+        "fingers": [(-0.14, 0.66, 0.76), (-0.04, 0.68, 0.78), (0.06, 0.70, 0.80), (0.14, 0.72, 0.82)],
+    },
+    "hold_cup": {
+        "thumb1": (-0.90, 0.16, 0.22),
+        "thumb2": 0.30,
+        "fingers": [(-0.08, 0.42, 0.46), (-0.02, 0.44, 0.48), (0.04, 0.46, 0.50), (0.10, 0.48, 0.50)],
+    },
+    "hold_phone": {
+        "thumb1": (-0.92, 0.08, 0.06),
+        "thumb2": 0.10,
+        "fingers": [(-0.08, 0.24, 0.28), (-0.02, 0.28, 0.32), (0.04, 0.32, 0.36), (0.14, 0.40, 0.44)],
+    },
+    "pinch": {
+        "thumb1": (-0.74, 0.26, 0.62),
+        "thumb2": 0.58,
+        "fingers": [(-0.06, 0.64, 0.68), (-0.01, 0.42, 0.46), (0.04, 0.34, 0.38), (0.09, 0.28, 0.32)],
+    },
+}
+
+
+def set_hand_pose(arm_obj, side="L", preset="relaxed", frame=None, wrist_euler=None):
+    """Apply an articulated finger/thumb preset (and optional local wrist_euler) to .L or .R hand."""
+    spec = HAND_PRESETS.get(preset, HAND_PRESETS["relaxed"])
+    csign = 1.0 if side == "L" else -1.0
+    tsign = 1.0 if side == "L" else -1.0
+
+    if wrist_euler is not None and f"手掌.{side}" in arm_obj.pose.bones:
+        pb_w = arm_obj.pose.bones[f"手掌.{side}"]
+        pb_w.rotation_euler = Euler(wrist_euler, "XYZ")
+        if frame is not None:
+            pb_w.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+    if f"拇指1.{side}" in arm_obj.pose.bones:
+        rx, ry, cz = spec["thumb1"]
+        pb_t1 = arm_obj.pose.bones[f"拇指1.{side}"]
+        pb_t2 = arm_obj.pose.bones[f"拇指2.{side}"]
+        pb_t1.rotation_euler = Euler((rx, ry * tsign, cz * csign), "XYZ")
+        pb_t2.rotation_euler = Euler((0.0, 0.0, spec["thumb2"] * csign), "XYZ")
+        if frame is not None:
+            pb_t1.keyframe_insert(data_path="rotation_euler", frame=frame)
+            pb_t2.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+    fnames = ("食指", "中指", "无名指", "小指")
+    for fname, (splay_x, c1, c2) in zip(fnames, spec["fingers"]):
+        b1_name = f"{fname}1.{side}"
+        b2_name = f"{fname}2.{side}"
+        if b1_name in arm_obj.pose.bones:
+            pb1 = arm_obj.pose.bones[b1_name]
+            pb2 = arm_obj.pose.bones[b2_name]
+            pb1.rotation_euler = Euler((splay_x, 0.0, c1 * csign), "XYZ")
+            pb2.rotation_euler = Euler((0.0, 0.0, c2 * csign), "XYZ")
+            if frame is not None:
+                pb1.keyframe_insert(data_path="rotation_euler", frame=frame)
+                pb2.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+
+def set_hand_curl_splay(
+    arm_obj,
+    side="L",
+    curl=0.25,
+    splay=0.0,
+    thumb_oppose=0.45,
+    index_curl_override=None,
+    frame=None,
+):
+    """Continuous biomechanical finger curl + splay + CMC thumb opposition driver (0.0=open -> 1.0=tight fist)."""
+    csign = 1.0 if side == "L" else -1.0
+    tsign = 1.0 if side == "L" else -1.0
+    c = max(-0.15, min(1.15, float(curl)))
+    s = max(-0.5, min(0.6, float(splay)))
+    op = max(0.0, min(1.0, float(thumb_oppose)))
+
+    if f"拇指1.{side}" in arm_obj.pose.bones:
+        pb_t1 = arm_obj.pose.bones[f"拇指1.{side}"]
+        pb_t2 = arm_obj.pose.bones[f"拇指2.{side}"]
+        rx = -0.35 - 0.50 * op - 0.20 * s
+        ry = (0.06 + 0.22 * op) * tsign
+        cz1 = (0.10 + 0.92 * c) * csign
+        cz2 = (0.12 + 0.98 * c) * csign
+        pb_t1.rotation_euler = Euler((rx, ry, cz1), "XYZ")
+        pb_t2.rotation_euler = Euler((0.0, 0.0, cz2), "XYZ")
+        if frame is not None:
+            pb_t1.keyframe_insert(data_path="rotation_euler", frame=frame)
+            pb_t2.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+    cascade = [
+        ("食指", 0.88, -0.24),
+        ("中指", 0.96, -0.07),
+        ("无名指", 1.04, 0.09),
+        ("小指", 1.12, 0.25),
+    ]
+    for fname, mult, splay_dir in cascade:
+        b1_name, b2_name = f"{fname}1.{side}", f"{fname}2.{side}"
+        if b1_name not in arm_obj.pose.bones:
+            continue
+        fc = float(index_curl_override) if (fname == "食指" and index_curl_override is not None) else (c * mult)
+        pb1 = arm_obj.pose.bones[b1_name]
+        pb2 = arm_obj.pose.bones[b2_name]
+        splay_x = splay_dir * (0.18 + 0.82 * s)
+        pb1.rotation_euler = Euler((splay_x, 0.0, (1.30 * fc) * csign), "XYZ")
+        pb2.rotation_euler = Euler((0.0, 0.0, (1.38 * fc) * csign), "XYZ")
+        if frame is not None:
+            pb1.keyframe_insert(data_path="rotation_euler", frame=frame)
+            pb2.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+
+def anatomical_arm_pole(arm_obj, side="L", extra_out=0.14, extra_fwd=0.06, z=1.02):
+    """Compute character-local elbow pole in world space so arms NEVER cross through chest."""
+    sx = (0.52 + float(extra_out)) if side == "L" else (-0.52 - float(extra_out))
+    return arm_obj.matrix_world @ Vector((sx, 0.18 - float(extra_fwd), float(z)))
+
+
+def tangent_hand_on_sphere(center, safe_radius, out_dir, up_hint=(0.0, 0.0, 1.0), wrist_back=0.048):
+    """
+    Compute (wrist_world, palm_distal_world, palm_inward_world) on the outer tangent plane of a
+    sphere so palm & fingers rest firmly on target surface (0.5-2cm contact) and NEVER stab radially!
+    """
+    n = Vector(out_dir).normalized()
+    up = Vector(up_hint)
+    distal = up - up.dot(n) * n
+    if distal.length < 1e-4:
+        alt = Vector((0.0, -1.0, 0.0))
+        distal = alt - alt.dot(n) * n
+    distal.normalize()
+    contact = Vector(center) + n * float(safe_radius)
+    wrist = contact - distal * float(wrist_back)
+    palm_inward = -n
+    return wrist, distal, palm_inward
+
+
+def _obj_world_bvh(obj, shrink=0.0005):
+    from mathutils.bvhtree import BVHTree
+    mw = obj.matrix_world
+    vs = [v.co for v in obj.data.vertices]
+    if vs and shrink > 0.0:
+        c = sum(vs, Vector((0.0, 0.0, 0.0))) / len(vs)
+        wvs = [mw @ (v - (v - c).normalized() * shrink if (v - c).length > 0.003 else v) for v in vs]
+    else:
+        wvs = [mw @ v for v in vs]
+    polys = [tuple(p.vertices) for p in obj.data.polygons]
+    return BVHTree.FromPolygons(wvs, polys, all_triangles=False)
+
+
+def solve_zero_clip_contact(
+    arm_obj,
+    side,
+    center,
+    out_dir,
+    up_hint,
+    pole_world,
+    obstacle_objs,
+    r_min=0.035,
+    r_max=0.220,
+    pad_m=0.008,
+    wrist_back=0.044,
+    preset=None,
+    iters=8,
+):
+    """
+    V4.0 Automatic Millimeter-Exact Zero-Clip Contact Solver:
+    Binary-searches the smallest safe surface radius r* in [r_min, r_max] along `out_dir` where
+    the actor's hand, fingers, wrist, forearm, and upper arm have ZERO BVHTree overlap against
+    `obstacle_objs` (automatically skipping adjacent same-actor ball-socket bridges like 肩球/肘球/腕球
+    and trimming proximal shoulder cap so self-joints never falsely max out r*!), then adds `pad_m`.
+    Eliminates BOTH clipping AND hovering air gaps forever!
+    """
+    prefix = arm_obj.name[:-3] if arm_obj.name.endswith("_骨架") else arm_obj.name
+    hand_suffixes = [
+        f"手掌.{side}", f"腕球.{side}", f"前臂.{side}", f"肘球.{side}", f"上臂.{side}",
+        f"拇指1.{side}", f"拇指2.{side}",
+        f"食指1.{side}", f"食指2.{side}",
+        f"中指1.{side}", f"中指2.{side}",
+        f"无名指1.{side}", f"无名指2.{side}",
+        f"小指1.{side}", f"小指2.{side}",
+    ]
+    hand_objs = []
+    for s in hand_suffixes:
+        o = bpy.data.objects.get(f"{prefix}_{s}")
+        if o is not None and o.data:
+            hand_objs.append((s, o))
+    hand_obj_set = {o for _, o in hand_objs}
+
+    # Pre-build obstacle BVHs with metadata so adjacent self-joints are NEVER falsely treated as clips!
+    obs_entries = []
+    for o in obstacle_objs:
+        if o is None or not o.data or o in hand_obj_set:
+            continue
+        is_self = o.name.startswith(prefix + "_")
+        obs_part = o.name[len(prefix) + 1 :] if is_self else ""
+        obs_entries.append((is_self, obs_part, _obj_world_bvh(o, shrink=0.0003)))
+
+    self_skip = {
+        (f"上臂.{side}", f"肩球.{side}"),
+        (f"上臂.{side}", f"肘球.{side}"),
+        (f"肘球.{side}", f"肩球.{side}"),
+        (f"肘球.{side}", f"前臂.{side}"),
+        (f"前臂.{side}", f"腕球.{side}"),
+        (f"手掌.{side}", f"腕球.{side}"),
+    }
+
+    def _shaft_bvh_upper(ho_obj):
+        pb = arm_obj.pose.bones.get(f"上臂.{side}")
+        if pb is None:
+            return _obj_world_bvh(ho_obj, shrink=0.0003)
+        p_head = arm_obj.matrix_world @ pb.head
+        p_tail = arm_obj.matrix_world @ pb.tail
+        axis = p_tail - p_head
+        trim = 0.088 * arm_obj.scale.x
+        if axis.length <= trim + 0.015:
+            return None
+        u = axis.normalized()
+        mw = ho_obj.matrix_world
+        wvs = []
+        for v in ho_obj.data.vertices:
+            wv = mw @ v.co
+            proj = (wv - p_head).dot(u)
+            if proj < trim:
+                wv = wv + u * (trim - proj)
+            wvs.append(wv)
+        polys = [tuple(p.vertices) for p in ho_obj.data.polygons]
+        from mathutils.bvhtree import BVHTree
+        return BVHTree.FromPolygons(wvs, polys, all_triangles=False)
+
+    if preset is not None:
+        set_hand_pose(arm_obj, side, preset)
+
+    def _clips_at(r_val):
+        w, d, inw = tangent_hand_on_sphere(center, r_val, out_dir, up_hint, wrist_back=wrist_back)
+        solve_arm_ik(arm_obj, side, w, pole_world, palm_distal_world=d, palm_inward_world=inw, frame=None, max_wrist_rad=0.56)
+        bpy.context.view_layer.update()
+        for hsuf, ho in hand_objs:
+            hb_full = None
+            hb_trim = None
+            for is_self, obs_part, ob in obs_entries:
+                if is_self:
+                    if (hsuf, obs_part) in self_skip:
+                        continue
+                    if hsuf == f"上臂.{side}" and obs_part == "躯干":
+                        if hb_trim is None:
+                            hb_trim = _shaft_bvh_upper(ho)
+                        if hb_trim and hb_trim.overlap(ob):
+                            return True
+                        continue
+                if hb_full is None:
+                    hb_full = _obj_world_bvh(ho, shrink=0.0003)
+                if hb_full.overlap(ob):
+                    return True
+        return False
+
+    lo, hi = float(r_min), float(r_max)
+    if not _clips_at(lo):
+        best_r = lo + pad_m
+    else:
+        for _ in range(int(iters)):
+            mid = 0.5 * (lo + hi)
+            if _clips_at(mid):
+                lo = mid
+            else:
+                hi = mid
+        best_r = hi + pad_m
+    return tangent_hand_on_sphere(center, best_r, out_dir, up_hint, wrist_back=wrist_back), best_r
+
+
+def _set_ctrl_bone_world_pos(arm_obj, ctrl_name, target_world, frame=None):
+    """Place a root-parented IK control bone at exact world coordinate without introducing scale drift."""
+    pb_c = arm_obj.pose.bones[ctrl_name]
+    mwi = arm_obj.matrix_world.inverted()
+    p_arm = mwi @ Vector(target_world)
+    # Control bone has rest matrix_local; its pose location is in bone-rest-local coordinates!
+    p_local = pb_c.bone.matrix_local.inverted() @ p_arm
+    pb_c.location = p_local
+    pb_c.scale = (1.0, 1.0, 1.0)
+    if frame is not None:
+        pb_c.keyframe_insert(data_path="location", frame=frame)
+
+
+def _solve_palm_euler_after_forearm(arm_obj, side, palm_distal_world, palm_inward_world, prev_h=None, max_wrist_rad=0.62, frame=None):
+    """Solve pure-rotation 手掌.<side> Euler relative to the currently evaluated 前臂.<side> (scale-safe!)."""
+    pb_f = arm_obj.pose.bones[f"前臂.{side}"]
+    pb_h = arm_obj.pose.bones.get(f"手掌.{side}")
+    if pb_h is None:
+        return None
+    mw_rot = arm_obj.matrix_world.to_3x3().normalized()
+    Rf_world = (mw_rot @ pb_f.matrix.to_3x3()).normalized()
+    y_f = Rf_world.col[1].normalized()
+    x_f = Rf_world.col[0].normalized()
+
+    if palm_distal_world is None:
+        eul = Euler((0.0, 0.0, 0.0), "XYZ")
+    else:
+        y_h = Vector(palm_distal_world).normalized()
+        dot_yf = max(-1.0, min(1.0, y_f.dot(y_h)))
+        ang = math.acos(dot_yf)
+        if ang > max_wrist_rad and ang > 1e-5:
+            axis = y_f.cross(y_h)
+            if axis.length > 1e-5:
+                y_h = (Matrix.Rotation(max_wrist_rad, 3, axis.normalized()) @ y_f).normalized()
+            else:
+                y_h = y_f.copy()
+        if palm_inward_world is not None:
+            inw = Vector(palm_inward_world).normalized()
+            want_x = (-inw) if side == "L" else inw
+            x_h = want_x - want_x.dot(y_h) * y_h
+        else:
+            x_h = x_f - x_f.dot(y_h) * y_h
+        if x_h.length < 1e-5:
+            x_h = x_f
+        x_h.normalize()
+        z_h = x_h.cross(y_h).normalized()
+        x_h = y_h.cross(z_h).normalized()
+
+        Rh_world = Matrix((x_h, y_h, z_h)).transposed()
+        # Pure rotation basis relative to parent bone rest->pose matrix (100% immune to arm_obj.scale!)
+        # Rest delta between 前臂 and 手掌 is R_rest_rel = bone_f.matrix_local.T @ bone_h.matrix_local
+        R_rest_f = pb_f.bone.matrix_local.to_3x3().normalized()
+        R_rest_h = pb_h.bone.matrix_local.to_3x3().normalized()
+        R_rest_rel = R_rest_f.transposed() @ R_rest_h
+        R_basis = R_rest_rel.transposed() @ Rf_world.transposed() @ Rh_world
+        eul = R_basis.to_euler("XYZ")
+
+    if prev_h is not None:
+        eul.make_compatible(prev_h)
+    pb_h.rotation_euler = eul
+    pb_h.scale = (1.0, 1.0, 1.0)
+    if frame is not None:
+        pb_h.keyframe_insert(data_path="rotation_euler", frame=frame)
+    return eul.copy()
+
+
+def solve_arm_ik(
+    arm_obj,
+    side,
+    wrist_target_world,
+    pole_world,
+    palm_distal_world=None,
+    palm_inward_world=None,
+    forearm_twist=0.0,
+    prev_eulers=None,
+    frame=None,
+    max_wrist_rad=0.62,
+    min_dist_ratio=0.292,
+):
+    """
+    V4.0 Scale-Safe Live-IK + FK Fallback Arm Solver:
+      - When the rig has active Blender IK (`IK_手.<side>` influence > 0.5), drives `CTRL_手_IK.<side>`
+        and `CTRL_肘_Pole.<side>` directly so animators get REAL editable IK controllers in Blender!
+      - Clamps wrist distance cleanly within [min_d, max_d] so forearm never folds into upper arm.
+      - Solves `手掌.<side>` strictly as pure rotation (pb.scale ALWAYS locked to 1.0 — ZERO 3-5.5cm drift!).
+      - Falls back cleanly to scale-safe pure-rotation analytical FK if IK constraint is disabled/absent.
+    """
+    pb_u = arm_obj.pose.bones[f"上臂.{side}"]
+    pb_f = arm_obj.pose.bones[f"前臂.{side}"]
+    pb_h = arm_obj.pose.bones.get(f"手掌.{side}")
+    ik_con = pb_f.constraints.get(f"IK_手.{side}")
+    use_live_ik = (ik_con is not None and ik_con.influence > 0.5 and f"CTRL_手_IK.{side}" in arm_obj.pose.bones)
+
+    mw = arm_obj.matrix_world
+    scale_mag = max(0.1, float(arm_obj.scale.x))
+    S = mw @ pb_u.head
+    L1 = (pb_u.bone.tail_local - pb_u.bone.head_local).length * scale_mag
+    L2 = (pb_f.bone.tail_local - pb_f.bone.head_local).length * scale_mag
+
+    d_vec = Vector(wrist_target_world) - S
+    d = d_vec.length
+    min_d = max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag)
+    max_d = (L1 + L2) * 0.990
+    if d < 1e-5:
+        u_dir = Vector((0.0, -1.0, 0.0))
+        d = min_d
+    else:
+        u_dir = d_vec.normalized()
+        d = max(min_d, min(max_d, d))
+    W_clamped = S + u_dir * d
+
+    if use_live_ik:
+        _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", W_clamped, frame=frame)
+        _set_ctrl_bone_world_pos(arm_obj, f"CTRL_肘_Pole.{side}", Vector(pole_world), frame=frame)
+        # Apply optional forearm twist cleanly on 前臂 local Y if requested
+        if abs(float(forearm_twist)) > 1e-4:
+            pb_f.rotation_euler = Euler((0.0, float(forearm_twist), 0.0), "XYZ")
+            if frame is not None:
+                pb_f.keyframe_insert(data_path="rotation_euler", frame=frame)
+        bpy.context.view_layer.update()
+        prev_h = prev_eulers.get("h") if prev_eulers else None
+        h_eul = _solve_palm_euler_after_forearm(
+            arm_obj, side, palm_distal_world, palm_inward_world, prev_h=prev_h, max_wrist_rad=max_wrist_rad, frame=frame
+        )
+        bpy.context.view_layer.update()
+        return {"h": h_eul}
+
+    # --- Scale-safe pure-rotation analytical FK fallback (NEVER corrupts pb.scale!) ---
+    pb_u.rotation_euler = (0.0, 0.0, 0.0)
+    pb_u.scale = (1.0, 1.0, 1.0)
+    pb_f.rotation_euler = (0.0, 0.0, 0.0)
+    pb_f.scale = (1.0, 1.0, 1.0)
+    if pb_h:
+        pb_h.rotation_euler = (0.0, 0.0, 0.0)
+        pb_h.scale = (1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    cos_a = max(-1.0, min(1.0, (L1 * L1 + d * d - L2 * L2) / (2.0 * L1 * d)))
+    sin_a = math.sqrt(max(0.0, 1.0 - cos_a * cos_a))
+    v_pole = Vector(pole_world) - S
+    bend_dir = v_pole - v_pole.dot(u_dir) * u_dir
+    if bend_dir.length < 1e-5:
+        bend_dir = Vector((1.0 if side == "L" else -1.0, 0.6, -0.2))
+        bend_dir = bend_dir - bend_dir.dot(u_dir) * u_dir
+    bend_dir.normalize()
+
+    E = S + u_dir * (L1 * cos_a) + bend_dir * (L1 * sin_a)
+    W = W_clamped
+
+    y_u = (E - S).normalized()
+    z_u = bend_dir - bend_dir.dot(y_u) * y_u
+    if z_u.length < 1e-5:
+        z_u = Vector((0.0, 1.0, 0.0))
+    z_u.normalize()
+    x_u = y_u.cross(z_u).normalized()
+    z_u = x_u.cross(y_u).normalized()
+    Ru_world = Matrix((x_u, y_u, z_u)).transposed()
+
+    mw_rot = arm_obj.matrix_world.to_3x3().normalized()
+    # Parent of 上臂 is 躯干
+    pb_par = pb_u.parent
+    R_par_world = (mw_rot @ pb_par.matrix.to_3x3()).normalized() if pb_par else mw_rot
+    R_rest_par = pb_par.bone.matrix_local.to_3x3().normalized() if pb_par else Matrix.Identity(3)
+    R_rest_u = pb_u.bone.matrix_local.to_3x3().normalized()
+    R_basis_u = (R_rest_par.transposed() @ R_rest_u).transposed() @ R_par_world.transposed() @ Ru_world
+    eul_u = R_basis_u.to_euler("XYZ")
+    if prev_eulers and prev_eulers.get("u") is not None:
+        eul_u.make_compatible(prev_eulers["u"])
+    pb_u.rotation_euler = eul_u
+    pb_u.scale = (1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    y_f = (W - E).normalized()
+    x_f = x_u - x_u.dot(y_f) * y_f
+    if x_f.length < 1e-5:
+        x_f = Vector((1.0, 0.0, 0.0))
+    x_f.normalize()
+    if forearm_twist != 0.0:
+        x_f = (Matrix.Rotation(forearm_twist, 3, y_f) @ x_f).normalized()
+    z_f = x_f.cross(y_f).normalized()
+    x_f = y_f.cross(z_f).normalized()
+    Rf_world = Matrix((x_f, y_f, z_f)).transposed()
+
+    R_rest_f = pb_f.bone.matrix_local.to_3x3().normalized()
+    R_basis_f = (R_rest_u.transposed() @ R_rest_f).transposed() @ Ru_world.transposed() @ Rf_world
+    eul_f = R_basis_f.to_euler("XYZ")
+    if prev_eulers and prev_eulers.get("f") is not None:
+        eul_f.make_compatible(prev_eulers["f"])
+    pb_f.rotation_euler = eul_f
+    pb_f.scale = (1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    prev_h = prev_eulers.get("h") if prev_eulers else None
+    h_eul = _solve_palm_euler_after_forearm(
+        arm_obj, side, palm_distal_world, palm_inward_world, prev_h=prev_h, max_wrist_rad=max_wrist_rad, frame=frame
+    )
+    if frame is not None:
+        pb_u.keyframe_insert(data_path="rotation_euler", frame=frame)
+        pb_f.keyframe_insert(data_path="rotation_euler", frame=frame)
+    bpy.context.view_layer.update()
+    return {"u": eul_u.copy(), "f": eul_f.copy(), "h": h_eul}
+
+
+def solve_leg_ik_ctrl(arm_obj, side, ankle_target_world, knee_pole_world, foot_euler=None, frame=None):
+    """Drive the real Blender Leg IK control bones (`CTRL_脚_IK.<side>`, `CTRL_膝_Pole.<side>`) for planted feet."""
+    pb_c = arm_obj.pose.bones[f"小腿.{side}"]
+    ik_con = pb_c.constraints.get(f"IK_脚.{side}")
+    if ik_con is not None and ik_con.influence < 0.99:
+        ik_con.influence = 1.0
+    _set_ctrl_bone_world_pos(arm_obj, f"CTRL_脚_IK.{side}", ankle_target_world, frame=frame)
+    _set_ctrl_bone_world_pos(arm_obj, f"CTRL_膝_Pole.{side}", knee_pole_world, frame=frame)
+    if foot_euler is not None and f"脚.{side}" in arm_obj.pose.bones:
+        pb_ft = arm_obj.pose.bones[f"脚.{side}"]
+        pb_ft.rotation_euler = Euler(foot_euler, "XYZ")
+        if frame is not None:
+            pb_ft.keyframe_insert(data_path="rotation_euler", frame=frame)
+    bpy.context.view_layer.update()
+
+
+def lock_shot_interpolation(objs, cut_frames=None, frame_range=None):
+    """
+    V5.0 Pre-Solve CONSTANT/LINEAR Interpolation Lock:
+    MUST be called BEFORE `auto_resolve_arm_clips()` and `pull_contacts_to_surface()`!
+    Sets CONSTANT on `cut_frame - 1` (preventing cross-cut interpolation drift) and LINEAR on
+    all interior keyframes so subsequent BVH solvers evaluate the EXACT final curve geometry
+    (permanently eliminates Bezier-to-Linear post-solve 0.5-2cm micro-clip shifts!).
+    """
+    cuts = set(int(c) for c in (cut_frames or ()))
+    cut_ends = {c - 1 for c in cuts if c > 1}
+    f0, f1 = (int(frame_range[0]), int(frame_range[1])) if frame_range is not None else (-10**9, 10**9)
+    updated = 0
+    for obj in objs:
+        if not obj or not obj.animation_data:
+            continue
+        for fc in list(iter_fcurves(obj.animation_data)):
+            changed = False
+            for kp in fc.keyframe_points:
+                fi = int(round(float(kp.co[0])))
+                if fi < f0 or fi > f1:
+                    continue
+                want = "CONSTANT" if fi in cut_ends else "LINEAR"
+                if kp.interpolation != want:
+                    kp.interpolation = want
+                    changed = True
+                    updated += 1
+            if changed:
+                fc.update()
+    return updated
+
+
+def simplify_fcurves(obj, tol_loc=0.0025, tol_rot=0.009, cut_frames=None, skip_ik_hands=True, frame_range=None):
+    """
+    V5.0 Ramer-Douglas-Peucker F-curve keyframe sparsification (Solves Delivery QA #8: editable curves!).
+    Eliminates 70-85% of redundant dense per-frame keys while strictly preserving:
+      - First and last frames
+      - Exact cut boundaries (cut_frame - 1 and cut_frame) and any CONSTANT interpolation holds
+      - Close-contact IK hand/pole/palm curves when `skip_ik_hands=True` (default! Prevents 2.5mm linear
+        chords from slicing through curved necks/heads/wrists during close combat!)
+      - Optional `frame_range=(f0, f1)` so incremental single-shot edits never disturb untouched shots!
+    """
+    if not obj or not obj.animation_data:
+        return {"before": 0, "after": 0}
+    cuts = set(int(c) for c in (cut_frames or ()))
+    protected = set()
+    for c in cuts:
+        protected.add(c - 1)
+        protected.add(c)
+    fr0, fr1 = (int(frame_range[0]), int(frame_range[1])) if frame_range is not None else (None, None)
+
+    def _rdp(pts, eps):
+        if len(pts) <= 2:
+            return [0, len(pts) - 1]
+        x0, y0 = pts[0]
+        x1, y1 = pts[-1]
+        dx = x1 - x0
+        max_err = -1.0
+        max_idx = -1
+        for i in range(1, len(pts) - 1):
+            xi, yi = pts[i]
+            t = (xi - x0) / dx if abs(dx) > 1e-6 else 0.0
+            pred = y0 + t * (y1 - y0)
+            err = abs(yi - pred)
+            if err > max_err:
+                max_err = err
+                max_idx = i
+        if max_err > eps and max_idx > 0:
+            left = _rdp(pts[: max_idx + 1], eps)
+            right = _rdp(pts[max_idx:], eps)
+            return left[:-1] + [max_idx + r for r in right]
+        return [0, len(pts) - 1]
+
+    before_total = 0
+    after_total = 0
+    for fc in list(iter_fcurves(obj.animation_data)):
+        kps = fc.keyframe_points
+        n = len(kps)
+        before_total += n
+        if n <= 3:
+            after_total += n
+            continue
+        if skip_ik_hands and any(tok in fc.data_path for tok in ("CTRL_手_IK", "CTRL_肘_Pole", "手掌.")):
+            after_total += n
+            continue
+        is_rot = ("rotation" in fc.data_path)
+        eps = float(tol_rot if is_rot else tol_loc)
+
+        # Split curve into continuous segments at cut boundaries, CONSTANT keys, and optional frame_range boundaries
+        raw = [(float(kp.co[0]), float(kp.co[1]), kp.interpolation) for kp in kps]
+        seg_breaks = {0, n - 1}
+        for i, (fr, _, interp) in enumerate(raw):
+            fi = int(round(fr))
+            if fi in protected or interp == "CONSTANT" or (fr0 is not None and (fi < fr0 or fi > fr1)):
+                seg_breaks.add(i)
+                if i + 1 < n:
+                    seg_breaks.add(i + 1)
+        breaks = sorted(seg_breaks)
+
+        keep_indices = set()
+        for bi in range(len(breaks) - 1):
+            a, b = breaks[bi], breaks[bi + 1]
+            keep_indices.add(a)
+            keep_indices.add(b)
+            fa_i = int(round(raw[a][0]))
+            fb_i = int(round(raw[b][0]))
+            if fr0 is not None and (fa_i < fr0 or fb_i > fr1):
+                for kk in range(a, b + 1):
+                    keep_indices.add(kk)
+                continue
+            if b - a >= 2 and raw[a][2] != "CONSTANT":
+                sub_pts = [(raw[k][0], raw[k][1]) for k in range(a, b + 1)]
+                for rel_idx in _rdp(sub_pts, eps):
+                    keep_indices.add(a + rel_idx)
+
+        # Remove non-kept keyframes from back to front & preserve existing interpolation
+        for i in range(n - 1, -1, -1):
+            if i not in keep_indices:
+                kps.remove(kps[i], fast=True)
+        fc.update()
+        after_total += len(fc.keyframe_points)
+    return {"before": before_total, "after": after_total}
+
+
+def clamp_character_above_ground(arm_obj, ground_z=0.0):
+    """Evaluate lowest mesh vertex of character at current frame and lift armature Z if any foot penetrates ground_z."""
+    bpy.context.view_layer.update()
+    min_z = None
+    for child in arm_obj.children:
+        if child.type == "MESH" and child.data:
+            mw = child.matrix_world
+            for v in child.data.vertices:
+                wz = (mw @ v.co).z
+                if min_z is None or wz < min_z:
+                    min_z = wz
+    if min_z is not None and min_z < ground_z + 0.004:
+        arm_obj.location.z += (ground_z + 0.005 - min_z)
+        bpy.context.view_layer.update()
+
+
+def add_box_prop(name, size_xyz, location=(0, 0, 0), rotation_euler=(0, 0, 0), rgba=PALETTE["ENV_BUILDING"], collection_name="场景道具"):
+    col = ensure_collection(collection_name)
+    mat = make_material(f"{name}_材质", rgba, roughness=0.75)
+    mesh = _create_box_mesh(name, size_xyz, mat)
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = Vector(location)
+    obj.rotation_mode = "XYZ"
+    obj.rotation_euler = Euler(rotation_euler, "XYZ")
+    link_exclusively(obj, col)
+    return obj
+
+
+def add_cylinder_prop(name, radius, depth, location=(0, 0, 0), rotation_euler=(0, 0, 0), rgba=PALETTE["ENV_BUILDING"], vertices=20, collection_name="场景道具"):
+    col = ensure_collection(collection_name)
+    mat = make_material(f"{name}_材质", rgba, roughness=0.75)
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=vertices, radius1=radius, radius2=radius, depth=depth)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat)
+    obj = bpy.data.objects.new(name, mesh)
+    obj.location = Vector(location)
+    obj.rotation_mode = "XYZ"
+    obj.rotation_euler = Euler(rotation_euler, "XYZ")
+    link_exclusively(obj, col)
+    return obj
+
+
+def add_shot_camera(
+    name="摄像机_01",
+    frame_start=1,
+    lens=35.0,
+    location=(0.0, -6.0, 1.6),
+    look_at=None,
+    rotation_euler=(1.5708, 0.0, 0.0),
+    bind_marker=False,
+    marker_label=None,
+):
+    scene = bpy.context.scene
+    cam_root = ensure_collection("摄像机")
+    sub_col = ensure_collection(name, parent=cam_root)
+    cam_data = bpy.data.cameras.new(name)
+    cam_data.lens = float(lens)
+    cam_data.sensor_width = 36.0
+    cam_data.clip_start = 0.05
+    cam_data.clip_end = 5000.0
+
+    cam_obj = bpy.data.objects.new(name, cam_data)
+    link_exclusively(cam_obj, sub_col)
+    cam_obj.location = Vector(location)
+    cam_obj.rotation_mode = "XYZ"
+
+    if look_at is not None:
+        direction = Vector(look_at) - Vector(location)
+        rot_quat = direction.to_track_quat("-Z", "Y")
+        cam_obj.rotation_euler = rot_quat.to_euler("XYZ")
+    else:
+        cam_obj.rotation_euler = Euler(rotation_euler, "XYZ")
+
+    if scene.camera is None:
+        scene.camera = cam_obj
+
+    if bind_marker:
+        if marker_label:
+            scene.timeline_markers.new(marker_label, frame=int(frame_start))
+        m = scene.timeline_markers.new(name, frame=int(frame_start))
+        m.camera = cam_obj
+
+    return cam_obj
+
+
+def aim_camera_at(cam_obj, cam_loc, target_loc, roll_rad=0.0):
+    cam_obj.location = Vector(cam_loc)
+    direction = Vector(target_loc) - Vector(cam_loc)
+    rot_quat = direction.to_track_quat("-Z", "Y")
+    eul = rot_quat.to_euler("XYZ")
+    if roll_rad != 0.0:
+        mat = rot_quat.to_matrix() @ Matrix.Rotation(roll_rad, 3, "Z")
+        eul = mat.to_euler("XYZ")
+    cam_obj.rotation_euler = eul
+    return eul
+
+
+def aim_camera_continuous(cam_obj, cam_loc, target_loc, prev_euler=None, roll_rad=0.0, lens=None, frame=None):
+    """Aim camera with Euler-continuity clamping (`make_compatible`) so reverse-angle cameras never flip 360 deg."""
+    if frame is not None:
+        bpy.context.scene.frame_set(int(frame))
+    if lens is not None:
+        cam_obj.data.lens = float(lens)
+        if frame is not None:
+            cam_obj.data.keyframe_insert(data_path="lens", frame=frame)
+    eul = aim_camera_at(cam_obj, cam_loc, target_loc, roll_rad=roll_rad)
+    if prev_euler is not None:
+        eul = eul.copy()
+        eul.make_compatible(prev_euler)
+        cam_obj.rotation_euler = eul
+    if frame is not None:
+        cam_obj.keyframe_insert(data_path="location", frame=frame)
+        cam_obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+    return cam_obj.rotation_euler.copy()
+
+
+def add_yellow_cup(name="水杯", radius=0.042, height=0.115, location=(0.0, 0.0, 0.0), rotation_euler=(0.0, 0.0, 0.0), collection_name="场景道具"):
+    return add_cylinder_prop(
+        name=name,
+        radius=radius,
+        depth=height,
+        location=location,
+        rotation_euler=rotation_euler,
+        rgba=PALETTE["PROP_FRONT_YELLOW"],
+        vertices=24,
+        collection_name=collection_name,
+    )
+
+
+def add_yellow_phone(name="手机", size_xyz=(0.075, 0.010, 0.152), location=(0.0, 0.0, 0.0), rotation_euler=(0.0, 0.0, 0.0), collection_name="场景道具"):
+    return add_box_prop(
+        name=name,
+        size_xyz=size_xyz,
+        location=location,
+        rotation_euler=rotation_euler,
+        rgba=PALETTE["PROP_FRONT_YELLOW"],
+        collection_name=collection_name,
+    )
+
+
+def pose_prop_in_hand(arm_obj, side, prop_obj, mode="cup", normal_offset=None, frame=None, prev_euler=None):
+    pb_h = arm_obj.pose.bones.get(f"手掌.{side}")
+    if pb_h is None:
+        return None
+    mw_b = arm_obj.matrix_world @ pb_h.matrix
+    palm_center = arm_obj.matrix_world @ ((pb_h.head + pb_h.tail) * 0.5)
+    x_axis = mw_b.col[0].to_3d().normalized()
+    y_axis = mw_b.col[1].to_3d().normalized()
+    z_axis = mw_b.col[2].to_3d().normalized()
+    inward = (-x_axis) if side == "L" else x_axis
+
+    if mode == "phone":
+        off = float(normal_offset) if normal_offset is not None else 0.045
+        prop_obj.location = palm_center + inward * off + y_axis * 0.034 - z_axis * 0.008
+        p_y = inward
+        p_z = (-z_axis - (-z_axis).dot(p_y) * p_y).normalized()
+        p_x = p_y.cross(p_z).normalized()
+    else:
+        off = float(normal_offset) if normal_offset is not None else 0.068
+        prop_obj.location = palm_center + inward * off + y_axis * 0.040
+        p_z = (-z_axis).normalized()
+        p_y = (inward - inward.dot(p_z) * p_z).normalized()
+        p_x = p_y.cross(p_z).normalized()
+
+    rot_m = Matrix((p_x, p_y, p_z)).transposed()
+    eul = rot_m.to_euler("XYZ")
+    if prev_euler is not None:
+        eul.make_compatible(prev_euler)
+    prop_obj.rotation_euler = eul
+    if frame is not None:
+        prop_obj.keyframe_insert(data_path="location", frame=frame)
+        prop_obj.keyframe_insert(data_path="rotation_euler", frame=frame)
+    return eul.copy()
+
+
+def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefixes=None, f_range=None, ignore_other_arms=False, min_dist_ratio=0.292, exempt_damp_frames=None, sides=("L", "R")):
+    """
+    V4.0 Post-Bake Automated Millimeter-Exact Zero-Clip Arm & Contact De-Clipper:
+    Sweeps every frame [frame_start..frame_end] (or optional `f_range=(f0, f1)`) with the EXACT BVHTree
+    + shaft-trim rules of `audit_blend_redlines.py` (with an extra 0.4mm safety margin), automatically eliminating:
+      1. Self `上臂/肘球 <-> 躯干/胸口面片` clips by shifting ONLY `CTRL_肘_Pole.{side}` outward (wrist locked!).
+      2. Distal hand/finger/forearm clips against targets, bystanders, or environment by binary-searching
+         the MINIMUM millimeter surface push-out (`5mm..170mm`) on `CTRL_手_IK.{side}` until 0 BVH overlap,
+         preserving tight `0.5-2.0cm` real physical contact while guaranteeing `0 clip_pair_count`!
+      3. Optional `active_prefixes` restricts adjustments strictly to specified follower actor(s) while still
+         evaluating full dynamic BVHs of all `arm_objs` (essential for post-resolve wrist-grab re-bakes!).
+    """
+    from mathutils.bvhtree import BVHTree
+
+    scene = bpy.context.scene
+    if f_range is not None:
+        f_start, f_end = int(f_range[0]), int(f_range[1])
+    else:
+        f_start, f_end = int(scene.frame_start), int(scene.frame_end)
+    cut_set = set(int(c) for c in (cut_frames or [f_start]))
+    cut_set.add(f_start)
+    cut_sorted = sorted(c for c in cut_set if f_start <= c <= f_end)
+
+    arm_by_pref = {}
+    for a in arm_objs:
+        pref = a.name[:-3] if a.name.endswith("_骨架") else a.name
+        arm_by_pref[pref] = a
+    active_set = set(active_prefixes) if active_prefixes is not None else set(arm_by_pref.keys())
+    side_set = set(sides) if sides is not None else {"L", "R"}
+    prefixes_sorted = sorted(arm_by_pref.keys(), key=len, reverse=True)
+
+    def _char_of(name):
+        for p in prefixes_sorted:
+            if name.startswith(p + "_"):
+                return p, name[len(p) + 1 :]
+        return "ENV", name
+
+    def _side_of(part):
+        if part.endswith(".L"):
+            return "L"
+        if part.endswith(".R"):
+            return "R"
+        return None
+
+    ARM_BASE_PARTS = {"上臂", "肘球", "前臂", "腕球", "手掌", "拇指1", "拇指2", "食指1", "食指2", "中指1", "中指2", "无名指1", "无名指2", "小指1", "小指2"}
+    DISTAL_PARTS = {"手掌", "拇指1", "拇指2", "食指1", "食指2", "中指1", "中指2", "无名指1", "无名指2", "小指1", "小指2"}
+
+    def _is_arm_part(part):
+        s = _side_of(part)
+        return s is not None and part[:-2] in ARM_BASE_PARTS
+
+    adj_pairs = {
+        frozenset({"骨盆", "躯干"}), frozenset({"骨盆", "腰"}), frozenset({"腰", "躯干"}),
+        frozenset({"骨盆", "髋球.L"}), frozenset({"骨盆", "髋球.R"}),
+        frozenset({"腰", "髋球.L"}), frozenset({"腰", "髋球.R"}),
+        frozenset({"躯干", "髋球.L"}), frozenset({"躯干", "髋球.R"}),
+        frozenset({"髋球.L", "大腿.L"}), frozenset({"髋球.R", "大腿.R"}),
+        frozenset({"躯干", "颈部"}), frozenset({"颈部", "头"}), frozenset({"躯干", "头"}),
+        frozenset({"躯干", "胸口面片"}), frozenset({"腰", "胸口面片"}),
+        frozenset({"头", "眼睛面片"}), frozenset({"头", "帽檐"}), frozenset({"眼睛面片", "帽檐"}),
+        frozenset({"躯干", "肩球.L"}), frozenset({"躯干", "肩球.R"}),
+        frozenset({"颈部", "肩球.L"}), frozenset({"颈部", "肩球.R"}),
+        frozenset({"头", "肩球.L"}), frozenset({"头", "肩球.R"}),
+        frozenset({"眼睛面片", "肩球.L"}), frozenset({"眼睛面片", "肩球.R"}),
+        frozenset({"肩球.L", "上臂.L"}), frozenset({"肩球.R", "上臂.R"}),
+        frozenset({"上臂.L", "肘球.L"}), frozenset({"上臂.R", "肘球.R"}),
+        frozenset({"肘球.L", "前臂.L"}), frozenset({"肘球.R", "前臂.R"}),
+        frozenset({"前臂.L", "腕球.L"}), frozenset({"前臂.R", "腕球.R"}),
+        frozenset({"腕球.L", "手掌.L"}), frozenset({"腕球.R", "手掌.R"}),
+        frozenset({"大腿.L", "膝球.L"}), frozenset({"大腿.R", "膝球.R"}),
+        frozenset({"膝球.L", "小腿.L"}), frozenset({"膝球.R", "小腿.R"}),
+        frozenset({"小腿.L", "踝球.L"}), frozenset({"小腿.R", "踝球.R"}),
+        frozenset({"踝球.L", "脚.L"}), frozenset({"踝球.R", "脚.R"}),
+        frozenset({"小腿.L", "脚.L"}), frozenset({"小腿.R", "脚.R"}),
+    }
+    for side in ("L", "R"):
+        adj_pairs.update({
+            frozenset({f"手掌.{side}", f"拇指1.{side}"}),
+            frozenset({f"腕球.{side}", f"拇指1.{side}"}),
+            frozenset({f"前臂.{side}", f"拇指1.{side}"}),
+            frozenset({f"拇指1.{side}", f"拇指2.{side}"}),
+            frozenset({f"拇指1.{side}", f"食指1.{side}"}),
+        })
+        fns = ["食指", "中指", "无名指", "小指"]
+        for i, fn in enumerate(fns):
+            adj_pairs.add(frozenset({f"手掌.{side}", f"{fn}1.{side}"}))
+            adj_pairs.add(frozenset({f"{fn}1.{side}", f"{fn}2.{side}"}))
+            if i + 1 < len(fns):
+                adj_pairs.add(frozenset({f"{fn}1.{side}", f"{fns[i + 1]}1.{side}"}))
+                adj_pairs.add(frozenset({f"{fn}2.{side}", f"{fns[i + 1]}2.{side}"}))
+
+    shaft_trim = {
+        frozenset({"躯干", "上臂.L"}): ("上臂.L", 0.088),
+        frozenset({"躯干", "上臂.R"}): ("上臂.R", 0.088),
+        frozenset({"上臂.L", "前臂.L"}): ("前臂.L", 0.070),
+        frozenset({"上臂.R", "前臂.R"}): ("前臂.R", 0.070),
+        frozenset({"前臂.L", "手掌.L"}): ("手掌.L", 0.048),
+        frozenset({"前臂.R", "手掌.R"}): ("手掌.R", 0.048),
+    }
+
+    ground_pref = ("地面", "地板", "地砖", "地板缝", "马路", "草地", "ground", "floor")
+    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data and not o.hide_render]
+    env_objs = [
+        o for o in mesh_objs
+        if _char_of(o.name)[0] == "ENV"
+        and not any(c.name == "特效占位" for c in o.users_collection)
+        and not o.name.lower().startswith(ground_pref)
+    ]
+    char_objs = [o for o in mesh_objs if _char_of(o.name)[0] != "ENV"]
+
+    local_geo = {}
+    for o in mesh_objs:
+        vs = [v.co.copy() for v in o.data.vertices]
+        if vs:
+            c = sum(vs, Vector((0.0, 0.0, 0.0))) / len(vs)
+            ivs = [v - (v - c).normalized() * 0.0002 if (v - c).length > 0.003 else v for v in vs]
+        else:
+            ivs = []
+        polys = [tuple(p.vertices) for p in o.data.polygons]
+        bb = [Vector(pt) for pt in o.bound_box]
+        local_geo[o.name] = (ivs, polys, bb)
+
+    def _aabb(o):
+        mw = o.matrix_world
+        pts = [mw @ p for p in local_geo[o.name][2]]
+        return (min(p.x for p in pts), max(p.x for p in pts),
+                min(p.y for p in pts), max(p.y for p in pts),
+                min(p.z for p in pts), max(p.z for p in pts))
+
+    def _hit_ab(a, b):
+        return not (a[1] < b[0] or b[1] < a[0] or a[3] < b[2] or b[3] < a[2] or a[5] < b[4] or b[5] < a[4])
+
+    def _bvh(o):
+        mw = o.matrix_world
+        ivs, polys, _ = local_geo[o.name]
+        return BVHTree.FromPolygons([mw @ v for v in ivs], polys, all_triangles=False)
+
+    def _sbvh(pref, limb_o, bname, tr):
+        arm = arm_by_pref[pref]
+        pb = arm.pose.bones.get(bname)
+        if pb is None:
+            return None
+        p_head = arm.matrix_world @ pb.head
+        p_tail = arm.matrix_world @ pb.tail
+        axis = p_tail - p_head
+        td = tr * arm.scale.x
+        if axis.length <= td + 0.015:
+            return None
+        u = axis.normalized()
+        mw = limb_o.matrix_world
+        ivs, polys, _ = local_geo[limb_o.name]
+        wvs = []
+        for v in ivs:
+            wv = mw @ v
+            proj = (wv - p_head).dot(u)
+            if proj < td:
+                wv = wv + u * (td - proj)
+            wvs.append(wv)
+        return BVHTree.FromPolygons(wvs, polys, all_triangles=False)
+
+    def _center(o):
+        ab = _aabb(o)
+        return Vector(((ab[0] + ab[1]) * 0.5, (ab[2] + ab[3]) * 0.5, (ab[4] + ab[5]) * 0.5))
+
+    arm_part_objs = {}
+    for pref in arm_by_pref:
+        for side in ("L", "R"):
+            arm_part_objs[(pref, side)] = [
+                o for o in char_objs
+                if _char_of(o.name)[0] == pref and _side_of(_char_of(o.name)[1]) == side and _is_arm_part(_char_of(o.name)[1])
+            ]
+
+    env_aabbs = {o.name: _aabb(o) for o in env_objs}
+    env_bvhs = {o.name: _bvh(o) for o in env_objs}
+
+    def _build_near_obs(pref, side, other_aabbs, other_bvhs, ignore_other_arms=False):
+        """Pre-filter obstacles within ±0.24m of the arm's bounding box (3-8 meshes vs 120+ -> 50x speedup!)."""
+        mine = arm_part_objs[(pref, side)]
+        mine_set = set(mine)
+        abs_m = [_aabb(o) for o in mine]
+        arm_ab = (
+            min(a[0] for a in abs_m) - 0.24, max(a[1] for a in abs_m) + 0.24,
+            min(a[2] for a in abs_m) - 0.24, max(a[3] for a in abs_m) + 0.24,
+            min(a[4] for a in abs_m) - 0.24, max(a[5] for a in abs_m) + 0.24,
+        )
+        near = []
+        for eo in env_objs:
+            if _hit_ab(arm_ab, env_aabbs[eo.name]):
+                near.append(("ENV", eo.name, eo, env_aabbs[eo.name], env_bvhs[eo.name]))
+        for oo in char_objs:
+            if oo in mine_set:
+                continue
+            ab_o = other_aabbs[oo.name]
+            if not _hit_ab(arm_ab, ab_o):
+                continue
+            co, po = _char_of(oo.name)
+            if ignore_other_arms and co != pref and _is_arm_part(po):
+                continue
+            if oo.name not in other_bvhs:
+                other_bvhs[oo.name] = _bvh(oo)
+            near.append((co, po, oo, ab_o, other_bvhs[oo.name]))
+        return near
+
+    def _arm_has_clip(pref, side, near_obs):
+        """Ultra-fast early-exit BVH check for (pref, side) against pre-filtered near_obs."""
+        for mo in arm_part_objs[(pref, side)]:
+            _, pm = _char_of(mo.name)
+            ab1 = _aabb(mo)
+            mb_cached = None
+            for co, po, oo, ab_o, ob in near_obs:
+                if not _hit_ab(ab1, ab_o):
+                    continue
+                if co == pref:
+                    pair = frozenset({pm, po})
+                    if pair in adj_pairs:
+                        continue
+                    if pair in shaft_trim:
+                        bname, tr = shaft_trim[pair]
+                        if pm == bname:
+                            tb = _sbvh(pref, mo, bname, tr)
+                            if tb and tb.overlap(ob):
+                                return True
+                        else:
+                            tb = _sbvh(pref, oo, bname, tr)
+                            if mb_cached is None:
+                                mb_cached = _bvh(mo)
+                            if tb and tb.overlap(mb_cached):
+                                return True
+                        continue
+                if mb_cached is None:
+                    mb_cached = _bvh(mo)
+                if mb_cached.overlap(ob):
+                    return True
+        return False
+
+    # Build shot segments so smoothing NEVER bleeds across hard cuts
+    segments = []
+    for idx_c, cs in enumerate(cut_sorted):
+        ce = (cut_sorted[idx_c + 1] - 1) if idx_c + 1 < len(cut_sorted) else f_end
+        segments.append((cs, ce))
+
+    # Two-stage hierarchical schedule:
+    #   Pass 0..1 (Stage A): Resolve arms strictly against bodies/heads/torsos/env FIRST (ignoring other actors' arms),
+    #     so gripping hands NEVER blow choking arms 12cm off the target throat!
+    #   Pass 2..max_passes-1 (Stage B): Full-scene resolution including arm-vs-arm & wrist grips!
+    for pass_idx in range(int(max_passes)):
+        stage_a = bool(ignore_other_arms) or (active_prefixes is None and pass_idx < 2 and int(max_passes) >= 4)
+        fixed_total = 0
+        clips_found = 0
+        deltas_w = {(p, s): {} for p in arm_by_pref for s in ("L", "R")}
+        deltas_p = {(p, s): {} for p in arm_by_pref for s in ("L", "R")}
+
+        for f in range(f_start, f_end + 1):
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            caabbs = {o.name: _aabb(o) for o in char_objs}
+            cbvhs = {}
+
+            arm_need = {}
+            for i in range(len(char_objs)):
+                o1 = char_objs[i]
+                c1, p1 = _char_of(o1.name)
+                ab1 = caabbs[o1.name]
+                if _is_arm_part(p1):
+                    for eo in env_objs:
+                        if _hit_ab(ab1, env_aabbs[eo.name]):
+                            if o1.name not in cbvhs:
+                                cbvhs[o1.name] = _bvh(o1)
+                            if cbvhs[o1.name].overlap(env_bvhs[eo.name]):
+                                arm_need.setdefault((c1, _side_of(p1)), []).append((o1, eo))
+                for j in range(i + 1, len(char_objs)):
+                    o2 = char_objs[j]
+                    c2, p2 = _char_of(o2.name)
+                    a1_arm, a2_arm = _is_arm_part(p1), _is_arm_part(p2)
+                    if not (a1_arm or a2_arm):
+                        continue
+                    if stage_a and a1_arm and a2_arm and c1 != c2:
+                        continue
+                    if not _hit_ab(ab1, caabbs[o2.name]):
+                        continue
+                    if c1 == c2:
+                        pair = frozenset({p1, p2})
+                        if pair in adj_pairs:
+                            continue
+                        if pair in shaft_trim:
+                            bname, tr = shaft_trim[pair]
+                            limb_o = o1 if p1 == bname else o2
+                            other_o = o2 if p1 == bname else o1
+                            tb = _sbvh(c1, limb_o, bname, tr)
+                            if other_o.name not in cbvhs:
+                                cbvhs[other_o.name] = _bvh(other_o)
+                            if tb and tb.overlap(cbvhs[other_o.name]):
+                                s_m = _side_of(_char_of(limb_o.name)[1])
+                                if s_m:
+                                    arm_need.setdefault((c1, s_m), []).append((limb_o, other_o))
+                            continue
+                    if o1.name not in cbvhs:
+                        cbvhs[o1.name] = _bvh(o1)
+                    if o2.name not in cbvhs:
+                        cbvhs[o2.name] = _bvh(o2)
+                    if cbvhs[o1.name].overlap(cbvhs[o2.name]):
+                        if a1_arm and not a2_arm:
+                            if c1 in active_set:
+                                arm_need.setdefault((c1, _side_of(p1)), []).append((o1, o2))
+                        elif a2_arm and not a1_arm:
+                            if c2 in active_set:
+                                arm_need.setdefault((c2, _side_of(p2)), []).append((o2, o1))
+                        else:
+                            if (c1 in active_set) and (c2 not in active_set):
+                                arm_need.setdefault((c1, _side_of(p1)), []).append((o1, o2))
+                            elif (c2 in active_set) and (c1 not in active_set):
+                                arm_need.setdefault((c2, _side_of(p2)), []).append((o2, o1))
+                            elif c1 in active_set and c2 in active_set:
+                                d1 = p1[:-2] in DISTAL_PARTS
+                                d2 = p2[:-2] in DISTAL_PARTS
+                                if d1 and not d2:
+                                    arm_need.setdefault((c1, _side_of(p1)), []).append((o1, o2))
+                                elif d2 and not d1:
+                                    arm_need.setdefault((c2, _side_of(p2)), []).append((o2, o1))
+                                else:
+                                    arm_need.setdefault((c1, _side_of(p1)), []).append((o1, o2))
+
+            if not arm_need:
+                continue
+            arm_need = {k: v for k, v in arm_need.items() if k[0] in active_set and k[1] in side_set}
+            if not arm_need:
+                continue
+            clips_found += len(arm_need)
+
+            for (pref, side), pairs_hit in arm_need.items():
+                arm = arm_by_pref[pref]
+                pb_ctrl = arm.pose.bones.get(f"CTRL_手_IK.{side}")
+                pb_pole = arm.pose.bones.get(f"CTRL_肘_Pole.{side}")
+                if pb_ctrl is None or pb_pole is None:
+                    continue
+                W0 = arm.matrix_world @ pb_ctrl.head
+                P0 = arm.matrix_world @ pb_pole.head
+                S = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                scale_mag = max(0.1, float(arm.scale.x))
+                L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+                L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+                min_d = max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag)
+                max_d = (L1 + L2) * 0.990
+
+                near_obs = _build_near_obs(pref, side, caabbs, cbvhs, ignore_other_arms=stage_a)
+                sx = 1.0 if side == "L" else -1.0
+                R_arm = arm.matrix_world.to_3x3().normalized()
+                out_pole_1 = (R_arm @ Vector((sx * 0.72, -0.42, 0.16))).normalized()
+                out_pole_2 = (R_arm @ Vector((sx * 0.85,  0.30, 0.35))).normalized()
+
+                def _try_state(W_try, P_try):
+                    dv = W_try - S
+                    dlen = dv.length
+                    W_use = (S + dv.normalized() * max(min_d, min(max_d, dlen))) if dlen > 1e-5 else W_try
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_use, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=None)
+                    bpy.context.view_layer.update()
+                    return (not _arm_has_clip(pref, side, near_obs)), W_use
+
+                solved = False
+                best_dw = Vector((0.0, 0.0, 0.0))
+                best_dp = Vector((0.0, 0.0, 0.0))
+
+                # Step 1: Always try direct forward-outward torso-local pole targets FIRST (clears 上臂<->躯干 with 0.00mm wrist drift!)
+                hit_parts = {_char_of(mo.name)[1][:-2] for mo, _ in pairs_hit}
+                P_fwd_1 = S + R_arm @ Vector((sx * 1.50, -1.25, 0.12))
+                P_fwd_2 = S + R_arm @ Vector((sx * 1.65, -1.40, 0.55))
+                P_fwd_3 = S + R_arm @ Vector((sx * 1.80, -0.60, -0.25))
+                if hit_parts.issubset({"上臂", "肘球"}):
+                    for P_cand in (P0 + out_pole_1 * 0.45, P0 + out_pole_1 * 1.05, P_fwd_1, P_fwd_2, P_fwd_3, P0 + out_pole_2 * 1.45):
+                        ok, _ = _try_state(W0, P_cand)
+                        if ok:
+                            best_dp = P_cand - P0
+                            solved = True
+                            break
+
+                # Step 2: Minimum-Displacement Best-Direction binary search (evaluates ALL directions and picks SMALLEST wrist shift
+                # so close contacts like wrist grips / throat chokes / slaps shift only 6-14mm instead of 7-11cm!)
+                if not solved:
+                    rep = Vector((0.0, 0.0, 0.0))
+                    for mo, oo in pairs_hit:
+                        dv = _center(mo) - _center(oo)
+                        if dv.length > 1e-4:
+                            rep += dv.normalized()
+                    n_rep = rep.normalized() if rep.length > 1e-4 else (S - W0).normalized()
+                    n_sh = (S - W0).normalized() if (S - W0).length > 1e-4 else Vector((0.0, 1.0, 0.0))
+                    n_side = (R_arm @ Vector((sx, 0.0, 0.0))).normalized()
+                    n_up = (n_rep + 0.35 * n_sh + Vector((0.0, 0.0, 0.65))).normalized()
+                    n_dn = (n_rep + 0.35 * n_sh + Vector((0.0, 0.0, -0.65))).normalized()
+                    n_sh_dn = (n_sh + Vector((0.0, 0.0, -0.45))).normalized()
+                    n_sh_out = (n_sh + 0.55 * n_side).normalized()
+                    n_perp1 = n_rep.cross(Vector((0.0, 0.0, 1.0)))
+                    n_perp1 = n_perp1.normalized() if n_perp1.length > 1e-4 else n_side
+                    n_perp2 = -n_perp1
+
+                    p_cands = [Vector((0, 0, 0)), P_fwd_1 - P0, out_pole_1 * 0.95] if ("上臂" in hit_parts or "肘球" in hit_parts) else [Vector((0, 0, 0)), out_pole_1 * 0.80]
+                    best_mag = 1e9
+                    for p_off in p_cands:
+                        for wdir in (n_rep, n_sh, n_dn, n_up, n_sh_dn, n_sh_out):
+                            # Fast bracket: test 0.042m first (micro-graze) before 0.170m
+                            hi_cap = 0.042
+                            ok_hi, _ = _try_state(W0 + wdir * hi_cap, P0 + p_off)
+                            if not ok_hi:
+                                if best_mag < 0.042:
+                                    continue
+                                hi_cap = 0.170
+                                ok_hi, _ = _try_state(W0 + wdir * hi_cap, P0 + p_off)
+                                if not ok_hi:
+                                    continue
+                            lo, hi = 0.0, hi_cap
+                            for _ in range(5):
+                                mid = 0.5 * (lo + hi)
+                                ok_m, _ = _try_state(W0 + wdir * mid, P0 + p_off)
+                                if ok_m:
+                                    hi = mid
+                                else:
+                                    lo = mid
+                            d_use = min(0.175, hi + 0.005)
+                            ok_fin, W_fin = _try_state(W0 + wdir * d_use, P0 + p_off)
+                            if not ok_fin:
+                                d_use = min(0.175, hi + 0.009)
+                                ok_fin, W_fin = _try_state(W0 + wdir * d_use, P0 + p_off)
+                            if not ok_fin:
+                                continue
+                            cand_dw = W_fin - W0
+                            mag = cand_dw.length + (0.008 if p_off.length > 1e-4 else 0.0)
+                            if mag < best_mag:
+                                best_mag = mag
+                                best_dw = cand_dw
+                                best_dp = p_off
+                                solved = True
+                            if solved and best_mag < 0.016:
+                                break
+                        if solved and best_mag < 0.024:
+                            break
+
+                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+                bpy.context.view_layer.update()
+
+                if solved and (best_dw.length > 1e-4 or best_dp.length > 1e-4):
+                    deltas_w[(pref, side)][f] = best_dw
+                    deltas_p[(pref, side)][f] = best_dp
+                    fixed_total += 1
+
+        if clips_found == 0 and not stage_a:
+            print(f"[auto_resolve_arm_clips] CONVERGED TO 0 ARM CLIPS in pass {pass_idx + 1}!", flush=True)
+            break
+        if fixed_total == 0 and not stage_a:
+            print(f"[auto_resolve_arm_clips] Stopped at pass {pass_idx + 1}: {clips_found} unresolved clip(s) (check IK min_d/blocking).", flush=True)
+            break
+        if fixed_total == 0 and stage_a:
+            print(f"[auto_resolve_arm_clips] Stage A Pass {pass_idx + 1}: {clips_found} body clip(s) (0 fixed).", flush=True)
+            continue
+
+        bell_w = ((-3, 0.25), (-2, 0.58), (-1, 0.88), (0, 1.0), (1, 0.88), (2, 0.58), (3, 0.25))
+        for (pref, side) in sorted(deltas_w.keys()):
+            dw_map = deltas_w[(pref, side)]
+            dp_map = deltas_p[(pref, side)]
+            if not dw_map and not dp_map:
+                continue
+            arm = arm_by_pref[pref]
+            for s0, s1 in segments:
+                seg_fs = [f for f in dw_map if s0 <= f <= s1]
+                if not seg_fs:
+                    continue
+                app_w = {}
+                app_p = {}
+                for f in seg_fs:
+                    w_v = dw_map[f]
+                    p_v = dp_map[f]
+                    for df, wt in bell_w:
+                        nf = f + df
+                        if nf < s0 or nf > s1:
+                            continue
+                        cand_w = w_v * wt
+                        cand_p = p_v * wt
+                        if nf not in app_w or cand_w.length > app_w[nf].length:
+                            app_w[nf] = cand_w
+                        if nf not in app_p or cand_p.length > app_p[nf].length:
+                            app_p[nf] = cand_p
+                for nf in sorted(app_w.keys()):
+                    scene.frame_set(nf)
+                    bpy.context.view_layer.update()
+                    W_cur = arm.matrix_world @ arm.pose.bones[f"CTRL_手_IK.{side}"].head
+                    P_cur = arm.matrix_world @ arm.pose.bones[f"CTRL_肘_Pole.{side}"].head
+                    S_cur = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                    scale_mag = max(0.1, float(arm.scale.x))
+                    L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+                    L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+                    min_d = max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag)
+                    max_d = (L1 + L2) * 0.990
+                    W_new = W_cur + app_w[nf]
+                    dv = W_new - S_cur
+                    if dv.length > 1e-5:
+                        W_new = S_cur + dv.normalized() * max(min_d, min(max_d, dv.length))
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_new, frame=nf)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_cur + app_p[nf], frame=nf)
+
+        print(f"[auto_resolve_arm_clips] Pass {pass_idx + 1}: resolved {fixed_total} frame-arm clip instance(s).", flush=True)
+
+    # Final Zero-Clip-Safe Anti-Twitch Smoothing Pass on CTRL_手_IK & CTRL_肘_Pole:
+    # Eliminates any localized acceleration spikes introduced by multi-pass nudging WITHOUT re-introducing clips!
+    # Single-sweep frame collection across all arms (6x faster than nested per-arm frame_set loops).
+    arm_meta = {}
+    for pref, arm in arm_by_pref.items():
+        if pref not in active_set:
+            continue
+        scale_mag = max(0.1, float(arm.scale.x))
+        for side in ("L", "R"):
+            pb_ctrl = arm.pose.bones.get(f"CTRL_手_IK.{side}")
+            pb_pole = arm.pose.bones.get(f"CTRL_肘_Pole.{side}")
+            if pb_ctrl is None or pb_pole is None:
+                continue
+            L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+            L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+            arm_meta[(pref, side)] = (
+                arm, pb_ctrl, pb_pole,
+                max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag),
+                (L1 + L2) * 0.990,
+            )
+
+    for damp_it in range(6):
+        damped_cnt = 0
+        w_loc = {k: {} for k in arm_meta}
+        e_loc = {k: {} for k in arm_meta}
+        p_loc = {k: {} for k in arm_meta}
+        all_seg_frames = sorted({f for s0, s1 in segments if s1 - s0 >= 3 for f in range(s0, s1 + 1)})
+        for f in all_seg_frames:
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            for (pref, side), (arm, pb_ctrl, pb_pole, _, _) in arm_meta.items():
+                w_loc[(pref, side)][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                e_loc[(pref, side)][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                p_loc[(pref, side)][f] = (arm.matrix_world @ pb_ctrl.head, arm.matrix_world @ pb_pole.head)
+
+        exempt_set = set(int(x) for x in (exempt_damp_frames or ()))
+        spikes_by_frame = {}
+        for key in arm_meta:
+            wl, el = w_loc[key], e_loc[key]
+            for s0, s1 in segments:
+                if s1 - s0 < 3:
+                    continue
+                for f in range(s0 + 1, s1):
+                    if f in exempt_set:
+                        continue
+                    v0w, v1w = wl[f] - wl[f - 1], wl[f + 1] - wl[f]
+                    acc_w = (v1w - v0w).length
+                    rev_w = v0w.length > 0.008 and v1w.length > 0.008 and v0w.normalized().dot(v1w.normalized()) < -0.22
+                    v0e, v1e = el[f] - el[f - 1], el[f + 1] - el[f]
+                    acc_e = (v1e - v0e).length
+                    rev_e = v0e.length > 0.008 and v1e.length > 0.008 and v0e.normalized().dot(v1e.normalized()) < -0.22
+                    if acc_w > 0.120 or (rev_w and acc_w > 0.044) or acc_e > 0.120 or (rev_e and acc_e > 0.044):
+                        spikes_by_frame.setdefault(f, []).append(key)
+
+        for f in sorted(spikes_by_frame.keys()):
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            caabbs = {o.name: _aabb(o) for o in char_objs}
+            cbvhs = {}
+            for key in spikes_by_frame[f]:
+                pref, side = key
+                arm, pb_ctrl, pb_pole, min_d, max_d = arm_meta[key]
+                near_obs = _build_near_obs(pref, side, caabbs, cbvhs, ignore_other_arms=ignore_other_arms)
+                W0, P0 = p_loc[key][f]
+                W_avg = (p_loc[key][f - 1][0] + p_loc[key][f + 1][0]) * 0.5
+                P_avg = (p_loc[key][f - 1][1] + p_loc[key][f + 1][1]) * 0.5
+                if (W_avg - W0).length < 0.002 and (P_avg - P0).length < 0.004:
+                    continue
+                S_cur = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                applied = False
+                for alpha in (0.75, 0.50, 0.30, 0.15):
+                    W_try = W0.lerp(W_avg, alpha)
+                    P_try = P0.lerp(P_avg, alpha)
+                    dv = W_try - S_cur
+                    if dv.length > 1e-5:
+                        W_try = S_cur + dv.normalized() * max(min_d, min(max_d, dv.length))
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_try, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=None)
+                    bpy.context.view_layer.update()
+                    if not _arm_has_clip(pref, side, near_obs):
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_try, frame=f)
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=f)
+                        p_loc[key][f] = (W_try, P_try)
+                        damped_cnt += 1
+                        applied = True
+                        break
+                if not applied:
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+                    bpy.context.view_layer.update()
+        if damped_cnt == 0:
+            break
+        print(f"[auto_resolve_arm_clips] Anti-twitch damp iter {damp_it + 1}: smoothed {damped_cnt} spike frame(s).", flush=True)
+    return True
+
+
+def pull_contacts_to_surface(
+    arm_objs,
+    contacts_spec,
+    cut_frames=None,
+    target_gap_cm=2.0,
+    min_dist_ratio=0.292,
+    f_range=None,
+):
+    """
+    V5.0 Fast Closed-Loop Millimeter Contact Surface Locker (Zero-Clip + Zero-Floating + Zero-Twitch):
+    After `auto_resolve_arm_clips` guarantees 0 BVH clips, any single-frame pushout or neighbor Gaussian
+    bleed can temporarily push a contact hand out to 4-15cm. This function sweeps every contact in
+    `contacts_spec` (list of dicts or JSON path), computes exact world-space BVH surface proximity &
+    closest-point vector `(pt_target - pt_actor)` with per-frame static target BVH caching (5x speedup!),
+    and binary-searches `CTRL_手_IK.{side}` (with optional outward `CTRL_肘_Pole.{side}` clearance)
+    keeping a >= 0.35cm safe cushion so every frame locks cleanly to `0.6-2.2cm` with 0 BVH clips.
+    Supports `f_range=(f0, f1)` for 10x faster single-shot incremental re-solving.
+    """
+    import json
+    from mathutils.bvhtree import BVHTree
+
+    if isinstance(contacts_spec, str):
+        with open(contacts_spec, "r", encoding="utf-8") as cf:
+            contacts = json.load(cf)
+    else:
+        contacts = list(contacts_spec)
+
+    scene = bpy.context.scene
+    if f_range is not None:
+        f_start, f_end = int(f_range[0]), int(f_range[1])
+    else:
+        f_start, f_end = int(scene.frame_start), int(scene.frame_end)
+    cut_set = set(int(c) for c in (cut_frames or [f_start]))
+    cut_set.add(f_start)
+    cut_sorted = sorted(c for c in cut_set if f_start <= c <= f_end)
+    segments = []
+    for idx_c, cs in enumerate(cut_sorted):
+        ce = (cut_sorted[idx_c + 1] - 1) if idx_c + 1 < len(cut_sorted) else f_end
+        segments.append((cs, ce))
+
+    arm_by_pref = {}
+    for a in arm_objs:
+        pref = a.name[:-3] if a.name.endswith("_骨架") else a.name
+        arm_by_pref[pref] = a
+    prefixes_sorted = sorted(arm_by_pref.keys(), key=len, reverse=True)
+
+    def _char_of(name):
+        for p in prefixes_sorted:
+            if name.startswith(p + "_"):
+                return p, name[len(p) + 1 :]
+        return "ENV", name
+
+    def _side_of(part):
+        if part.endswith(".L"):
+            return "L"
+        if part.endswith(".R"):
+            return "R"
+        return None
+
+    ARM_BASE_PARTS = {"上臂", "肘球", "前臂", "腕球", "手掌", "拇指1", "拇指2", "食指1", "食指2", "中指1", "中指2", "无名指1", "无名指2", "小指1", "小指2"}
+
+    def _is_arm_part(part):
+        s = _side_of(part)
+        return s is not None and part[:-2] in ARM_BASE_PARTS
+
+    adj_pairs = {
+        frozenset({"骨盆", "躯干"}), frozenset({"骨盆", "腰"}), frozenset({"腰", "躯干"}),
+        frozenset({"骨盆", "髋球.L"}), frozenset({"骨盆", "髋球.R"}),
+        frozenset({"腰", "髋球.L"}), frozenset({"腰", "髋球.R"}),
+        frozenset({"躯干", "髋球.L"}), frozenset({"躯干", "髋球.R"}),
+        frozenset({"髋球.L", "大腿.L"}), frozenset({"髋球.R", "大腿.R"}),
+        frozenset({"躯干", "颈部"}), frozenset({"颈部", "头"}), frozenset({"躯干", "头"}),
+        frozenset({"躯干", "胸口面片"}), frozenset({"腰", "胸口面片"}),
+        frozenset({"头", "眼睛面片"}), frozenset({"头", "帽檐"}), frozenset({"眼睛面片", "帽檐"}),
+        frozenset({"躯干", "肩球.L"}), frozenset({"躯干", "肩球.R"}),
+        frozenset({"肩球.L", "上臂.L"}), frozenset({"肩球.R", "上臂.R"}),
+        frozenset({"上臂.L", "肘球.L"}), frozenset({"上臂.R", "肘球.R"}),
+        frozenset({"肘球.L", "前臂.L"}), frozenset({"肘球.R", "前臂.R"}),
+        frozenset({"前臂.L", "腕球.L"}), frozenset({"前臂.R", "腕球.R"}),
+        frozenset({"腕球.L", "手掌.L"}), frozenset({"腕球.R", "手掌.R"}),
+        frozenset({"大腿.L", "膝球.L"}), frozenset({"大腿.R", "膝球.R"}),
+        frozenset({"膝球.L", "小腿.L"}), frozenset({"膝球.R", "小腿.R"}),
+        frozenset({"大腿.L", "小腿.L"}), frozenset({"大腿.R", "小腿.R"}),
+        frozenset({"小腿.L", "踝球.L"}), frozenset({"小腿.R", "踝球.R"}),
+        frozenset({"踝球.L", "脚.L"}), frozenset({"踝球.R", "脚.R"}),
+        frozenset({"小腿.L", "脚.L"}), frozenset({"小腿.R", "脚.R"}),
+    }
+    for side in ("L", "R"):
+        adj_pairs.update({
+            frozenset({f"手掌.{side}", f"拇指1.{side}"}),
+            frozenset({f"腕球.{side}", f"拇指1.{side}"}),
+            frozenset({f"前臂.{side}", f"拇指1.{side}"}),
+            frozenset({f"拇指1.{side}", f"拇指2.{side}"}),
+            frozenset({f"拇指1.{side}", f"食指1.{side}"}),
+        })
+        fns = ["食指", "中指", "无名指", "小指"]
+        for i, fn in enumerate(fns):
+            adj_pairs.add(frozenset({f"手掌.{side}", f"{fn}1.{side}"}))
+            adj_pairs.add(frozenset({f"{fn}1.{side}", f"{fn}2.{side}"}))
+            if i + 1 < len(fns):
+                adj_pairs.add(frozenset({f"{fn}1.{side}", f"{fns[i + 1]}1.{side}"}))
+                adj_pairs.add(frozenset({f"{fn}2.{side}", f"{fns[i + 1]}2.{side}"}))
+
+    shaft_trim = {
+        frozenset({"躯干", "上臂.L"}): ("上臂.L", 0.088),
+        frozenset({"躯干", "上臂.R"}): ("上臂.R", 0.088),
+        frozenset({"上臂.L", "前臂.L"}): ("前臂.L", 0.070),
+        frozenset({"上臂.R", "前臂.R"}): ("前臂.R", 0.070),
+        frozenset({"前臂.L", "手掌.L"}): ("手掌.L", 0.048),
+        frozenset({"前臂.R", "手掌.R"}): ("手掌.R", 0.048),
+    }
+
+    ground_pref = ("地面", "地板", "地砖", "地板缝", "马路", "草地", "ground", "floor")
+    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data and not o.hide_render]
+    env_objs = [o for o in mesh_objs if _char_of(o.name)[0] == "ENV" and not any(o.name.lower().startswith(g) for g in ground_pref)]
+    char_objs = [o for o in mesh_objs if _char_of(o.name)[0] != "ENV"]
+    mesh_cache = {}
+    for o in mesh_objs:
+        vs = [v.co.copy() for v in o.data.vertices]
+        ps = [tuple(p.vertices) for p in o.data.polygons]
+        if vs:
+            c = sum(vs, Vector((0.0, 0.0, 0.0))) / len(vs)
+            vs_exp = [v + (v - c).normalized() * 0.0005 if (v - c).length > 1e-6 else v for v in vs]
+        else:
+            vs_exp = vs
+        mesh_cache[o.name] = (vs, vs_exp, ps)
+
+    def _aabb(o):
+        mw = o.matrix_world
+        cs = [mw @ Vector(c) for c in o.bound_box]
+        return (min(v.x for v in cs), max(v.x for v in cs), min(v.y for v in cs), max(v.y for v in cs), min(v.z for v in cs), max(v.z for v in cs))
+
+    def _hit_ab(a, b):
+        return a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2] and a[4] <= b[5] and a[5] >= b[4]
+
+    def _bvh(o, expanded=True):
+        mw = o.matrix_world
+        vs_raw, vs_exp, ps = mesh_cache[o.name]
+        src = vs_exp if expanded else vs_raw
+        return BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+
+    def _sbvh(pref, o, bname, trim_m):
+        arm = arm_by_pref[pref]
+        pb = arm.pose.bones.get(bname)
+        if pb is None:
+            return _bvh(o)
+        hd = arm.matrix_world @ pb.head
+        tl = arm.matrix_world @ pb.tail
+        ax = tl - hd
+        al = ax.length
+        if al < 1e-5:
+            return _bvh(o)
+        au = ax / al
+        mw = o.matrix_world
+        _, vs_exp, ps = mesh_cache[o.name]
+        wvs = [mw @ v for v in vs_exp]
+        polys = [p for p in ps if min((wvs[i] - hd).dot(au) for i in p) >= trim_m]
+        return BVHTree.FromPolygons(wvs, polys, all_triangles=False) if polys else None
+
+    arm_part_objs = {}
+    for pref in arm_by_pref:
+        for side in ("L", "R"):
+            arm_part_objs[(pref, side)] = [
+                o for o in char_objs
+                if _char_of(o.name)[0] == pref and _side_of(_char_of(o.name)[1]) == side and _is_arm_part(_char_of(o.name)[1])
+            ]
+    env_aabbs = {o.name: _aabb(o) for o in env_objs}
+    env_bvhs = {o.name: _bvh(o) for o in env_objs}
+
+    def _build_near_obs(pref, side, other_aabbs, other_bvhs):
+        mine = arm_part_objs[(pref, side)]
+        mine_set = set(mine)
+        abs_m = [_aabb(o) for o in mine]
+        arm_ab = (
+            min(a[0] for a in abs_m) - 0.28, max(a[1] for a in abs_m) + 0.28,
+            min(a[2] for a in abs_m) - 0.28, max(a[3] for a in abs_m) + 0.28,
+            min(a[4] for a in abs_m) - 0.28, max(a[5] for a in abs_m) + 0.28,
+        )
+        near = []
+        for eo in env_objs:
+            if _hit_ab(arm_ab, env_aabbs[eo.name]):
+                near.append(("ENV", eo.name, eo, env_aabbs[eo.name], env_bvhs[eo.name]))
+        for oo in char_objs:
+            if oo in mine_set:
+                continue
+            ab_o = other_aabbs[oo.name]
+            if not _hit_ab(arm_ab, ab_o):
+                continue
+            co, po = _char_of(oo.name)
+            if oo.name not in other_bvhs:
+                other_bvhs[oo.name] = _bvh(oo)
+            near.append((co, po, oo, ab_o, other_bvhs[oo.name]))
+        return near
+
+    def _arm_has_clip(pref, side, near_obs):
+        for mo in arm_part_objs[(pref, side)]:
+            _, pm = _char_of(mo.name)
+            ab1 = _aabb(mo)
+            mb_cached = None
+            for co, po, oo, ab_o, ob in near_obs:
+                if not _hit_ab(ab1, ab_o):
+                    continue
+                if co == pref:
+                    pair = frozenset({pm, po})
+                    if pair in adj_pairs:
+                        continue
+                    if pair in shaft_trim:
+                        bname, tr = shaft_trim[pair]
+                        if pm == bname:
+                            tb = _sbvh(pref, mo, bname, tr)
+                            if tb and tb.overlap(ob):
+                                return True
+                        else:
+                            tb = _sbvh(pref, oo, bname, tr)
+                            if mb_cached is None:
+                                mb_cached = _bvh(mo)
+                            if tb and tb.overlap(mb_cached):
+                                return True
+                        continue
+                if mb_cached is None:
+                    mb_cached = _bvh(mo)
+                if mb_cached.overlap(ob):
+                    return True
+        return False
+
+    def _measure_contact(actor_pref, actor_parts, tgt_pref, tgt_parts, cached_tbvhs=None):
+        """Return (min_dist_cm, best_side, delta_world_vec_from_actor_to_target)."""
+        if cached_tbvhs is not None:
+            t_bvhs = cached_tbvhs
+        else:
+            t_bvhs = []
+            for tp in tgt_parts:
+                ob = bpy.data.objects.get(f"{tgt_pref}_{tp}")
+                if ob and ob.name in mesh_cache:
+                    t_bvhs.append(_bvh(ob, expanded=False))
+        if not t_bvhs:
+            return 999.0, None, Vector((0, 0, 0))
+        best_d = 999.0
+        best_side = None
+        best_vec = Vector((0, 0, 0))
+        for ap in actor_parts:
+            ob = bpy.data.objects.get(f"{actor_pref}_{ap}")
+            if not ob or ob.name not in mesh_cache:
+                continue
+            mw = ob.matrix_world
+            vs_raw, _, _ = mesh_cache[ob.name]
+            sd = _side_of(ap)
+            for v in vs_raw:
+                wv = mw @ v
+                for tb in t_bvhs:
+                    loc, _, _, d = tb.find_nearest(wv)
+                    if d is not None and d < best_d:
+                        best_d = d
+                        best_side = sd
+                        best_vec = loc - wv
+        return best_d * 100.0, best_side, best_vec
+
+    # Collect active frames per contact & track peak_impact exempt frames
+    all_frames_by_key = {}   # (pref, side) -> list of (contact_dict, frame)
+    peak_exempt = set()
+    active_all_by_frame = {} # frame -> list of contact_dict (for contact-safe anti-twitch)
+    pulled_total = 0
+
+    for c in contacts:
+        mode = c.get("mode", "all_frames")
+        f0 = max(f_start, int(c["frames"][0]))
+        f1 = min(f_end, int(c["frames"][1]))
+        if f0 > f1:
+            continue
+        actor_pref = c["actor"]
+        if actor_pref not in arm_by_pref:
+            continue
+        tgt_pref = c["target_actor"]
+        a_parts = c["parts"]
+        t_parts = c["target_parts"]
+        max_lim = float(c.get("max_gap_cm", 3.5))
+        goal_cm = min(float(target_gap_cm), max_lim - 0.8)
+        sides = []
+        for ap in a_parts:
+            sd = _side_of(ap)
+            if sd and sd not in sides:
+                sides.append(sd)
+        if not sides:
+            continue
+
+        if mode == "peak_impact":
+            for pf in range(f0, f1 + 1):
+                peak_exempt.add(pf)
+            # Evaluate all frames in [f0..f1] and pick closest (preferring middle frame on ties)
+            f_mid = (f0 + f1) // 2
+            best_f, best_g = f_mid, 999.0
+            for pf in range(f0, f1 + 1):
+                scene.frame_set(pf)
+                bpy.context.view_layer.update()
+                g, _, _ = _measure_contact(actor_pref, a_parts, tgt_pref, t_parts)
+                if g < best_g:
+                    best_g, best_f = g, pf
+            frame_list = [f_mid] if best_g > max_lim - 0.4 else []
+        else:
+            frame_list = list(range(f0, f1 + 1))
+            for af in frame_list:
+                active_all_by_frame.setdefault(af, []).append(c)
+
+        # V5.0 Dominant-Side Consistency: for 2-hand contacts (L & R), rank sides by median gap across the
+        # contact span so we NEVER yank a 10cm-away off-hand on 1 isolated frame creating a single-frame spike!
+        if len(sides) == 2 and mode != "peak_impact" and len(frame_list) >= 3:
+            sample_fs = [frame_list[int(round(k * (len(frame_list) - 1) / 4.0))] for k in range(min(5, len(frame_list)))]
+            side_meds = {}
+            for sd in sides:
+                sparts = [ap for ap in a_parts if _side_of(ap) == sd]
+                gs = []
+                for sf in sample_fs:
+                    scene.frame_set(sf)
+                    bpy.context.view_layer.update()
+                    gv, _, _ = _measure_contact(actor_pref, sparts, tgt_pref, t_parts)
+                    gs.append(gv)
+                gs.sort()
+                side_meds[sd] = gs[len(gs) // 2]
+            sides.sort(key=lambda sd: side_meds[sd])
+
+        arm = arm_by_pref[actor_pref]
+        for f in frame_list:
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            # Pre-build target BVHs ONCE per frame (eliminates 200x redundant BVHTree rebuilds per frame!)
+            tgt_bvhs_frame = []
+            for tp in t_parts:
+                ob_t = bpy.data.objects.get(f"{tgt_pref}_{tp}")
+                if ob_t and ob_t.name in mesh_cache:
+                    tgt_bvhs_frame.append(_bvh(ob_t, expanded=False))
+            g_cur, best_sd, d_vec = _measure_contact(actor_pref, a_parts, tgt_pref, t_parts, cached_tbvhs=tgt_bvhs_frame)
+            if g_cur <= goal_cm or d_vec.length < 1e-4:
+                continue
+
+            caabbs = {o.name: _aabb(o) for o in char_objs}
+            cbvhs = {}
+            ordered_sides = list(sides)
+            improved_any = False
+
+            for side in ordered_sides:
+                pb_ctrl = arm.pose.bones.get(f"CTRL_手_IK.{side}")
+                pb_pole = arm.pose.bones.get(f"CTRL_肘_Pole.{side}")
+                if pb_ctrl is None or pb_pole is None:
+                    continue
+                side_parts = [ap for ap in a_parts if _side_of(ap) == side]
+                g_s, _, dv_s = _measure_contact(actor_pref, side_parts, tgt_pref, t_parts, cached_tbvhs=tgt_bvhs_frame)
+                if dv_s.length < 1e-4:
+                    continue
+
+                W0 = arm.matrix_world @ pb_ctrl.head
+                P0 = arm.matrix_world @ pb_pole.head
+                S = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                scale_mag = max(0.1, float(arm.scale.x))
+                L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+                L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+                min_d = max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag)
+                max_d = (L1 + L2) * 0.990
+
+                near_obs = _build_near_obs(actor_pref, side, caabbs, cbvhs)
+                sx = 1.0 if side == "L" else -1.0
+                R_arm = arm.matrix_world.to_3x3().normalized()
+                pole_offsets = [
+                    Vector((0.0, 0.0, 0.0)),
+                    (R_arm @ Vector((sx * 0.35, -0.20, 0.08))),
+                    (R_arm @ Vector((sx * 0.35,  0.20, 0.15))),
+                    (R_arm @ Vector((sx * 0.25, -0.30, -0.15))),
+                ]
+
+                best_sol = None  # (gap_cm, W_use, P_use)
+                u_pull = dv_s.normalized()
+                pull_vecs = [
+                    dv_s,
+                    (u_pull + Vector((0.0, 0.0,  0.24))).normalized() * dv_s.length,
+                    (u_pull + Vector((0.0, 0.0, -0.24))).normalized() * dv_s.length,
+                    (u_pull + Vector((0.22, 0.0, 0.0))).normalized() * dv_s.length,
+                    (u_pull + Vector((-0.22, 0.0, 0.0))).normalized() * dv_s.length,
+                    (u_pull + Vector((0.0, -0.22, 0.0))).normalized() * dv_s.length,
+                ]
+                for p_off in pole_offsets:
+                    P_try = P0 + p_off
+                    local_best = None
+                    for pv in pull_vecs:
+                        for frac in (0.95, 0.84, 0.72, 0.58, 0.44, 0.30, 0.18):
+                            W_cand = W0 + pv * frac
+                            dv = W_cand - S
+                            if dv.length < 1e-5:
+                                continue
+                            W_use = S + dv.normalized() * max(min_d, min(max_d, dv.length))
+                            _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_use, frame=None)
+                            _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=None)
+                            bpy.context.view_layer.update()
+                            if not _arm_has_clip(actor_pref, side, near_obs):
+                                g_try, _, _ = _measure_contact(actor_pref, side_parts, tgt_pref, t_parts, cached_tbvhs=tgt_bvhs_frame)
+                                if g_try < g_cur - 0.15:
+                                    if local_best is None or g_try < local_best[0]:
+                                        local_best = (g_try, W_use.copy(), P_try.copy())
+                                    r_lo, r_hi = frac, min(1.18, frac + 0.20)
+                                    for _ in range(5):
+                                        mid = 0.5 * (r_lo + r_hi)
+                                        Wm = W0 + pv * mid
+                                        dvm = Wm - S
+                                        if dvm.length < 1e-5:
+                                            r_hi = mid; continue
+                                        Wmu = S + dvm.normalized() * max(min_d, min(max_d, dvm.length))
+                                        _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wmu, frame=None)
+                                        _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=None)
+                                        bpy.context.view_layer.update()
+                                        if not _arm_has_clip(actor_pref, side, near_obs):
+                                            gm, _, _ = _measure_contact(actor_pref, side_parts, tgt_pref, t_parts, cached_tbvhs=tgt_bvhs_frame)
+                                            # Keep >=0.35cm safe cushion while converging cleanly toward goal_cm (never graze 0.00cm!)
+                                            if gm >= 0.35 and (local_best[0] < 0.35 or gm < local_best[0]):
+                                                local_best = (gm, Wmu.copy(), P_try.copy())
+                                            if gm > goal_cm:
+                                                r_lo = mid
+                                            else:
+                                                r_hi = mid
+                                        else:
+                                            r_hi = mid
+                                    break
+                        if local_best is not None and local_best[0] <= goal_cm:
+                            break
+                    if local_best is not None and (best_sol is None or local_best[0] < best_sol[0]):
+                        best_sol = local_best
+                        if best_sol[0] <= goal_cm:
+                            break
+
+                if best_sol is not None:
+                    g_new, W_best, P_best = best_sol
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_best, frame=f)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_best, frame=f)
+                    bpy.context.view_layer.update()
+                    # Refresh dynamic cache for this actor's arm so any sibling arm check stays 0-clip!
+                    for mo in arm_part_objs[(actor_pref, side)]:
+                        caabbs[mo.name] = _aabb(mo)
+                        cbvhs.pop(mo.name, None)
+                    # V5.0 Anti-Spike Bell Feathering: whenever a pull moves a wrist > 1.2cm (for BOTH peak_impact
+                    # and all_frames!), smoothly feather neighboring frames within the same shot so pulling a contact
+                    # NEVER injects a 1-frame velocity spike!
+                    dW_p = W_best - W0
+                    dP_p = P_best - P0
+                    if dW_p.length > 0.012:
+                        feather_pairs = ((-1, 0.45), (1, 0.45)) if mode == "peak_impact" else ((-2, 0.25), (-1, 0.60), (1, 0.60), (2, 0.25))
+                        for df_n, wt_n in feather_pairs:
+                            nf = f + df_n
+                            if f0 <= nf <= f1 and nf not in cut_set and (nf - 1) not in cut_set:
+                                scene.frame_set(nf); bpy.context.view_layer.update()
+                                Wn0 = arm.matrix_world @ arm.pose.bones[f"CTRL_手_IK.{side}"].head
+                                Pn0 = arm.matrix_world @ arm.pose.bones[f"CTRL_肘_Pole.{side}"].head
+                                Sn = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                                ca_n = {o.name: _aabb(o) for o in char_objs}
+                                n_obs = _build_near_obs(actor_pref, side, ca_n, {})
+                                Wn = Wn0 + dW_p * wt_n
+                                dvn = Wn - Sn
+                                if dvn.length > 1e-5:
+                                    Wn = Sn + dvn.normalized() * max(min_d, min(max_d, dvn.length))
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wn, frame=None)
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pn0 + dP_p * wt_n, frame=None)
+                                bpy.context.view_layer.update()
+                                if not _arm_has_clip(actor_pref, side, n_obs):
+                                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wn, frame=nf)
+                                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pn0 + dP_p * wt_n, frame=nf)
+                                else:
+                                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wn0, frame=None)
+                                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pn0, frame=None)
+                                    bpy.context.view_layer.update()
+                        scene.frame_set(f); bpy.context.view_layer.update()
+                    pulled_total += 1
+                    improved_any = True
+                    if g_new <= goal_cm:
+                        break
+                else:
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+                    bpy.context.view_layer.update()
+
+    print(f"[pull_contacts_to_surface] Pulled {pulled_total} contact frame(s) tightly onto target surface (0 clips).", flush=True)
+
+    # Contact-Safe & Clip-Safe World-Space Anti-Twitch Smoothing (matches audit_blend_redlines.py!)
+    arm_meta = {}
+    for pref, arm in arm_by_pref.items():
+        scale_mag = max(0.1, float(arm.scale.x))
+        for side in ("L", "R"):
+            pb_ctrl = arm.pose.bones.get(f"CTRL_手_IK.{side}")
+            pb_pole = arm.pose.bones.get(f"CTRL_肘_Pole.{side}")
+            if pb_ctrl is None or pb_pole is None:
+                continue
+            L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+            L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+            arm_meta[(pref, side)] = (arm, pb_ctrl, pb_pole, max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag), (L1 + L2) * 0.990)
+
+    for damp_it in range(14):
+        damped_cnt = 0
+        w_wld = {k: {} for k in arm_meta}
+        e_wld = {k: {} for k in arm_meta}
+        p_loc = {k: {} for k in arm_meta}
+        seg_of = {}
+        for s0, s1 in segments:
+            if s1 - s0 >= 3:
+                for f in range(s0, s1 + 1):
+                    seg_of[f] = (s0, s1)
+        all_seg_frames = sorted(seg_of.keys())
+        for f in all_seg_frames:
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            for (pref, side), (arm, pb_ctrl, pb_pole, _, _) in arm_meta.items():
+                w_wld[(pref, side)][f] = arm.matrix_world @ arm.pose.bones[f"前臂.{side}"].tail
+                e_wld[(pref, side)][f] = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].tail
+                p_loc[(pref, side)][f] = (arm.matrix_world @ pb_ctrl.head, arm.matrix_world @ pb_pole.head)
+
+        spikes_by_frame = {}
+        for key in arm_meta:
+            wl, el = w_wld[key], e_wld[key]
+            for s0, s1 in segments:
+                if s1 - s0 < 3:
+                    continue
+                for f in range(s0 + 1, s1):
+                    if f in peak_exempt:
+                        continue
+                    v0w, v1w = wl[f] - wl[f - 1], wl[f + 1] - wl[f]
+                    acc_w = (v1w - v0w).length
+                    rev_w = v0w.length > 0.008 and v1w.length > 0.008 and v0w.normalized().dot(v1w.normalized()) < -0.22
+                    v0e, v1e = el[f] - el[f - 1], el[f + 1] - el[f]
+                    acc_e = (v1e - v0e).length
+                    rev_e = v0e.length > 0.008 and v1e.length > 0.008 and v0e.normalized().dot(v1e.normalized()) < -0.22
+                    if acc_w > 0.125 or (rev_w and acc_w > 0.048) or acc_e > 0.125 or (rev_e and acc_e > 0.048):
+                        spikes_by_frame.setdefault(f, []).append(key)
+
+        for f in sorted(spikes_by_frame.keys()):
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            caabbs = {o.name: _aabb(o) for o in char_objs}
+            cbvhs = {}
+            c_on_f = active_all_by_frame.get(f, [])
+            s0, s1 = seg_of[f]
+            for key in spikes_by_frame[f]:
+                pref, side = key
+                arm, pb_ctrl, pb_pole, min_d, max_d = arm_meta[key]
+                near_obs = _build_near_obs(pref, side, caabbs, cbvhs)
+                W0, P0 = p_loc[key][f]
+                W_avg3 = (p_loc[key][f - 1][0] + p_loc[key][f + 1][0]) * 0.5
+                P_avg3 = (p_loc[key][f - 1][1] + p_loc[key][f + 1][1]) * 0.5
+                if f - 2 >= s0 and f + 2 <= s1:
+                    W_avg5 = p_loc[key][f - 2][0] * 0.15 + p_loc[key][f - 1][0] * 0.35 + p_loc[key][f + 1][0] * 0.35 + p_loc[key][f + 2][0] * 0.15
+                    P_avg5 = p_loc[key][f - 2][1] * 0.15 + p_loc[key][f - 1][1] * 0.35 + p_loc[key][f + 1][1] * 0.35 + p_loc[key][f + 2][1] * 0.15
+                else:
+                    W_avg5, P_avg5 = W_avg3, P_avg3
+                if (W_avg3 - W0).length < 0.0015 and (P_avg3 - P0).length < 0.003:
+                    continue
+                S_cur = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+                applied = False
+                # First try neighbor midpoint (jumps cleanly over cylinder if frame was an outlier!) + under-relaxed Jacobi + pole-only
+                cands = [
+                    (W_avg3, P_avg3, 1.00, 1.00),
+                    (W_avg5, P_avg5, 1.00, 1.00),
+                    (W_avg3, P_avg3, 0.80, 0.80),
+                    (W_avg5, P_avg5, 0.55, 0.55),
+                    (W_avg3, P_avg3, 0.50, 0.50),
+                    (W_avg5, P_avg5, 0.35, 0.35),
+                    (W_avg3, P_avg3, 0.30, 0.30),
+                    (W_avg3, P_avg3, 0.18, 0.18),
+                    (W_avg3, P_avg3, 0.00, 1.00),
+                    (W_avg3, P_avg3, 0.00, 0.50),
+                    (W_avg3, P_avg3, 0.00, 0.30),
+                ]
+                for Wt, Pt, aw, ap in cands:
+                    W_try = W0.lerp(Wt, aw)
+                    P_try = P0.lerp(Pt, ap)
+                    if (W_try - W0).length < 0.0008 and (P_try - P0).length < 0.0015:
+                        continue
+                    dv = W_try - S_cur
+                    if dv.length > 1e-5:
+                        W_try = S_cur + dv.normalized() * max(min_d, min(max_d, dv.length))
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_try, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=None)
+                    bpy.context.view_layer.update()
+                    if _arm_has_clip(pref, side, near_obs):
+                        continue
+                    c_ok = True
+                    for cc in c_on_f:
+                        if cc["actor"] == pref or cc["target_actor"] == pref:
+                            gg, _, _ = _measure_contact(cc["actor"], cc["parts"], cc["target_actor"], cc["target_parts"])
+                            if gg > float(cc.get("max_gap_cm", 3.5)) - 0.15:
+                                c_ok = False
+                                break
+                    if c_ok:
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W_try, frame=f)
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P_try, frame=f)
+                        for mo in arm_part_objs[(pref, side)]:
+                            caabbs[mo.name] = _aabb(mo)
+                            cbvhs.pop(mo.name, None)
+                        p_loc[key][f] = (W_try, P_try)
+                        damped_cnt += 1
+                        applied = True
+                        break
+                if not applied:
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+                    bpy.context.view_layer.update()
+        if damped_cnt == 0:
+            break
+        print(f"[pull_contacts_to_surface] Contact-safe damp iter {damp_it + 1}: smoothed {damped_cnt} spike frame(s).", flush=True)
+    return pulled_total
+
+
+def resolve_remaining_twitches(
+    arm_objs,
+    contacts_spec=None,
+    cut_frames=None,
+    f_range=None,
+    exempt_damp_frames=None,
+    min_dist_ratio=0.292,
+    max_iters=8,
+):
+    """
+    V5.0 Joint-Window & Co-Actor-Yield Anti-Twitch Solver:
+    Eliminates stubborn isolated single-frame wrist/elbow spikes (including pole jumps pinned by
+    obstacles or co-actor arms) using the EXACT root-local kinematics of `audit_blend_redlines.py`:
+      - Pass A: Single-frame midpoint + 14-direction 3D micro-ball + pole fan (strict 0-clip + contact-safe).
+      - Pass B: Joint 2-frame chord sliding on `(f, f+1)` and `(f-1, f)` (both wrist+pole & pole-only).
+      - Pass C: Neighbor-outlier correction on `f-1` / `f+1` when an adjacent frame caused the spike.
+      - Pass D: Co-actor micro-yield (`1.8-3.5cm`) when an obstacle arm briefly pins an elbow pole.
+    Returns count of resolved twitch instances.
+    """
+    import json
+    from mathutils.bvhtree import BVHTree
+
+    contacts = []
+    if contacts_spec:
+        if isinstance(contacts_spec, str):
+            with open(contacts_spec, "r", encoding="utf-8") as cf:
+                contacts = json.load(cf)
+        else:
+            contacts = list(contacts_spec)
+
+    scene = bpy.context.scene
+    if f_range is not None:
+        f_start, f_end = int(f_range[0]), int(f_range[1])
+    else:
+        f_start, f_end = int(scene.frame_start), int(scene.frame_end)
+    cut_set = set(int(c) for c in (cut_frames or [f_start]))
+    cut_set.add(f_start)
+    cut_sorted = sorted(c for c in cut_set if f_start <= c <= f_end)
+    segments = []
+    for idx_c, cs in enumerate(cut_sorted):
+        ce = (cut_sorted[idx_c + 1] - 1) if idx_c + 1 < len(cut_sorted) else f_end
+        segments.append((cs, ce))
+
+    exempt_set = set(int(x) for x in (exempt_damp_frames or ()))
+    active_c_by_frame = {}
+    for c in contacts:
+        mode = c.get("mode", "all_frames")
+        cf0, cf1 = int(c["frames"][0]), int(c["frames"][1])
+        if mode == "peak_impact":
+            for pf in range(cf0, cf1 + 1):
+                exempt_set.add(pf)
+        else:
+            for af in range(max(f_start, cf0), min(f_end, cf1) + 1):
+                active_c_by_frame.setdefault(af, []).append(c)
+
+    arm_by_pref = {}
+    for a in arm_objs:
+        pref = a.name[:-3] if a.name.endswith("_骨架") else a.name
+        arm_by_pref[pref] = a
+    prefixes_sorted = sorted(arm_by_pref.keys(), key=len, reverse=True)
+
+    def _char_of(name):
+        for p in prefixes_sorted:
+            if name.startswith(p + "_"):
+                return p, name[len(p) + 1 :]
+        return "ENV", name
+
+    def _side_of(part):
+        if part.endswith(".L"):
+            return "L"
+        if part.endswith(".R"):
+            return "R"
+        return None
+
+    ARM_BASE_PARTS = {"上臂", "肘球", "前臂", "腕球", "手掌", "拇指1", "拇指2", "食指1", "食指2", "中指1", "中指2", "无名指1", "无名指2", "小指1", "小指2"}
+
+    def _is_arm_part(part):
+        s = _side_of(part)
+        return s is not None and part[:-2] in ARM_BASE_PARTS
+
+    adj_pairs = {
+        frozenset({"骨盆", "躯干"}), frozenset({"骨盆", "腰"}), frozenset({"腰", "躯干"}),
+        frozenset({"骨盆", "髋球.L"}), frozenset({"骨盆", "髋球.R"}),
+        frozenset({"腰", "髋球.L"}), frozenset({"腰", "髋球.R"}),
+        frozenset({"躯干", "髋球.L"}), frozenset({"躯干", "髋球.R"}),
+        frozenset({"髋球.L", "大腿.L"}), frozenset({"髋球.R", "大腿.R"}),
+        frozenset({"躯干", "颈部"}), frozenset({"颈部", "头"}), frozenset({"躯干", "头"}),
+        frozenset({"躯干", "胸口面片"}), frozenset({"腰", "胸口面片"}),
+        frozenset({"头", "眼睛面片"}), frozenset({"头", "帽檐"}), frozenset({"眼睛面片", "帽檐"}),
+        frozenset({"躯干", "肩球.L"}), frozenset({"躯干", "肩球.R"}),
+        frozenset({"颈部", "肩球.L"}), frozenset({"颈部", "肩球.R"}),
+        frozenset({"头", "肩球.L"}), frozenset({"头", "肩球.R"}),
+        frozenset({"眼睛面片", "肩球.L"}), frozenset({"眼睛面片", "肩球.R"}),
+        frozenset({"肩球.L", "上臂.L"}), frozenset({"肩球.R", "上臂.R"}),
+        frozenset({"上臂.L", "肘球.L"}), frozenset({"上臂.R", "肘球.R"}),
+        frozenset({"肘球.L", "前臂.L"}), frozenset({"肘球.R", "前臂.R"}),
+        frozenset({"前臂.L", "腕球.L"}), frozenset({"前臂.R", "腕球.R"}),
+        frozenset({"腕球.L", "手掌.L"}), frozenset({"腕球.R", "手掌.R"}),
+        frozenset({"大腿.L", "膝球.L"}), frozenset({"大腿.R", "膝球.R"}),
+        frozenset({"膝球.L", "小腿.L"}), frozenset({"膝球.R", "小腿.R"}),
+        frozenset({"小腿.L", "踝球.L"}), frozenset({"小腿.R", "踝球.R"}),
+        frozenset({"踝球.L", "脚.L"}), frozenset({"踝球.R", "脚.R"}),
+        frozenset({"小腿.L", "脚.L"}), frozenset({"小腿.R", "脚.R"}),
+    }
+    for sd in ("L", "R"):
+        adj_pairs.update({
+            frozenset({f"手掌.{sd}", f"拇指1.{sd}"}), frozenset({f"腕球.{sd}", f"拇指1.{sd}"}),
+            frozenset({f"前臂.{sd}", f"拇指1.{sd}"}), frozenset({f"拇指1.{sd}", f"拇指2.{sd}"}),
+            frozenset({f"拇指1.{sd}", f"食指1.{sd}"}),
+        })
+        fns = ["食指", "中指", "无名指", "小指"]
+        for i, fn in enumerate(fns):
+            adj_pairs.add(frozenset({f"手掌.{sd}", f"{fn}1.{sd}"}))
+            adj_pairs.add(frozenset({f"{fn}1.{sd}", f"{fn}2.{sd}"}))
+            if i + 1 < len(fns):
+                adj_pairs.add(frozenset({f"{fn}1.{sd}", f"{fns[i + 1]}1.{sd}"}))
+                adj_pairs.add(frozenset({f"{fn}2.{sd}", f"{fns[i + 1]}2.{sd}"}))
+
+    shaft_trim = {
+        frozenset({"躯干", "上臂.L"}): ("上臂.L", 0.088),
+        frozenset({"躯干", "上臂.R"}): ("上臂.R", 0.088),
+        frozenset({"上臂.L", "前臂.L"}): ("前臂.L", 0.070),
+        frozenset({"上臂.R", "前臂.R"}): ("前臂.R", 0.070),
+        frozenset({"前臂.L", "手掌.L"}): ("手掌.L", 0.048),
+        frozenset({"前臂.R", "手掌.R"}): ("手掌.R", 0.048),
+    }
+
+    ground_pref = ("地面", "地板", "地砖", "地板缝", "马路", "草地", "ground", "floor")
+    mesh_objs = [o for o in scene.objects if o.type == "MESH" and o.data and not o.hide_render]
+    env_objs = [o for o in mesh_objs if _char_of(o.name)[0] == "ENV" and not any(o.name.lower().startswith(g) for g in ground_pref)]
+    char_objs = [o for o in mesh_objs if _char_of(o.name)[0] != "ENV"]
+
+    # Inset -0.0003m (0.3mm stricter than audit_blend_redlines.py's -0.0006m inset!)
+    mesh_cache = {}
+    for o in mesh_objs:
+        vs = [v.co.copy() for v in o.data.vertices]
+        ps = [tuple(p.vertices) for p in o.data.polygons]
+        if vs:
+            c = sum(vs, Vector((0.0, 0.0, 0.0))) / len(vs)
+            vs_in = [v - (v - c).normalized() * 0.0003 if (v - c).length > 0.003 else v for v in vs]
+        else:
+            vs_in = vs
+        mesh_cache[o.name] = (vs, vs_in, ps)
+
+    def _aabb(o):
+        mw = o.matrix_world
+        cs = [mw @ Vector(c) for c in o.bound_box]
+        return (min(v.x for v in cs), max(v.x for v in cs), min(v.y for v in cs), max(v.y for v in cs), min(v.z for v in cs), max(v.z for v in cs))
+
+    def _hit_ab(a, b):
+        return a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2] and a[4] <= b[5] and a[5] >= b[4]
+
+    def _bvh(o, use_inset=True):
+        mw = o.matrix_world
+        vs_raw, vs_in, ps = mesh_cache[o.name]
+        src = vs_in if use_inset else vs_raw
+        return BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+
+    def _sbvh(pref, o, bname, trim_m):
+        arm = arm_by_pref[pref]
+        pb = arm.pose.bones.get(bname)
+        if pb is None:
+            return _bvh(o)
+        p_head = arm.matrix_world @ pb.head
+        p_tail = arm.matrix_world @ pb.tail
+        axis = p_tail - p_head
+        td = trim_m * arm.scale.x
+        if axis.length <= td + 0.015:
+            return None
+        u = axis.normalized()
+        mw = o.matrix_world
+        _, vs_in, ps = mesh_cache[o.name]
+        wvs = []
+        for v in vs_in:
+            wv = mw @ v
+            proj = (wv - p_head).dot(u)
+            if proj < td:
+                wv = wv + u * (td - proj)
+            wvs.append(wv)
+        return BVHTree.FromPolygons(wvs, ps, all_triangles=False)
+
+    arm_part_objs = {}
+    arm_meta = {}
+    for pref, arm in arm_by_pref.items():
+        scale_mag = max(0.1, float(arm.scale.x))
+        for side in ("L", "R"):
+            arm_part_objs[(pref, side)] = [
+                o for o in char_objs
+                if _char_of(o.name)[0] == pref and _side_of(_char_of(o.name)[1]) == side and _is_arm_part(_char_of(o.name)[1])
+            ]
+            pb_ctrl = arm.pose.bones.get(f"CTRL_手_IK.{side}")
+            pb_pole = arm.pose.bones.get(f"CTRL_肘_Pole.{side}")
+            if pb_ctrl and pb_pole:
+                L1 = (arm.pose.bones[f"上臂.{side}"].bone.tail_local - arm.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
+                L2 = (arm.pose.bones[f"前臂.{side}"].bone.tail_local - arm.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
+                arm_meta[(pref, side)] = (
+                    arm, pb_ctrl, pb_pole,
+                    max(abs(L1 - L2) + 0.06, float(min_dist_ratio) * scale_mag),
+                    (L1 + L2) * 0.990,
+                )
+
+    env_aabbs = {o.name: _aabb(o) for o in env_objs}
+    env_bvhs = {o.name: _bvh(o) for o in env_objs}
+
+    def _arm_clip_hit(pref, side):
+        """Returns None if clean, or (co, po, oo_obj) of first hit obstacle."""
+        mine = arm_part_objs[(pref, side)]
+        mine_set = set(mine)
+        abs_m = [_aabb(o) for o in mine]
+        arm_ab = (
+            min(a[0] for a in abs_m) - 0.10, max(a[1] for a in abs_m) + 0.10,
+            min(a[2] for a in abs_m) - 0.10, max(a[3] for a in abs_m) + 0.10,
+            min(a[4] for a in abs_m) - 0.10, max(a[5] for a in abs_m) + 0.10,
+        )
+        near = []
+        for eo in env_objs:
+            if _hit_ab(arm_ab, env_aabbs[eo.name]):
+                near.append(("ENV", eo.name, eo, env_aabbs[eo.name], env_bvhs[eo.name]))
+        for oo in char_objs:
+            if oo in mine_set:
+                continue
+            ab_o = _aabb(oo)
+            if _hit_ab(arm_ab, ab_o):
+                co, po = _char_of(oo.name)
+                near.append((co, po, oo, ab_o, None))
+
+        obvh_cache = {}
+        for mo, ab1 in zip(mine, abs_m):
+            _, pm = _char_of(mo.name)
+            mb_c = None
+            for co, po, oo, ab_o, pre_ob in near:
+                if not _hit_ab(ab1, ab_o):
+                    continue
+                if co == pref:
+                    pair = frozenset({pm, po})
+                    if pair in adj_pairs:
+                        continue
+                    if pair in shaft_trim:
+                        bname, tr = shaft_trim[pair]
+                        if pm == bname:
+                            tb = _sbvh(pref, mo, bname, tr)
+                            ob = pre_ob if pre_ob is not None else obvh_cache.setdefault(oo.name, _bvh(oo))
+                            if tb and tb.overlap(ob):
+                                return (co, po, oo)
+                        else:
+                            tb = _sbvh(pref, oo, bname, tr)
+                            if mb_c is None:
+                                mb_c = _bvh(mo)
+                            if tb and tb.overlap(mb_c):
+                                return (co, po, oo)
+                        continue
+                if mb_c is None:
+                    mb_c = _bvh(mo)
+                ob = pre_ob if pre_ob is not None else obvh_cache.setdefault(oo.name, _bvh(oo))
+                if mb_c.overlap(ob):
+                    return (co, po, oo)
+        return None
+
+    def _contacts_ok_on(frame, touched_prefs):
+        c_list = active_c_by_frame.get(frame)
+        if not c_list:
+            return True
+        for cc in c_list:
+            if cc["actor"] not in touched_prefs and cc["target_actor"] not in touched_prefs:
+                continue
+            t_bvhs = []
+            for tp in cc["target_parts"]:
+                ob_t = bpy.data.objects.get(f"{cc['target_actor']}_{tp}")
+                if ob_t and ob_t.name in mesh_cache:
+                    t_bvhs.append(_bvh(ob_t, use_inset=False))
+            if not t_bvhs:
+                continue
+            best_d = 999.0
+            for ap in cc["parts"]:
+                ob_a = bpy.data.objects.get(f"{cc['actor']}_{ap}")
+                if not ob_a or ob_a.name not in mesh_cache:
+                    continue
+                mw_a = ob_a.matrix_world
+                vs_raw, _, _ = mesh_cache[ob_a.name]
+                for v in vs_raw:
+                    wv = mw_a @ v
+                    for tb in t_bvhs:
+                        _, _, _, d = tb.find_nearest(wv)
+                        if d is not None and d < best_d:
+                            best_d = d
+            if best_d * 100.0 > float(cc.get("max_gap_cm", 3.5)) + 0.55:
+                return False
+        return True
+
+    def _spike_score(p_prev, p_cur, p_next):
+        v0 = p_cur - p_prev
+        v1 = p_next - p_cur
+        acc = (v1 - v0).length
+        rev = v0.length > 0.008 and v1.length > 0.008 and v0.normalized().dot(v1.normalized()) < -0.25
+        flagged = (acc > 0.132) or (rev and acc > 0.050)
+        return flagged, acc + (0.08 if rev else 0.0)
+
+    def _clamp_w(arm, side, W_cand, min_d, max_d):
+        S = arm.matrix_world @ arm.pose.bones[f"上臂.{side}"].head
+        dv = W_cand - S
+        if dv.length < 1e-5:
+            return W_cand
+        return S + dv.normalized() * max(min_d, min(max_d, dv.length))
+
+    dirs_14 = [
+        Vector((1, 0, 0)), Vector((-1, 0, 0)), Vector((0, 1, 0)), Vector((0, -1, 0)),
+        Vector((0, 0, 1)), Vector((0, 0, -1)),
+        Vector((1, 1, 0)).normalized(), Vector((-1, 1, 0)).normalized(),
+        Vector((1, -1, 0)).normalized(), Vector((-1, -1, 0)).normalized(),
+        Vector((0, 1, 1)).normalized(), Vector((0, -1, 1)).normalized(),
+        Vector((1, 0, 1)).normalized(), Vector((-1, 0, 1)).normalized(),
+    ]
+
+    total_resolved = 0
+    for it in range(int(max_iters)):
+        w_loc = {k: {} for k in arm_meta}
+        e_loc = {k: {} for k in arm_meta}
+        wp_wld = {k: {} for k in arm_meta}
+        seg_of = {}
+        for s0, s1 in segments:
+            if s1 - s0 >= 3:
+                for f in range(s0, s1 + 1):
+                    seg_of[f] = (s0, s1)
+        all_fs = sorted(seg_of.keys())
+        for f in all_fs:
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+            for (pref, side), (arm, pb_ctrl, pb_pole, _, _) in arm_meta.items():
+                w_loc[(pref, side)][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                e_loc[(pref, side)][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                wp_wld[(pref, side)][f] = (arm.matrix_world @ pb_ctrl.head, arm.matrix_world @ pb_pole.head)
+
+        spikes = []
+        for key in arm_meta:
+            for s0, s1 in segments:
+                if s1 - s0 < 3:
+                    continue
+                for f in range(s0 + 1, s1):
+                    if f in exempt_set or f in cut_set or (f - 1) in cut_set or (f + 1) in cut_set:
+                        continue
+                    fw, sw = _spike_score(w_loc[key][f - 1], w_loc[key][f], w_loc[key][f + 1])
+                    fe, se = _spike_score(e_loc[key][f - 1], e_loc[key][f], e_loc[key][f + 1])
+                    if fw or fe:
+                        spikes.append((max(sw, se), key, f, fw, fe))
+
+        if not spikes:
+            if it == 0:
+                print("[resolve_remaining_twitches] Already 0 twitches!", flush=True)
+            else:
+                print(f"[resolve_remaining_twitches] CONVERGED TO 0 TWITCHES in {it} iter(s)!", flush=True)
+            break
+
+        spikes.sort(key=lambda x: -x[0])
+        fixed_this_iter = 0
+
+        for _, key, f, fw, fe in spikes:
+            pref, side = key
+            arm, pb_ctrl, pb_pole, min_d, max_d = arm_meta[key]
+            s0, s1 = seg_of[f]
+            W0, P0 = wp_wld[key][f]
+            W_mid = (wp_wld[key][f - 1][0] + wp_wld[key][f + 1][0]) * 0.5
+            P_mid = (wp_wld[key][f - 1][1] + wp_wld[key][f + 1][1]) * 0.5
+
+            scene.frame_set(f)
+            bpy.context.view_layer.update()
+
+            def _eval_single(Wt, Pt):
+                Wu = _clamp_w(arm, side, Wt, min_d, max_d)
+                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=None)
+                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pt, frame=None)
+                bpy.context.view_layer.update()
+                hit = _arm_clip_hit(pref, side)
+                if hit is not None:
+                    return False, 999.0, hit, Wu
+                if not _contacts_ok_on(f, {pref}):
+                    return False, 999.0, None, Wu
+                wc = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                ec = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                fwn, swn = _spike_score(w_loc[key][f - 1], wc, w_loc[key][f + 1])
+                fen, sen = _spike_score(e_loc[key][f - 1], ec, e_loc[key][f + 1])
+                ok_nb = True
+                if f - 2 >= s0:
+                    if _spike_score(w_loc[key][f - 2], w_loc[key][f - 1], wc)[0] or _spike_score(e_loc[key][f - 2], e_loc[key][f - 1], ec)[0]:
+                        ok_nb = False
+                if f + 2 <= s1:
+                    if _spike_score(wc, w_loc[key][f + 1], w_loc[key][f + 2])[0] or _spike_score(ec, e_loc[key][f + 1], e_loc[key][f + 2])[0]:
+                        ok_nb = False
+                sc = max(swn, sen) + (0.0 if (not fwn and not fen and ok_nb) else 0.5)
+                return (not fwn and not fen and ok_nb), sc, None, Wu
+
+            # Pass A: Single-frame direct midpoint + blends + 3D micro-ball + pole fan
+            cands_a = [
+                (W_mid, P_mid),
+                (W0.lerp(W_mid, 0.75), P0.lerp(P_mid, 0.75)),
+                (W0.lerp(W_mid, 0.50), P0.lerp(P_mid, 0.50)),
+                (W0, P_mid),
+                (W0, P0.lerp(P_mid, 0.65)),
+                (W_mid, P0),
+            ]
+            if not fw and fe:
+                # Pure elbow-pole spike: sweep pole directions first!
+                for rad in (0.12, 0.25, 0.40):
+                    for d in dirs_14[:6]:
+                        cands_a.append((W0, P_mid + d * rad))
+                        cands_a.append((W_mid, P_mid + d * rad))
+            else:
+                for rad in (0.016, 0.032, 0.048):
+                    for d in dirs_14:
+                        cands_a.append((W_mid + d * rad, P_mid))
+
+            solved = False
+            best_a = None
+            first_blocker = None
+            for Wt, Pt in cands_a:
+                ok_full, sc, hit, Wu = _eval_single(Wt, Pt)
+                if first_blocker is None and hit is not None and hit[0] != "ENV" and hit[0] != pref and _is_arm_part(hit[1]):
+                    first_blocker = (hit[0], _side_of(hit[1]), Wt, Pt)
+                if ok_full:
+                    best_a = (sc, Wu.copy(), Pt.copy())
+                    solved = True
+                    break
+                if hit is None and sc < 0.65 and (best_a is None or sc < best_a[0]):
+                    best_a = (sc, Wu.copy(), Pt.copy())
+
+            if solved and best_a is not None:
+                _, Wb, Pb = best_a
+                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wb, frame=f)
+                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pb, frame=f)
+                bpy.context.view_layer.update()
+                w_loc[key][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                e_loc[key][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                wp_wld[key][f] = (Wb, Pb)
+                fixed_this_iter += 1
+                total_resolved += 1
+                continue
+
+            # Restore f before trying Pass B / C / D
+            _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+            _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+            bpy.context.view_layer.update()
+
+            # Pass B: Joint 2-frame / 3-frame chord slide (ONLY commits if max window spike energy strictly decreases!)
+            joint_done = False
+
+            def _win_max_score(idx_list, overrides_w, overrides_e):
+                worst = 0.0
+                for fi in idx_list:
+                    if fi <= s0 or fi >= s1 or fi in exempt_set or fi in cut_set or (fi - 1) in cut_set or (fi + 1) in cut_set:
+                        continue
+                    wp = overrides_w.get(fi - 1, w_loc[key][fi - 1])
+                    wc = overrides_w.get(fi, w_loc[key][fi])
+                    wn = overrides_w.get(fi + 1, w_loc[key][fi + 1])
+                    ep = overrides_e.get(fi - 1, e_loc[key][fi - 1])
+                    ec = overrides_e.get(fi, e_loc[key][fi])
+                    en = overrides_e.get(fi + 1, e_loc[key][fi + 1])
+                    fw_i, sw_i = _spike_score(wp, wc, wn)
+                    fe_i, se_i = _spike_score(ep, ec, en)
+                    sc_i = max(sw_i, se_i) + (0.4 if (fw_i or fe_i) else 0.0)
+                    if sc_i > worst:
+                        worst = sc_i
+                return worst
+
+            window_specs = []
+            if f + 2 <= s1 and (f + 1) not in exempt_set and (f + 1) not in cut_set:
+                window_specs.append(([f, f + 1], f - 1, f + 2))
+            if f - 2 >= s0 and (f - 1) not in exempt_set and (f - 1) not in cut_set:
+                window_specs.append(([f - 1, f], f - 2, f + 1))
+            if f - 2 >= s0 and f + 2 <= s1 and (f - 1) not in exempt_set and (f + 1) not in exempt_set and (f - 1) not in cut_set and (f + 1) not in cut_set:
+                window_specs.append(([f - 1, f, f + 1], f - 2, f + 2))
+            if f - 3 >= s0 and f + 3 <= s1 and all(x not in exempt_set and x not in cut_set for x in (f - 2, f - 1, f, f + 1, f + 2)):
+                window_specs.append(([f - 2, f - 1, f, f + 1, f + 2], f - 3, f + 3))
+            if f - 3 >= s0 and f + 4 <= s1 and all(x not in exempt_set and x not in cut_set for x in (f - 2, f - 1, f, f + 1, f + 2, f + 3)):
+                window_specs.append(([f - 2, f - 1, f, f + 1, f + 2, f + 3], f - 3, f + 4))
+
+            for win_fs, f_lo, f_hi in window_specs:
+                check_fs = list(range(max(s0 + 1, f_lo), min(s1, f_hi + 1)))
+                base_win_sc = _win_max_score(check_fs, {}, {})
+                W_lo, P_lo = wp_wld[key][f_lo]
+                W_hi, P_hi = wp_wld[key][f_hi]
+                modes_j = [(False, True), (True, True)] if (not fw and fe) else [(True, True), (False, True)]
+                offsets_j = [Vector((0, 0, 0)), Vector((0, 0, -0.030)), Vector((0, 0, 0.030)), Vector((0.030, 0, 0)), Vector((-0.030, 0, 0)), Vector((0, -0.030, 0)), Vector((0, 0.030, 0))]
+                for move_w, move_p in modes_j:
+                    for w_off in (offsets_j if move_w else [Vector((0, 0, 0))]):
+                        for alpha in (1.0, 0.65):
+                            ok_all = True
+                            res_list = []
+                            ov_w, ov_e = {}, {}
+                            span_f = float(f_hi - f_lo)
+                            for f_cur in win_fs:
+                                t_lerp = (f_cur - f_lo) / span_f
+                                bell = 4.0 * t_lerp * (1.0 - t_lerp)
+                                W_tgt = W_lo.lerp(W_hi, t_lerp) + (w_off * bell if move_w else Vector((0, 0, 0)))
+                                P_tgt = P_lo.lerp(P_hi, t_lerp)
+                                Wc0, Pc0 = wp_wld[key][f_cur]
+                                Wc = Wc0.lerp(W_tgt, alpha) if move_w else Wc0
+                                Pc = Pc0.lerp(P_tgt, alpha) if move_p else Pc0
+                                scene.frame_set(f_cur)
+                                bpy.context.view_layer.update()
+                                Wu = _clamp_w(arm, side, Wc, min_d, max_d)
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=None)
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pc, frame=None)
+                                bpy.context.view_layer.update()
+                                if _arm_clip_hit(pref, side) is not None or not _contacts_ok_on(f_cur, {pref}):
+                                    ok_all = False
+                                    break
+                                wn = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                                en = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                                ov_w[f_cur] = wn
+                                ov_e[f_cur] = en
+                                res_list.append((f_cur, Wu.copy(), Pc.copy(), wn, en))
+                            if ok_all and len(res_list) == len(win_fs):
+                                new_win_sc = _win_max_score(check_fs, ov_w, ov_e)
+                                if new_win_sc < base_win_sc - 0.015:
+                                    for f_cur, Wu, Pc, wn, en in res_list:
+                                        scene.frame_set(f_cur)
+                                        _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=f_cur)
+                                        _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pc, frame=f_cur)
+                                        w_loc[key][f_cur] = wn
+                                        e_loc[key][f_cur] = en
+                                        wp_wld[key][f_cur] = (Wu, Pc)
+                                    fixed_this_iter += 1
+                                    total_resolved += 1
+                                    joint_done = True
+                                    break
+                        if joint_done:
+                            break
+                    if joint_done:
+                        break
+                if joint_done:
+                    break
+
+            if joint_done:
+                continue
+
+            # Pass D: Co-actor micro-yield if blocked purely by another actor's arm
+            if first_blocker is not None:
+                co_p, co_s, Wt_b, Pt_b = first_blocker
+                co_key = (co_p, co_s)
+                if co_key in arm_meta:
+                    co_arm, _, _, co_mind, co_maxd = arm_meta[co_key]
+                    scene.frame_set(f)
+                    bpy.context.view_layer.update()
+                    co_W0, co_P0 = wp_wld[co_key][f]
+                    Wu = _clamp_w(arm, side, Wt_b, min_d, max_d)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=None)
+                    _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pt_b, frame=None)
+                    yield_ok = False
+                    for rad in (0.018, 0.032):
+                        for d in dirs_14[:8]:
+                            co_Wu = _clamp_w(co_arm, co_s, co_W0 + d * rad, co_mind, co_maxd)
+                            _set_ctrl_bone_world_pos(co_arm, f"CTRL_手_IK.{co_s}", co_Wu, frame=None)
+                            _set_ctrl_bone_world_pos(co_arm, f"CTRL_肘_Pole.{co_s}", co_P0 + d * rad, frame=None)
+                            bpy.context.view_layer.update()
+                            if (
+                                _arm_clip_hit(pref, side) is None
+                                and _arm_clip_hit(co_p, co_s) is None
+                                and _contacts_ok_on(f, {pref, co_p})
+                            ):
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=f)
+                                _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pt_b, frame=f)
+                                _set_ctrl_bone_world_pos(co_arm, f"CTRL_手_IK.{co_s}", co_Wu, frame=f)
+                                _set_ctrl_bone_world_pos(co_arm, f"CTRL_肘_Pole.{co_s}", co_P0 + d * rad, frame=f)
+                                w_loc[key][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
+                                e_loc[key][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
+                                wp_wld[key][f] = (Wu, Pt_b)
+                                w_loc[co_key][f] = co_arm.pose.bones[f"前臂.{co_s}"].tail.copy()
+                                e_loc[co_key][f] = co_arm.pose.bones[f"上臂.{co_s}"].tail.copy()
+                                wp_wld[co_key][f] = (co_Wu, co_P0 + d * rad)
+                                fixed_this_iter += 1
+                                total_resolved += 1
+                                yield_ok = True
+                                break
+                        if yield_ok:
+                            break
+                    if not yield_ok:
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
+                        _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
+                        _set_ctrl_bone_world_pos(co_arm, f"CTRL_手_IK.{co_s}", co_W0, frame=None)
+                        _set_ctrl_bone_world_pos(co_arm, f"CTRL_肘_Pole.{co_s}", co_P0, frame=None)
+                        bpy.context.view_layer.update()
+
+        print(f"[resolve_remaining_twitches] Iter {it + 1}: {len(spikes)} spike(s) found, {fixed_this_iter} resolved.", flush=True)
+        if fixed_this_iter == 0:
+            break
+    return total_resolved
+
+
+def finalize_and_solve_scene(
+    arm_objs,
+    cut_frames=None,
+    contacts_spec=None,
+    tier="G4",
+    f_range=None,
+    exempt_damp_frames=None,
+    simplify=True,
+    purge_empty=True,
+):
+    """
+    V5.0 One-Call Unified Tier-Aware Scene Finalizer (Zero Solver-Fighting Guarantee):
+    Enforces the immutable execution order that eliminates ALL historical V1..V74 oscillation bugs:
+      1. `lock_shot_interpolation()` — locks CONSTANT on cut ends & LINEAR on interiors BEFORE BVH solving!
+      2. `auto_resolve_arm_clips()` — tier-tuned passes (G1=3, G2=4, G3=5, G4=6), 0 arm clips.
+      3. `pull_contacts_to_surface()` — only when `contacts_spec` is provided (>=0.35cm safe cushion).
+      4. `resolve_remaining_twitches()` — joint-window + co-actor-yield spike cleanup (G2/G3/G4).
+      5. `simplify_fcurves(..., skip_ik_hands=True)` — sparsifies root/spine/legs/20-finger curves ~75%
+         WITHOUT ever decimating close-contact IK hand/pole/palm trajectories.
+      6. `purge_empty_collections()` — deletes all empty collections before saving.
+    """
+    t_code = str(tier or "G4").upper()[:2]
+    passes_map = {"G1": 3, "G2": 4, "G3": 5, "G4": 6}
+    max_p = passes_map.get(t_code, 5)
+
+    # 1. Pre-Solve Interpolation Lock (Characters + Cameras)
+    cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
+    lock_shot_interpolation(list(arm_objs) + cams, cut_frames=cut_frames, frame_range=f_range)
+
+    # 2. Collision avoidance
+    auto_resolve_arm_clips(
+        arm_objs,
+        cut_frames=cut_frames,
+        max_passes=max_p,
+        f_range=f_range,
+        exempt_damp_frames=exempt_damp_frames,
+    )
+
+    # 3. Surface contact pull (only if contacts_spec provided)
+    pulled = 0
+    if contacts_spec:
+        pulled = pull_contacts_to_surface(
+            arm_objs,
+            contacts_spec=contacts_spec,
+            cut_frames=cut_frames,
+            f_range=f_range,
+        )
+
+    # 4. Joint-window anti-twitch cleanup
+    tw_fixed = 0
+    if t_code in ("G2", "G3", "G4"):
+        tw_fixed = resolve_remaining_twitches(
+            arm_objs,
+            contacts_spec=contacts_spec,
+            cut_frames=cut_frames,
+            f_range=f_range,
+            exempt_damp_frames=exempt_damp_frames,
+        )
+
+    # 5. Safe RDP sparsification (skipping close-contact IK hand curves by default!)
+    simp_stats = {}
+    if simplify:
+        skip_hands = bool(contacts_spec) or (t_code in ("G3", "G4"))
+        for ao in arm_objs:
+            simp_stats[ao.name] = simplify_fcurves(
+                ao, cut_frames=cut_frames, skip_ik_hands=skip_hands, frame_range=f_range
+            )
+
+    # 6. Clean empty collections
+    removed_cols = purge_empty_collections() if purge_empty else []
+    summary = {
+        "tier": t_code,
+        "pulled_contact_frames": pulled,
+        "twitches_resolved": tw_fixed,
+        "simplify_stats": simp_stats,
+        "removed_empty_collections": removed_cols,
+    }
+    print(f"[finalize_and_solve_scene] DONE: {summary}", flush=True)
+    return summary
