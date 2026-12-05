@@ -1,0 +1,83 @@
+# ==============================================================================
+# Dockerfile.wm-worker-v12 — Pre-Baked Zero-Wait RTX 4090 V12 Golden Stack Worker
+# Adds open-license V12 perception stack on top of V11 base:
+#   - BoT-SORT + OSNet cross-offscreen Re-ID (`boxmot`, camera motion compensated)
+#   - Microsoft MoGe-2 (MIT) metric depth + exact camera FOV + RANSAC ground plane
+#   - zju3dv/GVHMR repo + Python deps (non-commercial research engine)
+#
+# CRITICAL LICENSE COMPLIANCE:
+#   ZERO gated SMPL / SMPL-X / GVHMR model weights (`SMPL_*.pkl`, `SMPLX_*.npz`,
+#   `gvhmr_siga24_release.ckpt`) are EVER baked into this public GHCR image!
+#   At pod boot, `pull_private_v12_models.sh` fetches them privately from the
+#   user's private Cloudflare R2 bucket via `rclone` into:
+#     /workspace/wm_cluster/private_models/gvhmr
+# ==============================================================================
+FROM runpod/pytorch:2.2.0-cu1320-torch280-ubuntu2404
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    BLENDER_VERSION=5.3.0 \
+    CLAUDE_CODE_EFFORT_LEVEL=high \
+    WM_GVHMR_DIR=/opt/GVHMR \
+    WM_GVHMR_MODELS=/workspace/wm_cluster/private_models/gvhmr \
+    WM_OSNET_WEIGHTS=/root/.cache/boxmot/osnet_x0_25_msmt17.pt \
+    PATH="/usr/local/bin:/root/.local/bin:${PATH}"
+
+WORKDIR /opt/wm_cluster
+COPY cloud_skill /opt/wm_cluster/cloud_skill
+COPY cloud_scripts /opt/wm_cluster/cloud_scripts
+
+# 1. Normalize shell script LF endings
+RUN find /opt/wm_cluster/cloud_scripts -name "*.sh" -exec sed -i 's/\r$//' {} + \
+    && chmod +x /opt/wm_cluster/cloud_scripts/*.sh
+
+# 2. Pre-install Blender 5.3.0, EGL, FFmpeg, Noto CJK, Node 22, rclone, agy/claude/codex CLIs
+RUN bash /opt/wm_cluster/cloud_scripts/bootstrap_base_image.sh
+
+# 3. Pre-install Core GPU CUDA Mocap Stack (RTMW3D-X + YOLOX + Depth-Anything-V2-Small + MediaPipe + onnxruntime-gpu)
+RUN python3 -m pip install --no-cache-dir --upgrade --break-system-packages \
+      rtmlib mediapipe transformers accelerate huggingface_hub scipy opencv-python-headless pillow numpy zstandard pproxy \
+    && (python3 -m pip uninstall -y --break-system-packages onnxruntime || true) \
+    && python3 -m pip install --no-cache-dir --force-reinstall --no-deps --break-system-packages onnxruntime-gpu \
+    && mkdir -p /root/.cache/rtmlib/hub/checkpoints /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models \
+    && curl -fSL --retry 3 -o /root/.cache/rtmlib/hub/checkpoints/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx \
+       "https://huggingface.co/Soykaf/RTMW3D-x/resolve/main/onnx/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx" \
+    && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/yolo11n-pose.onnx \
+       "https://huggingface.co/MikeLud/ObjectDetectionYOLO11-ONNX/resolve/main/yolo11n-pose.onnx" \
+    && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/hand_landmarker.task \
+       "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
+    && python3 -c "from rtmlib import Wholebody3d; import numpy as np; wb = Wholebody3d(backend='onnxruntime', device='cpu'); wb(np.zeros((256, 256, 3), dtype=np.uint8)); print('PREBAKED_RTMW3D_AND_YOLOX_OK')" \
+    && python3 -c "from transformers import AutoImageProcessor, AutoModelForDepthEstimation; [(AutoImageProcessor.from_pretrained(m), AutoModelForDepthEstimation.from_pretrained(m)) for m in ('depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf', 'depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf')]; print('PREBAKED_DEPTH_SMALL_OK')"
+
+# 4. Pre-install V12 Open-License Perception Stack: BoT-SORT+OSNet, MoGe-2 (MIT), GVHMR repo (code ONLY, zero gated weights!)
+#    Note: GVHMR demo.py uses built-in SimpleVO by default (DPVO is optional) and takes --f_mm from MoGe-2!
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+      boxmot ultralytics smplx einops hydra-core hydra-zen hydra_colorlog omegaconf \
+      pytorch-lightning lightning timm av yacs rich trimesh termcolor imageio scikit-image \
+      joblib lapx ffmpeg-python \
+      "git+https://github.com/microsoft/MoGe.git" \
+    && (python3 -m pip install --no-cache-dir --no-build-isolation --break-system-packages "git+https://github.com/facebookresearch/pytorch3d.git@stable" || echo "PYTORCH3D_INSTALL_DEFERRED_TO_GPU") \
+    && git clone --depth 1 https://github.com/zju3dv/GVHMR.git /opt/GVHMR \
+    && python3 -m pip install --no-cache-dir --no-build-isolation --no-deps --break-system-packages -e /opt/GVHMR \
+    && rm -rf /opt/GVHMR/inputs/checkpoints \
+    && mkdir -p /root/.cache/boxmot \
+    && python3 -c "from moge.model.v2 import MoGeModel; MoGeModel.from_pretrained('Ruicheng/moge-2-vitb-normal'); print('PREBAKED_MOGE2_VITB_OK')" \
+    && (python3 -c "from boxmot.appearance.reid_auto_backend import ReidAutoBackend; from pathlib import Path; ReidAutoBackend(weights=Path('/root/.cache/boxmot/osnet_x0_25_msmt17.pt'), device='cpu', half=False); print('PREBAKED_OSNET_OK')" || echo "OSNET_CACHE_DEFERRED_TO_BOOT") \
+    && python3 -c "import os, pathlib; bad=[str(p) for p in pathlib.Path('/opt').rglob('*') if p.name.startswith(('SMPL_','SMPLX_'))]; assert not bad, f'Gated SMPL leak: {bad}'; print('ZERO_GATED_WEIGHTS_VERIFIED')"
+
+# 4b. V12.5 camera + auto-set stack:
+#   - VGGT code (repo license allows commercial; facebook/VGGT-1B WEIGHTS are CC BY-NC 4.0 -> downloaded at runtime,
+#     never baked; commercial jobs use --license-mode commercial + gated VGGT-1B-Commercial via HF_TOKEN or blender-json)
+#   - YOLO-World open-vocab detector (ultralytics AGPL-3.0) + CLIP text encoder pre-cached for auto-layout
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+      "git+https://github.com/facebookresearch/vggt.git" "git+https://github.com/ultralytics/CLIP.git" \
+    && mkdir -p /root/.cache/wm_yolo \
+    && cd /root/.cache/wm_yolo \
+    && python3 -c "from ultralytics import YOLOWorld; m = YOLOWorld('yolov8s-worldv2.pt'); m.set_classes(['car', 'tree', 'chair']); print('PREBAKED_YOLO_WORLD_OK')" \
+    && python3 -c "import vggt; print('VGGT_CODE_OK')"
+
+# 5. Pre-install ALL 7 lean V12 white-model + anti-downgrade skills into agy/claude/codex global paths
+RUN mkdir -p /root/.gemini/config/skills /root/.claude /root/.codex /data/workspaces \
+    && cp -r /opt/wm_cluster/cloud_skill/* /root/.gemini/config/skills/ \
+    && ln -sfn /root/.gemini/config/skills /root/.claude/skills \
+    && ln -sfn /root/.gemini/config/skills /root/.codex/skills \
+    && rm -rf /root/.gemini/antigravity-cli /root/.claude.json /root/.local/share/keyrings

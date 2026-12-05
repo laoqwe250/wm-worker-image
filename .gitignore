@@ -16,4 +16,13 @@ rclone.conf
 *.tar.gz
 accounts_*.csv
 adspower_bulk_import*.csv
-!fingerprint_browser/accounts_template.csv
+fingerprint_browser/accounts_template.csv
+# Gated SMPL / SMPL-X / GVHMR private weights — NEVER commit to Git or public GHCR!
+private_models/
+SMPL_*.pkl
+SMPLX_*.npz
+SMPLX_*.pkl
+basicmodel_*.pkl
+*.ckpt
+*.pth
+cluster_config.bak*.json

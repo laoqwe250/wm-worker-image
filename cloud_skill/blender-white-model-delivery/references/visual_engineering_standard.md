@@ -1,20 +1,21 @@
-# Blender 白模视觉语义色板、五大审核红线与 V11 球手人偶工程标准
+# Blender 白模视觉语义色板、五大审核红线与 V12 曲面球手人偶工程标准
 
 本标准为正式交付级三维动态预演白模（3D Layout / Previs Blockout）强制执行准则，所有本机与云端 RTX 4090 集群任务均须严格遵守。
 
 ---
 
-## 一、核心渲染与画面规范（V11 柔光 AO 标定 + 球手人偶 + 彩色精建场景）
+## 一、核心渲染与画面规范（V12 柔光 AO 标定 + 曲面球手人偶 + 多部件道具 + 彩色精建场景）
 
 1. **禁止出现任何水印**：严禁添加 `DEMO` 等无关文字或水印；主工程与白模成片渲染分辨率强制不低于 `1080p`（宽银幕带黑边原片按精确有效画幅渲染后自动补回等像素纯黑上下黑边），对比视频默认采用 **`W×2H` (`vstack_2h`)** 原片在上、白模在下无压缩失真排版。
-2. **首选柔光 AO 标定渲染器（`bk.setup_soft_ao_scene(..., samples=12)` — `BLENDER_EEVEE`）**：
-   - 使用 Blender 5.3 `BLENDER_EEVEE`（GPU EGL 硬件加速，`taa_render_samples = 12` 兼顾极速与零噪点，严禁使用缓慢的 Cycles）；
+2. **首选柔光 AO 标定渲染器（`bk.setup_soft_ao_scene(..., samples=8)` — `BLENDER_EEVEE`）**：
+   - 使用 Blender 5.3 `BLENDER_EEVEE`（GPU EGL 硬件加速，`taa_render_samples = 8` 兼顾极速与零噪点，严禁使用缓慢的 Cycles）；
    - 开启 **三点距离无关柔光太阳灯 + 实时 Raytraced Fast-GI 环境光遮蔽 + 材质缝隙 AO**，让角色与建筑呈现干净立体的 3D 体积感；
    - **曝光与色卡精确标定**：锁定 `view_transform = "Standard"`、`exposure = 0.0`、`gamma = 1.0`，确保红/蓝/黄/白受光面颜色与目标 sRGB 偏差 `<= ±3%`；
    - 保存 `.blend` 前必须调用 `bk.purge_empty_collections()` 清除任何空集合。
-3. **V11 默认角色轮廓与平滑球手规范（`create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`）**：
-   - **默认平滑哑光球手（`hand_style="ball"`）**：所有主角与群演默认使用 26 骨骼胶囊四肢 + 3 段倒角躯干 + 衣服体块（`garment="suit"|"coat"|"dress"|"skirt"|"cloak"`）+ 头发胶囊头 + **平滑球形手（`手掌.L/R`）与完整肩/肘/腕/膝/踝防脱节衔接球**；相比五指手网格减半、BVH 审计与 `scene.json` 重建提速 5×、零杂乱指节穿插。仅当客户明确指定需要五指精细动作时，才改传 `hand_style="five_finger"`（46 骨骼）。
+3. **V12 默认角色轮廓与平滑球手规范（`create_blockman(..., silhouette="volumetric_v12", with_hands=True, hand_style="ball", use_arm_ik=True)`）**：
+   - **默认曲面哑光球手（`silhouette="volumetric_v12", hand_style="ball"`）**：所有主角与群演默认使用 26 骨骼超椭圆收腰躯干/骨盆 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 衣服体块（`garment="suit"|"coat"|"dress"|"skirt"|"cloak"`）+ 头发胶囊头 + **平滑球形手（`手掌.L/R`）与完整肩/肘/腕/膝/踝防脱节衔接球**（`volumetric_v6` 100% 保留向后兼容）；相比五指手网格减半、BVH 审计与 `scene.json` 重建提速 5×、零杂乱指节穿插。仅当客户明确指定需要五指精细动作时，才改传 `hand_style="five_finger"`（46 骨骼）。
    - **纯白胸贴与眼睛面片**：正面紧贴**纯白色 `眼睛面片` 与 `胸口面片`（`ROLE_MARKER_WHITE`）**，严禁使用蓝/绿/灰等任何杂色！
+   - **多部件道具/载具/家具规范**：严禁用单块裸方盒代替摩托车、轿车、桌椅、水杯、手机、鞋履、提包与树木，优先调用 `previs_props.py` V12 纯 `bmesh` 套件（手持道具 Slot 0 自动锁明黄 `PROP_FRONT_YELLOW`，载具/家具/植被子网格自动剥离 `PROP_` 前缀并使用低中饱和自然色）。
 4. **彩色精细 3D 建筑与自然布景规范（严禁黑白/灰盒背景！）**：
    - **严禁黑白色或光秃灰盒子背景！** 所有内外景均须按原片建筑风格、自然地貌与灯光氛围搭建多景深、多材质分层的**彩色精细 3D 场景**（如欧式殖民廊柱宴会厅、22m 纵深砂岩柱廊+棕榈+暖光吊灯、中式暖金竹帘墙+红木门框+42cm 实木床榻、港风柚木嵌板办公室+百叶窗晴光、海岸蓝天碧海沙滩绿林、夜间靛蓝天空+金黄标线路灯）。
    - 背景环境保持低至中等饱和度与柔和明暗层次，既具备高级影视美术质感，又不抢夺红/蓝/绿/黄/紫五色高亮主角的视觉焦点。

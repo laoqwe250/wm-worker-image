@@ -140,6 +140,11 @@ def build_strict_adjacent_pairs():
         if gpart in ("外套", "大衣", "披风"):
             for armp in ("上臂.L", "上臂.R", "颈部"):
                 adj.add(frozenset({gpart, armp}))
+    # V12.5 hairstyle (`发型`) / headwear (`头饰`) shells wrap the head and may brush neck, upper back & shoulder caps
+    for hpart in ("发型", "头饰"):
+        for basep in ("头", "眼睛面片", "颈部", "帽檐", "躯干", "肩球.L", "肩球.R", "披风", "外套", "大衣"):
+            adj.add(frozenset({hpart, basep}))
+    adj.add(frozenset({"发型", "头饰"}))
     return adj
 
 
@@ -219,6 +224,27 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         char_map[prefix] = ao
 
     for prefix, ao in char_map.items():
+        # Guard #2b (V11.8): Full body-part completeness check (blocks missing/deleted/hidden limbs, head, hands, feet, markers!)
+        has_single_mesh = any(
+            o.type == "MESH" and o.parent == ao and len(o.vertex_groups) >= 5 and len(o.data.polygons) >= 100
+            for o in bpy.data.objects
+        )
+        if not has_single_mesh:
+            req_body_parts = (
+                "头", "躯干", "骨盆", "胸口面片", "眼睛面片",
+                "上臂.L", "上臂.R", "前臂.L", "前臂.R",
+                "大腿.L", "大腿.R", "小腿.L", "小腿.R",
+            )
+            if not allow_legacy_rig:
+                req_body_parts = req_body_parts + ("脚.L", "脚.R")
+            if ("手掌.L" in ao.pose.bones) and ("手掌.R" in ao.pose.bones):
+                req_body_parts = req_body_parts + ("手掌.L", "手掌.R")
+            for bp in req_body_parts:
+                bo = bpy.data.objects.get(f"{prefix}_{bp}")
+                if bo is None or bo.type != "MESH" or not bo.data or len(bo.data.polygons) == 0:
+                    errors.append(f"[红线2-肢体缺失] 角色 '{prefix}' 缺少必需身体部件网格 '{prefix}_{bp}'！")
+                elif bo.hide_render and not (bo.animation_data and bo.animation_data.action):
+                    errors.append(f"[红线2-肢体隐藏] 角色 '{prefix}' 部件 '{prefix}_{bp}' 被静态隐藏 (hide_render=True)！")
         for req_part in ("肩球.L", "肩球.R", "肘球.L", "肘球.R", "膝球.L", "膝球.R"):
             if f"{prefix}_{req_part}" not in bpy.data.objects:
                 errors.append(f"[红线2-防胳膊分离] 角色 '{prefix}' 缺少防脱节关节球 '{prefix}_{req_part}'")
@@ -275,7 +301,22 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             return "ENV_COOL"
         return None
 
-    mesh_objs = [o for o in bpy.data.objects if o.type == "MESH" and not o.hide_render]
+    def _has_anim_or_parent_anim(o):
+        cur = o
+        while cur is not None:
+            if (cur.animation_data and (cur.animation_data.action or cur.animation_data.drivers)) or len(cur.constraints) > 0:
+                return True
+            cur = cur.parent
+        return False
+
+    # Include meshes currently visible OR animated (e.g. hide_render toggled mid-shot such as passing vehicles!)
+    # Per-frame loop dynamically respects `o.hide_render` at every frame so temporarily hidden objects are
+    # never audited while invisible, AND never silently skipped once they appear mid-video!
+    mesh_objs = [
+        o for o in bpy.data.objects
+        if o.type == "MESH" and ((not o.hide_render) or _has_anim_or_parent_anim(o))
+    ]
+    # Also ensure every character mesh belonging to active armatures is tracked cleanly.
     seen_char_color_err = set()
     seen_env_color_err = set()
     for o in mesh_objs:
@@ -408,9 +449,10 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     ]
     char_objs = [o for o in mesh_objs if char_of(o.name)[0] != "ENV"]
 
-    env_animated = {o.name: bool(o.animation_data and o.animation_data.action) for o in env_objs}
+    env_animated = {o.name: _has_anim_or_parent_anim(o) for o in env_objs}
     env_aabbs = {o.name: get_aabb(o) for o in env_objs if not env_animated[o.name]}
     env_bvhs = {o.name: build_bvh(o) for o in env_objs if not env_animated[o.name]}
+    dyn_env_objs = [o for o in env_objs if env_animated[o.name]]
 
     clip_hits = defaultdict(list)
     floor_pen = defaultdict(list)
@@ -526,10 +568,32 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         bpy.context.view_layer.update()
         frame_seq.append(f)
 
-        for eo in env_objs:
-            if env_animated[eo.name]:
-                env_aabbs[eo.name] = get_aabb(eo)
-                env_bvhs[eo.name] = build_bvh(eo)
+        for eo in dyn_env_objs:
+            if eo.hide_render:
+                env_aabbs.pop(eo.name, None)
+                env_bvhs.pop(eo.name, None)
+                continue
+            env_aabbs[eo.name] = get_aabb(eo)
+            env_bvhs[eo.name] = build_bvh(eo)
+            # Dynamic prop/vehicle floor penetration check (catches skates/wheels buried below ground!)
+            if env_aabbs[eo.name][4] < -0.014:
+                mw_e = eo.matrix_world
+                min_ze = min((mw_e @ v).z for v in local_geo[eo.name][3])
+                if min_ze < -0.015:
+                    floor_pen[eo.name].append((f, round(min_ze, 4)))
+
+        # Pairwise dynamic prop-vs-prop interpenetration (skips parts sharing a parent vehicle assembly!)
+        vis_dyn = [eo for eo in dyn_env_objs if not eo.hide_render and eo.name in env_aabbs]
+        for di in range(len(vis_dyn)):
+            e1 = vis_dyn[di]
+            ab_d1 = env_aabbs[e1.name]
+            for dj in range(di + 1, len(vis_dyn)):
+                e2 = vis_dyn[dj]
+                if e1.parent is not None and e1.parent == e2.parent:
+                    continue
+                if aabb_hit(ab_d1, env_aabbs[e2.name]) and env_bvhs[e1.name].overlap(env_bvhs[e2.name]):
+                    n1, n2 = (e1.name, e2.name) if e1.name <= e2.name else (e2.name, e1.name)
+                    clip_hits[(n1, n2)].append(f)
 
         # Guard C (V2.6): Active Camera Inside Wall / Near-Lens Sightline Occlusion Check!
         # Catches adjacent-room extrusions accidentally slicing across a perpendicular corridor!
@@ -539,6 +603,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             cam_locs_xy.append((cam_org.x, cam_org.y))
             cam_fwd = (ac.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
             for eo in env_objs:
+                if eo.hide_render or eo.name not in env_aabbs:
+                    continue
                 ab_e = env_aabbs[eo.name]
                 if (
                     ab_e[0] - 0.25 <= cam_org.x <= ab_e[1] + 0.25
@@ -604,6 +670,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                                 min(cam_org.z, ray_end.z), max(cam_org.z, ray_end.z),
                             )
                             for eo in env_sight_objs:
+                                if eo.hide_render or eo.name not in env_aabbs:
+                                    continue
                                 if not aabb_hit(ray_ab, env_aabbs[eo.name]):
                                     continue
                                 loc_r, _, _, d_r = env_bvhs[eo.name].ray_cast(cam_org, u_dir, dist - 0.32)
@@ -628,6 +696,12 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         for idx_a, (p1, a1) in enumerate(arm_list):
             mw1 = a1.matrix_world
             traj_root[p1].append(mw1.translation.copy())
+            cam_d1 = (mw1.translation - ac.matrix_world.translation).length if ac else 2.0
+            traj_loc[p1].setdefault("cam_dist", []).append(cam_d1)
+            pb_hd1 = a1.pose.bones.get("头")
+            if pb_hd1:
+                # Relative world head offset from root catches `if visible:` boundary head/spine snaps!
+                traj_loc[p1].setdefault("head_rel", []).append((mw1 @ pb_hd1.tail) - mw1.translation)
             for side in ("L", "R"):
                 pb_u = a1.pose.bones.get(f"上臂.{side}")
                 pb_f = a1.pose.bones.get(f"前臂.{side}")
@@ -648,7 +722,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 if d_xy < 0.24:
                     xy_collapse[(p1, p2)].append(f)
 
-        caabbs = {o.name: get_aabb(o) for o in char_objs}
+        caabbs = {o.name: get_aabb(o) for o in char_objs if not o.hide_render}
         cbvhs = {}
         shaft_bvhs = {}
 
@@ -656,9 +730,9 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         actor_union_ab = {}
         all_char_ab = None
         for apref, clist in char_objs_by_actor.items():
-            if not clist:
+            abs_c = [caabbs[o.name] for o in clist if o.name in caabbs]
+            if not abs_c:
                 continue
-            abs_c = [caabbs[o.name] for o in clist]
             uab = (
                 min(a[0] for a in abs_c), max(a[1] for a in abs_c),
                 min(a[2] for a in abs_c), max(a[3] for a in abs_c),
@@ -673,7 +747,11 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     min(all_char_ab[2], uab[2]), max(all_char_ab[3], uab[3]),
                     min(all_char_ab[4], uab[4]), max(all_char_ab[5], uab[5]),
                 )
-        active_env_objs = [eo for eo in env_objs if all_char_ab is not None and aabb_hit(all_char_ab, env_aabbs[eo.name])]
+        active_env_objs = [
+            eo for eo in env_objs
+            if (not eo.hide_render) and (eo.name in env_aabbs)
+            and all_char_ab is not None and aabb_hit(all_char_ab, env_aabbs[eo.name])
+        ]
         close_actor_pairs = set()
         actor_keys = list(actor_union_ab.keys())
         for ai in range(len(actor_keys)):
@@ -693,6 +771,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             return shaft_bvhs[key]
 
         for o in char_objs:
+            if o.name not in caabbs:
+                continue
             if caabbs[o.name][4] < -0.004:
                 mw = o.matrix_world
                 min_z = min((mw @ v).z for v in local_geo[o.name][3])
@@ -708,6 +788,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 if not near_env:
                     continue
                 for co in clist:
+                    if co.name not in caabbs:
+                        continue
                     ab1 = caabbs[co.name]
                     for eo in near_env:
                         if aabb_hit(ab1, env_aabbs[eo.name]) and cbvh(co).overlap(env_bvhs[eo.name]):
@@ -716,6 +798,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         # 1. Pre-filtered intra-actor self-clip checks (exact bit-for-bit, 0 string splits / 0 frozensets!)
         for apref, pairs_a in self_check_pairs.items():
             for o1, o2, bname, tr in pairs_a:
+                if o1.name not in caabbs or o2.name not in caabbs:
+                    continue
                 if not aabb_hit(caabbs[o1.name], caabbs[o2.name]):
                     continue
                 if bname is not None:
@@ -732,8 +816,12 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             clist1 = char_objs_by_actor[c1]
             clist2 = char_objs_by_actor[c2]
             for o1 in clist1:
+                if o1.name not in caabbs:
+                    continue
                 ab1 = caabbs[o1.name]
                 for o2 in clist2:
+                    if o2.name not in caabbs:
+                        continue
                     if aabb_hit(ab1, caabbs[o2.name]) and cbvh(o1).overlap(cbvh(o2)):
                         n1, n2 = (o1.name, o2.name) if o1.name <= o2.name else (o2.name, o1.name)
                         clip_hits[(n1, n2)].append(f)
@@ -814,6 +902,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             if any(k in o.name.lower() for k in ("水杯", "茶杯", "酒杯", "咖啡杯", "品鉴杯", "cup", "mug"))
         ]
         for co in cup_objs_frame:
+            if co.hide_render:
+                continue
             c_pos = co.matrix_world.translation
             c_up = (co.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
             # Only check when tilted noticeably (>8 deg from vertical) near an actor's head (<32cm)
@@ -839,6 +929,9 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             if po.parent and po.parent.type == "ARMATURE":
                 continue
             if not (po.animation_data and po.animation_data.action):
+                continue
+            if po.hide_render:
+                prev_prop_axes.pop(po.name, None)
                 continue
             m3_p = po.matrix_world.to_3x3()
             ax_p = (m3_p @ Vector((1.0, 0.0, 0.0))).normalized()
@@ -898,7 +991,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         for p in char_map:
             # 1. Root-local limb snap or direction-reversal jitter
             for key, pts in traj_loc[p].items():
-                if len(pts) != len(frame_seq):
+                if key in ("cam_dist", "head_rel") or len(pts) != len(frame_seq):
                     continue
                 for idx in range(1, len(pts) - 1):
                     f = frame_seq[idx]
@@ -910,8 +1003,9 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     rev = v0.length > 0.008 and v1.length > 0.008 and v0.normalized().dot(v1.normalized()) < -0.25
                     if acc > 0.14 or (rev and acc > 0.055):
                         twitch_frames[f"{p}.{key}"].append(f)
-            # 2. Whole-body root velocity-reversal jitter (sharp back-and-forth vibration)
+            # 2. Whole-body root velocity-reversal jitter + V11.6 Guard I off-screen slingshot/teleport gate
             rpts = traj_root[p]
+            cdists = traj_loc[p].get("cam_dist", [])
             if len(rpts) == len(frame_seq):
                 for idx in range(1, len(rpts) - 1):
                     f = frame_seq[idx]
@@ -923,6 +1017,31 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     rev = v0.length > 0.015 and v1.length > 0.015 and v0.normalized().dot(v1.normalized()) < -0.40
                     if rev and acc > 0.09:
                         twitch_frames[f"{p}.root_jitter"].append(f)
+                    elif acc > 0.16 and max(v0.length, v1.length) > 0.16 and (not cdists or cdists[idx] < 6.5):
+                        # Catches abrupt single-frame root teleports on foreground/midground actors (0 false positives on distant vehicles!)
+                        twitch_frames[f"{p}.root_teleport"].append(f)
+                # Multi-frame abrupt launch check (e.g. off-screen corridor slingshot launching calmly standing actor from <0.045 to >0.120 m/f!)
+                for idx in range(4, len(rpts) - 3):
+                    f = frame_seq[idx]
+                    if any(frame_seq[idx + d] in cut_frames for d in range(-4, 4)):
+                        continue
+                    if cdists and cdists[idx] >= 6.5:
+                        continue
+                    v_now = (rpts[idx] - rpts[idx - 1]).length
+                    v_pre = (rpts[idx - 3] - rpts[idx - 4]).length
+                    v_post = (rpts[idx + 3] - rpts[idx + 2]).length
+                    # True slingshot pulse: peak v_now exceeds BOTH pre & post (exempts smooth monotonic skater braking!)
+                    if v_now > 0.120 and max(v_pre, v_post) < v_now * 0.78 and min(v_pre, v_post) < 0.045 and (v_now - min(v_pre, v_post)) > 0.085:
+                        twitch_frames[f"{p}.root_slingshot"].append(f)
+            # 2b. V11.6 Guard I: single-frame relative head snap (catches `if visible:` mode-switch boundary pops!)
+            hpts = traj_loc[p].get("head_rel", [])
+            if len(hpts) == len(frame_seq):
+                for idx in range(1, len(hpts)):
+                    f = frame_seq[idx]
+                    if f in cut_frames or frame_seq[idx - 1] in cut_frames:
+                        continue
+                    if (hpts[idx] - hpts[idx - 1]).length > 0.155:
+                        twitch_frames[f"{p}.head_boundary_snap"].append(f)
             # 3. Single-frame wrist / upper-arm Euler flip (catches 180-deg gimbal & elbow-pole snaps!)
             for key, rots in traj_rot[p].items():
                 if len(rots) != len(frame_seq):

@@ -2,20 +2,25 @@
 name: blender-white-model-delivery
 description: >-
   End-to-end Blender 3D white-model (Previs / Blockout) video production and V1.1 formal delivery
-  packaging workflow (V11.0 Ball-Hand Mocap + Colored 3D Sets + Zero-Twitch Zero-Jump 4090 Fleet
-  Engine). Trigger whenever the user provides a reference video clip or asks to make a Blender
-  white model (视频白模 / 白模视频 / 试稿白模 / 白模交付包 / 对比视频 / .blend 交付包). Auto-classifies
-  clips into 4 speed/precision tiers (G1–G4), enforces the 6 Studio Audit Red Lines, 26-bone
-  volumetric capsule mannequin with smooth matte ball hands (default; optional 46-bone five-finger),
-  RTMW3D-X GPU mocap + 2D back-projection alignment, colored multi-depth 3D sets (never B&W),
-  0-sign-flip smooth cameras, single-curve continuous prop trajectories, V6 open-arch interlocked
-  arm-links, Wx2H lossless-audio output, <0.1mm verified scene.json reconstruction, and full V1.1
-  ZIP + SHA-256 + eyes-on visual QA verification.
+  packaging workflow (V12.0 Golden Stack: BoT-SORT+OSNet/96D Re-ID + GVHMR/RTMW3D-X Dual-Mode Mocap
+  + MoGe-2 Metric Geometry + Sculpted volumetric_v12 Ball-Hand Rig + Multi-Part Prop Library;
+  V12.5: one-shot v125_prepass.py perception pre-pass, GVHMR->shot-world alignment, leg-proportion
+  retargeting + foot-contact pinning (no moonwalk, no crouch walk), multi-actor QP paths, off-screen
+  splines, VGGT 3-tier camera filter, auto colored sets from MoGe-2 planes / palette / YOLO-World layout,
+  body/hair/garment mapping, on-demand AI hero props).
+  Trigger whenever the user provides a reference video clip or asks to make a Blender white model
+  (视频白模 / 白模视频 / 试稿白模 / 白模交付包 / 对比视频 / .blend 交付包). Auto-classifies clips into
+  4 speed/precision tiers (G1–G4), enforces the 6 Studio Audit Red Lines (incl. animated parented
+  vehicle/skate BVH & body-part completeness), 26-bone sculpted volumetric_v12 mannequin with smooth
+  matte ball hands (default; volumetric_v6 & 46-bone five-finger preserved), switchable
+  --mocap-backend auto|gvhmr|rtmw3d & --depth-backend auto|moge2|dav2, colored multi-depth 3D sets,
+  0-sign-flip smooth cameras, single-curve continuous prop trajectories, Wx2H lossless-audio output,
+  <0.1mm verified scene.json reconstruction, and full V1.1 ZIP + SHA-256 + eyes-on visual QA.
 ---
 
-# Blender 视频白模制作与 V1.1 标准交付包工作流（V11.0 球手人偶 + 彩色精建场景 + 真动捕零抽搐零跳变 + 跨账号4090多机引擎）
+# Blender 视频白模制作与 V1.1 标准交付包工作流（V12.5：一键感知预处理 + GVHMR 世界对齐 + 防滑步不蹲走 + 三档相机 + 自动彩色布景）
 
-每当用户发来一段原视频要求制作“视频白模 / 试稿白模 / Blender 白模交付包”时，**必须按 V11.0 视频动捕、2D 反投影硬对位、平滑哑光球手人偶（默认 `hand_style="ball"`）、彩色精细 3D 建筑/地貌布景、零镜头抽搐、单曲线零跳变道具与核心色卡铁律执行；绝不能只看退出码 `0` 糊弄交片，必须逐帧目视验片确认“动作对得上、镜头稳如磐石、背景精致有层次、任意新账号 4090 一键完全复现”！**
+每当用户发来一段原视频要求制作“视频白模 / 试稿白模 / Blender 白模交付包”时，**必须按 V12.0 黄金技术栈（跨出画 Re-ID + `GVHMR`/`RTMW3D-X` 双模动捕 + `MoGe-2` 度量焦段/地平面 + 2D 反投影硬对位 + `volumetric_v12` 曲面哑光球手人偶 + `previs_props.py` 多部件低面数载具/家具/手持道具 + 彩色精细 3D 建筑/地貌布景 + 零抽搐零跳变）执行；绝不能只看退出码 `0` 糊弄交片，必须逐帧目视验片确认“动作对得上、镜头稳如磐石、背景精致有层次、任意新账号 4090 一键完全复现”！**
 
 > [!CAUTION]
 > **审核不过一票否决六大硬门槛（V8.1 永久铁律，全组别交片前逐项必过，任一项超标禁止出片！）**
@@ -26,7 +31,7 @@ description: >-
 >      - **三轴转头方向（Yaw / Pitch / Roll）**：由 68 点人脸+耳眼关键点解算，零相位 Savitzky-Golay 低通滤波（禁止激进限幅/减帧），三轴误差 **`<= 20°`** 且方向正相关！
 >    - 必须生成 **`alignment_overlay.jpg`**（绿框原片关键点 vs 青/品红圆圈白模投影 + 黄色误差线），肉眼核验无漂移才准渲染封包！
 > 1. **`1穿模`（严禁穿模、陷地、肢体抽搐与悬空假碰 —— 推行“贴住但不穿”紧贴准则）**：双脚调用 `clamp_character_above_ground()` 防陷地；挽手/端杯/拥抱等按原片 2D 关键点摆位，调用 `mocap_retarget.solve_tight_underarm_link()` / `tangent_hand_on_sphere()` 达成 `2mm–8mm` 紧贴且 `0` BVH 穿模。封包前必过加速版 `audit_blend_redlines.py --step 1 --strict`（预分组宽相 15× 提速，约 16–23s，位级精确 `0 CLIP, 0 FLOOR PEN, 0 TWITCH`）。
-> 2. **`2胳膊分离 & V8.1 球手人偶`（26 骨骼胶囊四肢 + 倒角躯干 + 衣服体块 + 头发胶囊头 + 干净球手 + 实时 IK）**：统一默认使用 `bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True, hair_scale=..., sleeve_scale=..., garment=...)`（`腕球.L/R` 衔接平滑球形手 `手掌.L/R`，无杂乱穿插手指、网格减半、BVH 与重建提速 5×；仅当用户明确要求五指细部时才传 `hand_style="five_finger"`），配合纯旋转 `solve_arm_ik()`（`pb.scale` 永锁 `1.0`）。
+> 2. **`2胳膊分离 & V12.0 曲面球手人偶`（26 骨骼超椭圆收腰躯干 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 干净球手 + 实时 IK）**：统一默认使用 `bk.create_blockman(..., silhouette="volumetric_v12", with_hands=True, hand_style="ball", use_arm_ik=True, hair_scale=..., sleeve_scale=..., garment=...)`（`volumetric_v6` 100% 保留向后兼容；`腕球.L/R` 衔接平滑球形手 `手掌.L/R`，无杂乱穿插手指、网格精简、BVH 与 `<0.1mm` `scene.json` 重建极速；仅当用户明确要求五指细部时才传 `hand_style="five_finger"`），配合纯旋转 `solve_arm_ik()`（`pb.scale` 永锁 `1.0`）。`audit_blend_redlines.py` 同时硬核校验 11 项必需肢体网格完整性（`头/躯干/骨盆/胸口面片/眼睛面片/上臂/前臂/手掌/大腿/小腿/脚` 严禁缺失或静态隐藏）。
 > 3. **`3镜头不到位 + 原画幅黑边对齐`（2D 反投影相机+焦段+身高联合求解 + 自动黑边留白）**：
 >    - 用 `mocap_retarget.fit_shot_camera_and_heroes_v7()` 结合实测 2D 头/肩/髋跨度反解焦段 `lens_mm`、角色相对身高 `scale`、机位高度/俯仰及每帧落地根节点 `(X, Y, Z=0)`，禁止手填死坐标导致镜头出画或高低颠倒！
 >    - 宽银幕带黑边原片（如 `1920×1080` 内有效画面 `1920×816` 留上下各 `132px` 黑边）：Blender 按精确有效画幅 `1920×816` 渲染，`compose_videos.py` 与 `fast_preview.py` 自动检测 `cropdetect` 并精确补回纯黑上下黑边对齐 `1920×1080`！
@@ -48,23 +53,86 @@ description: >-
 
 ---
 
-## V7.0 视频 3D 动捕 + 2D 反投影对位 + 柔光 AO 标准管线（GPU 极速执行）
+## V12.0 黄金技术栈动捕 + 场景度量几何 + 2D 反投影对位标准管线（GPU 极速执行）
+
+- **模块依赖自检**：`python scripts/mocap_v12_backends.py --check`（输出 RTMW3D / BoT-SORT / MoGe-2 / GVHMR+SMPL 就绪状态 JSON）。
+- **授权与合规切换铁律**：
+  - **个人/科研非商单（默认 `auto`）**：自动启用 `BoT-SORT+OSNet`（+ 240 帧 96 维 CIE-LAB/HSV 跨出画休眠库合并）+ `GVHMR`（SIGGRAPH Asia，世界坐标重力对齐/防滑步，**仅限非商单！受控 `SMPL/SMPL-X` 权重严禁打入公开 Docker 镜像，必须从私有 Cloudflare R2 拉取**）融合 `RTMW3D-X`（原 `body_3d`/`body_2d`/`body_conf` 完整保留，V11.7d 底边手腕迟滞滤波零破坏！）+ `MoGe-2`（MIT，真实度量深度 + 精确水平 FOV/焦段 mm + RANSAC 地平面）。说明：`GVHMR demo.py` 单次输出主追踪人物，次要角色自动无缝沿用 `RTMW3D-X + Re-ID + MoGe-2`。
+  - **商业项目一键切回纯开源**：传 `--mocap-backend rtmw3d`（100% 避开 GVHMR/SMPL 非商授权）。
+  - **零静默降级**：显式指定 `--mocap-backend gvhmr`、`--depth-backend moge2` 或 `--reid botsort` 时，若依赖/权重缺失会**立刻报错退出**，绝不静默回退。
 
 ```bash
-# 1) GPU 视频 3D 全身 + 68点人脸 + 3D 五指 + 度量深度 + 自动有效画幅黑边检测
-python scripts/mocap_extract.py --video <原片.mp4> --out-dir <work_dir> --cuts "<切镜帧>" --depth-domain indoor|outdoor --device cuda
+# 1) GPU V12 动捕（Re-ID + GVHMR/RTMW3D-X 双模融合 + MoGe-2 真实焦段/地平面 + MediaPipe 手部 + 自动黑边检测）
+python scripts/mocap_extract.py --video <原片.mp4> --out-dir <work_dir> --cuts "<切镜帧>" \
+  --mocap-backend auto --depth-backend auto --reid auto --depth-domain indoor|outdoor --device cuda
+# (商用单把 --mocap-backend 改为 rtmw3d；固定机位或未编译 DPVO 时可加 --static-cam)
 
 # 2) Blender 5.3 原生静态背景特征点追踪与 3D 相机解算
 blender -b --factory-startup -P scripts/blender_camera_track.py -- --video <原片.mp4> --person-boxes <work_dir>/person_boxes.json --cuts "<切镜帧>" --out <work_dir>/camera_track.json
 
-# 3) 建片脚本：有效画幅(如 1920x816) + fit_shot_camera_and_heroes_v7() + 严格色卡 + 贴身曲肘挽臂 + 导出 hero_map.json
+# 3) 建片脚本：
+#    - 读取先验：prior = mr.load_scene_camera_prior(mocap_doc) (lens_mm_36 / ground_plane / bg_depth_percentiles_m)
+#    - 读取主角 GVHMR 世界轨迹：gv = mr.extract_gvhmr_track_priors(track_doc, f_lo, f_hi)
+#    - 默认人偶：bk.create_blockman(..., silhouette="volumetric_v12", hand_style="ball", use_arm_ik=True)
+#    - 载具/家具/手持物：调用 previs_props.py V12 多部件库（严禁裸方盒！）+ 导出 hero_map.json
 
-# 4) V7.0 硬门槛 #1：逐帧 3D->2D 像素投影对位审计 + 绿框/青圈叠加诊断图（超标立即拦截！）
+# 4) 硬门槛 #1：逐帧 3D->2D 像素投影对位审计 + 绿框/青圈叠加诊断图（超标立即拦截！）
 blender -b -y --python-exit-code 1 <model.blend> -P scripts/audit_alignment_2d.py -- --mocap <work_dir>/mocap_raw.json --video <原片.mp4> --hero-map <work_dir>/hero_map.json --out-json <work_dir>/alignment_report.json --out-overlay <work_dir>/alignment_overlay.jpg --strict
 
-# 5) V7.0 硬门槛 #2：全片逐帧 BVH 零穿模 + 全场景严格色卡审计
+# 5) 硬门槛 #2：全片逐帧 BVH 零盲区审计（含动态 hide_render 父级载具/滑轮穿模、道具陷地、11 肢体完整性与严格色卡）
 blender -b -y --python-exit-code 1 <model.blend> -P scripts/audit_blend_redlines.py -- --step 1 --strict --tier G4 --json-out <work_dir>/audit_report.json
 ```
+
+---
+
+## V12.5 一键感知预处理 + 自动彩色布景 + 防滑步/不蹲走 + 三档相机（4090 默认管线，Agent 只精修主角交互）
+
+> 云端 `run_machine_worker.py` 在 `prep_shot.py` 之后**自动**跑 `v125_prepass.py`（每块 GPU 最多 `WM_GPU_PREPASS_SLOTS=2` 路并发、flock 限流防爆显存），并把全部产物路径与警告写进 Agent 提示词。本地 / 手动执行同一条命令即可；**有产物就复用，严禁重复跑同样的重模型。**
+
+```bash
+python scripts/v125_prepass.py --video <原片.mp4> --work-dir <work_dir>/v125 --cuts "1,<切镜帧>..." --device cuda \
+  [--license-mode commercial]   # 商单：动捕走 rtmw3d（不碰 GVHMR/SMPL）、相机走 blender-json（不碰 VGGT-1B 非商用权重）
+# 产物：mocap_raw.json / person_boxes.json / camera_track.json / camera_track_v12.json /
+#       scene_v12/scene_bundle_v12.json（每镜 palette / env_planes / terrain_grid / light_estimate / auto_layout）/
+#       body_params.json / v125_prepass.json（逐步 status + summary + warnings）
+# 退出码 0 = 全部 OK；2 = 有步骤失败（JSON 写明哪一步，严禁假装成功）；summary.warnings 必须逐条处理：
+#   CAMERA NOT MEASURED（Blender 退回规范静机且 VGGT 未跑）/ SCENE GEOMETRY ASSUMED（MoGe-2 未跑）/ NO GVHMR TRACKS
+```
+
+| 模块 | 脚本 / 函数 | 解决的痛点 | 硬指标（实测） |
+| :--- | :--- | :--- | :--- |
+| GVHMR → 镜头世界 | `path_solver_v12.gvhmr_to_shot_world` + `transform_gvhmr_track`（`apply_pinned_walk_from_mocap_track(..., mocap_doc=, shot_f0=)` 自动调用） | GVHMR 世界坐标与相机/场景各说各话，人物站位整体错位 | 本镜首帧相机落在 `(0,0,h)` 朝 `+Y`、地面 `Z=0`（与 `camera_track_v12` / `scene_bundle_v12` 同一世界）；旧 mocap 缺相机姿态直接报错 |
+| 腿长比例重定向 | `path_solver_v12.retarget_leg_proportions`（**必须在钉地之前**） | 蹲着走、膝盖常弯 40°+ | 人偶比原片多出的屈膝中位 `< 1°`；保留原片骨盆起伏；1.75 m / 1.85 m 实测站立相屈膝中位 12° |
+| 脚部接触钉地 | `pin_foot_contacts` + `mr.apply_pinned_walk_from_mocap_track` | 太空步 / 溜冰滑步 | 脚跟着地 + 高置信接触（p ≥ 0.85）帧漂移 `< 2 mm`；p 0.40–0.85 渐入渐出；脚跟抬起（toe-roll）阶段踝跟随动捕滚动 |
+| 末位保险降髋 | `root_height_for_leg_reach`（只平滑“额外下降量”） | 腿够不着时硬拉 | `knee_margin=2mm`、`max_drop=4cm`、只约束支撑腿；`max_drop_capped_frames == 0` 才准出片 |
+| 全局 QP 多人轨迹 | `solve_multi_actor_paths_qp` | 先算轨迹再逐帧硬推造成抖动 | 人-人/人-车 ≥ 0.48 m 硬约束；4×900 帧单次 3.4 ms（scipy）/ 26 ms（纯 numpy） |
+| 出画/遮挡样条 | `fill_track_gaps_spline` + `projection_matrices_from_camera_track` | 甩镜回来瞬移、画边抽搐、幽灵探头 | 缺口两端 C¹（速度误差 < 5%）；画外段推出视锥（默认两端各约 3 帧可在边缘 40 px 内以保 C¹；`strict` 全推出但牺牲 C¹） |
+| 三档相机 | `camera_solver_v12.py`（VGGT 4090 / blender-json 回退） | 弱纹理丢轨、镜头抽搐 | STATIC 锁死 / PAN_TILT 只放旋转 / DOLLY_HANDHELD 平滑 6-DoF；`camera_sign_flips == 0`（否则 exit 3）；`apply_camera_track_to_scene` 切镜前一帧自动 CONSTANT，绝不跨切镜插值 |
+| 自然色板 | `extract_scene_palette.py` | 硬编码默认色 | 天空/上墙/中墙/地面/植被 5 区 LAB K-Means，饱和度 ≤ 0.55，~27 ms/帧 |
+| MoGe-2 平面 | `scene_extract_v12.py` → `env_planes` | 透视歪、坡度错、悬空/陷坡 | 合成测试：机高误差 0.3 cm、俯仰 0.07°、墙距 0.2 cm、坡度 0.07° |
+| 低模地形 | `scene_extract_v12.build_terrain_grid` | 外景轮廓不贴合 | 30×20 网格 ≤ 1200 三角面，仅 `is_uneven` 外景 |
+| 自动摆场 | YOLO-World → `auto_layout` → `previs_autoset.build_auto_set` | Agent 瞎猜车/树/桌椅位置 | 与主角重叠的检测自动跳过；全部 bmesh 多部件、`Z ≥ 0`；**远景楼群只在有 MoGe 墙面或城市类检测时才建**（自然外景只出树林/远山） |
+| 主光估测 | `scene_extract_v12.estimate_light` | 阴影朝向/冷暖不对 | 只转太阳灯 + ≤15% 色温染色，`view_transform="Standard"` 色卡不变 |
+| 体型/衣着/发型 | `body_mapping_v12` → `create_blockman(**kwargs)` | 胖瘦/男女/小孩/大衣裙子靠猜 | 发型头饰 `short/bob/ponytail/bun/hat/helmet` 挂 `头` 骨骼，纯角色色 + 纯白眼片 |
+| AI 稀有道具 | `ai_prop_gen_v12.py` + `previs_props.import_ai_prop` | 库里没有的雕塑/动物/特种机械 | 800–1500 面、强制色卡材质；**严禁用于人偶/墙体/常规桌椅** |
+
+### V12.5 Blender 建片标准写法
+```python
+import json, blender_kit as bk, mocap_retarget as mr, previs_autoset as pa, path_solver_v12 as ps
+V = "<work_dir>/v125"
+mocap = json.load(open(f"{V}/mocap_raw.json", encoding="utf-8"))
+cam = mr.apply_camera_track_to_scene(json.load(open(f"{V}/camera_track_v12.json", encoding="utf-8")))  # 切镜硬切
+bundle = f"{V}/scene_v12/scene_bundle_v12.json"
+pa.build_auto_set(bundle, shot_key="S01")            # 每镜一次；多镜分区时相机与布景用同一 zone_offset
+body = {p["track_id"]: p for p in json.load(open(f"{V}/body_params.json", encoding="utf-8"))}
+arm = bk.create_blockman("角色A", body_rgba=bk.PALETTE["ROLE_RED"], silhouette="volumetric_v12", hand_style="ball",
+                         use_arm_ik=True, **body[tid]["create_blockman_kwargs"])
+res = mr.apply_pinned_walk_from_mocap_track(arm, track, f_lo, f_hi, fps=fps, mocap_doc=mocap, shot_f0=shot_start)
+assert res["reach_stats"]["max_drop_capped_frames"] == 0, res["reach_stats"]   # 否则比例/世界没对上，回查
+```
+- 世界约定（全管线统一）：**每个镜头的首帧相机 = `(0, 0, h)` 朝 `+Y`，地面 `Z = 0`**。`camera_track_v12`（VGGT 用 MoGe 地平面对齐 / Blender 规范机位）、`scene_bundle_v12`、`gvhmr_to_shot_world` 都按这个约定，三者可直接叠在一起。
+- `blender-json` 相机的平移尺度是“背景中位深度归一到 5.5 m”而非真米制：STATIC / PAN_TILT 镜头无影响；**DOLLY_HANDHELD 推拉镜优先 VGGT（MoGe 米制尺度）**，否则用 2D 反投影（`fit_shot_camera_and_heroes_v7`）校正平移量。
+- 2D 对位硬门槛 `audit_alignment_2d.py --strict` 依旧是最终裁判：预处理只是给出测量起点，不能代替对位审计。
 
 ---
 
@@ -97,6 +165,7 @@ blender -b -y --python-exit-code 1 <model.blend> -P scripts/audit_blend_redlines
   7. [compose_videos.py](./scripts/compose_videos.py) —— **V5.0 提速版 1080p 渲染与编码器**：PNG `compression=0` 无压缩中转帧 + `libx264 -preset fast -crf 17` + 无损原音频拷贝 + 默认 `canvas_1080p`（`1920×1080` 画布上下保持比例）。
   8. [export_scene_json.py](./scripts/export_scene_json.py) & [reconstruct_template.py](./scripts/reconstruct_template.py) —— 46 骨骼 + IK 约束 + 精确插值句柄全量导出重建，禁止 `except: pass`，内置 `--verify-against` 实测 `<0.1 mm` 并输出 `meta/reconstruction_report.json`。
   9. [build_and_check_package.py](./scripts/build_and_check_package.py)、[qa_compare_motion.py](./scripts/qa_compare_motion.py) & [visual_critic_judge.py](./scripts/visual_critic_judge.py) —— **V5.0 零重复启动极速封包与两段式盲审**：支持 `--verified-audit-json` 哈希校验跳过重复 25s 审计、无外部贴图时自动跳过多余 `pack_all` 启动、`visual_critic_judge.py --preview-dir` 支持 G4 渲染前 640p 盲审预检！
+  10. **V12.5 新增**：[v125_prepass.py](./scripts/v125_prepass.py)（一键感知预处理编排器）、[path_solver_v12.py](./scripts/path_solver_v12.py)（GVHMR→镜头世界 / 腿长重定向 / 钉地 / QP 多人轨迹 / 出画样条）、[camera_solver_v12.py](./scripts/camera_solver_v12.py)（VGGT + 三档滤波）、[extract_scene_palette.py](./scripts/extract_scene_palette.py) + [scene_extract_v12.py](./scripts/scene_extract_v12.py) + [previs_autoset.py](./scripts/previs_autoset.py)（色板 / 平面 / 地形 / 光照 / 自动摆场 → 一键彩色布景）、[body_mapping_v12.py](./scripts/body_mapping_v12.py)（体型衣着发型映射）、[ai_prop_gen_v12.py](./scripts/ai_prop_gen_v12.py)（按需 AI 稀有道具，GPU 上先跑 `install_ai3d_on_gpu.sh`）。
 
 ---
 
@@ -297,3 +366,51 @@ blender -b -y --python-exit-code 1 <model.blend> -P scripts/audit_blend_redlines
   - **V6 高位开放拱门交叉臂钩几何**：双人挽臂时，外侧臂（如男主左臂）大臂必须外拱腾出清晰肘窝拱门，内侧臂（如女主右臂）从其大臂后下穿入并将前臂与球手**明确抬至对方肘窝正前方高位（`Z ≈ 1.15–1.25m` 居中显眼区）**，全程连贯、0 缝隙、0 穿模；
   - **客户认可版本只增量不退化**：凡客户已点名认可某版动作/构图/运镜，必须直接从该版 `.blend` 或脚本提取锁定该层曲线，**只升级用户要求改动的层（如背景/球手/去抽搐）**，并用 `3×` 局部放大对比图（`final_verify_closeups_3x.jpg`）逐帧肉眼复核确认 100% 保留后才准交付！
   - **对比视频标准口径**：正式交付与日常验片统一采用 **`W×2H` (`vstack_2h`)**（原片在上、白模在下、无缩水无拉伸，宽银幕精准补回等像素纯黑上下黑边），配合 `qa_compare_motion.py --cuts ... --skip-pose-align` 5 秒极速产出全片拼图与 `worst_interior_wm_mad` 帧间跳变检测。
+
+### 根因十七：“长镜头人物反复出画后动捕断轨、画外弹射瞬移与逐帧景深抖动”（V11.6 血泪教训：人跳来跳去、突然出现突然消失！）
+- **深层成因**：
+  1. 在手持长镜头（如 `1-1` `coastal_road_dialogue-1` 894 帧无切镜对话甩摇）中，主角反复出画再入画时，`RTMW3D-X` 会把同一人切成多条碎片 `track_id`；若只取最长单轨则一出画即彻底脱节；
+  2. **硬拉画外走廊弹射陷阱（V11.5 教训）**：若在出画/入画边界 6–8 帧内把人物硬拉到 `2.15×` 视锥外走廊再弹射回画面，人物会在每个段界以 `3.5–4.2 m/s` 猛冲进出（视觉上就是“**突然出现、突然消失**”）；
+  3. **逐帧 2D 肩宽反算景深 + `if visible:` 切态 + 底边手腕误检**：角色一侧身 2D 肩宽缩半就会导致前后 `±0.5–1.0m` 景深抽动；出画帧跳过头向更新会在入画瞬间打出 `0.24 m/帧` 甩头跳变；底边低置信度手腕误检导致手臂疯狂乱抖。
+- **结构性根治（V11.7 双射线全局平滑轨迹 + 真 2D+3D 动捕手臂铁律）**：
+  - **1. 全可见段拼接 + 精确线性双射线（`u + v`）全局最小加加速度求解（`mocap_retarget.stitch_actor_visible_segments()` + `solve_global_smooth_world_xy()`）**：把同一角色所有碎片轨拼成完整可见帧表后，用**单一全局最小加加速度线性方程**联合求解全片 `X[1..N], Y[1..N]`（同时加入精确线性水平射线 `u` 与垂直射线 `v` 约束 + 按段平滑物理景深先验 + 仅在真画外内段迭代施加柔和软排斥，**严禁在段界 6–8 帧硬弹射！**），落地恒定高度 `Z = BASE_Z` 不陷地不上下跳，实测根节点最大步速 `0.037–0.056 m/f`、2D 头部误差 `< 3%`、人物随摇镜自然滑出/滑入画框，并通过 `audit_blend_redlines.py` **Guard I**（`root_slingshot` + `root_teleport` + `head_boundary_snap`）硬拦截保护；
+  - **2. 零伪造真 2D+3D 动捕手臂 + 零反转躯干朝向（`retarget_true_3d_mocap_arms()` + `solve_torso_yaw_from_nose_shoulders()`）**：
+    - **严禁把已追踪到的真动捕手势覆盖成静态手写常数，也严禁让已经离开底边的手腕在画内抽搐！** 一律用**施密特迟滞门控**（`conf_seed ≥ 0.54` 持续 `≥ 3` 帧才认定为真在画内手势，再向邻帧放宽至 `conf_keep ≥ 0.42`，严格要求 `v ≤ H − 16`）+ **侧身重影手腕抑制**（`dist(L,R) < 0.045W` 且弱侧比强侧低 `≥ 0.16` 时丢弃弱侧重影），叠加真实 `body_3d[k][2]` 相对景深与保峰 `win=7` SG 轻滤；**一旦手离开画框底边，12 帧内平滑垂落到体侧自然静置（`z=0.78*sc` 位于底框之下），绝不采信 `0.25–0.46` 底边幻觉抽搐入画！**
+    - **严禁写反 `create_blockman` 躯干朝向符号**：初始面朝 `(0, -1)` 绕 `+Z` 旋转后朝 `(+sin, -cos)`，故面向相机必为 `atan2(-cam_fwd.x, cam_fwd.y)`，并由无噪声 `u_nose - u_sh_mid` 决定左右偏转；全片 1..N 帧统一连续求解头向（`win=7` 相关性 `0.95–0.99`），严禁 `if visible:` 跳过画外帧。
+
+### 根因十八：“首帧隐藏载具 + 父级/约束动态物体审计盲区、摩托跨坐穿车、旧骨架断链滑轮陷地”（V11.8 血泪教训：红线审计报 0 穿模但 3D 环视仍有真穿模！）
+- **深层成因**：
+  1. **审片脚本双盲区（`audit_blend_redlines.py`）**：
+     - 旧版只在保存帧一次性过滤 `not o.hide_render`，导致**首帧隐藏、片中才显示的动态载具**（如 `1-1` `F473–F569` 路过的摩托车 7 个网格）整段被跳过审计，隐藏了 39 对骑手直穿车座/车身/前叉/车轮的严重穿模；
+     - 旧版仅用 `bool(o.animation_data and o.animation_data.action)` 判定动态环境，**漏掉了靠父级空物体或约束驱动的物体**（`o.parent` / `o.constraints`），导致其 BVHTree 冻结在首帧；且未校验动态道具穿地与动态道具互穿。
+  2. **窄幅行走腿部限位 + `hide_viewport` 矩阵冻结（`1-1` 摩托车）**：复用 `_solve_2bone_leg_fk`（外展仅 `±0.24 rad`）无法跨开车身；`手扶杆承托` 误向后伸入驾驶者髋部；空物体在 `hide_viewport=True` 隐藏帧（`F1–472`）下读取 `matrix_world` 会冻结在最后一次可见帧导致入画瞬间 `5.85 m` 跳变。
+  3. **旧骨架替换后遗留断链约束与道具陷地（`1-2` 轮滑鞋）**：升级 V8 骨架后删除了旧骨架，`P01–P03 · 左/右滑轮` 的 `COPY_LOCATION` 目标变成 `None`，整只滑轮停在旧关键帧 `z = -0.070～-0.118 m` 陷入路面，且与脚底脱节、交叉步时左右及跨角色互穿（最高 `155.9 mm`）。
+  4. **3K/4K 长镜头 QA 内存溢出（`qa_compare_motion.py`）**：一次性把 `3072×3456 × 894` 帧全分辨率读入内存需 ~57 GB 触发 `ArrayMemoryError`。
+- **结构性根治（V11.8 零盲区审计 + 载具/脚部穿戴铁律）**：
+  - **1. 零盲区硬审计（已固化进 `audit_blend_redlines.py`）**：
+    - 纳入所有当前可见 **或** 自身/父链含动画/驱动器/约束的网格，在逐帧循环内动态按 `o.hide_render` 判定显隐（隐藏帧自动跳过且清空 `prev_prop_axes`，避免隐藏转显示首帧误报旋转跳变）；
+    - 递归检测父链动画与约束实时重建 BVHTree；
+    - 新增**动态道具/载具陷地硬门禁（`< -15 mm`）**与**动态道具互穿硬门禁**（跳过同父级整车子部件）。
+  - **2. 骑行/跨坐载具标准解法**：按真实比例收窄车座与车身、前叉立柱置于车把正下方；用无窄幅限位的跨坐 FK + **+6 mm 膨胀安全垫 BVHTree 迭代求解**确保骨盆/大腿/小腿/脚与全部车身部件零穿插；读取隐藏父级空物体轨迹时**必须用 `Matrix.Translation(ep.location) @ ep.rotation_euler.to_matrix().to_4x4()`**，杜绝 `hide_viewport` 冻结跳变。
+  - **3. 穿戴道具（轮滑鞋/滑板/靴子）防断链铁律**：凡替换旧骨架后，**必查全场景 `o.constraints` 是否出现 `target is None`**；脚部穿戴物须清除旧约束、将顶面归一化至 `z=0` 并逐帧贴合新骨架 `脚.L/R` 中心与朝向（顶面距脚底留 `6–10 mm`、底面距地面 `>= +3 mm`）+ BVHTree 鞋间防互穿，且使用 `LINEAR` 插值防贝塞尔过冲陷地。
+  - **4. 3D 环视复核 + 流式 QA 降内存**：含载具/紧贴交互/手臂遮脸的镜头**必须额外渲染 3D 侧视/斜视近景图**（不能只看单机位 2D 正视图）；`qa_compare_motion.py` 读帧时流式缩放至宽 `960 px`（偶数高），峰值内存压至 `< 2 GB`。
+
+### 根因十九：“钉地后蹲着走”（V12.5 血泪教训：脚是钉住了，可人一直半蹲、膝盖弯 40°+，姿势怪异！）
+- **深层成因（四个叠加，缺一不可修）**：
+  1. **没做腿长比例重定向**：直接把原片人物（腿长 0.86–0.91 m）的脚踝世界坐标钉给人偶（腿长 0.809 m），再把骨盆固定在“地面 + 标准髋高”，腿够不着只能靠降髋硬凑 → 平均降髋 7–8 cm，站立相屈膝中位 37–39°。
+  2. **把整段接触期的踝关节都钉死**：脚跟抬起（toe-roll）时踝关节本来就该绕脚尖往前上方滚动，钉死踝 XY 会把后腿拉长。
+  3. **把落地前减速的摆动帧也当成接触**（GVHMR 速度型接触概率 0.55–0.85 时脚还在挪 1–3 cm/帧），脚“提前落地”把前腿拉长。
+  4. **对“绝对髋高”做平滑下包络**：原片骨盆起伏在双支撑期是尖谷，平滑绝对高度会把整条曲线往下压，85% 的帧被无故降髋约 1 cm（近直腿时 1 cm ≈ 10° 屈膝）。
+- **结构性根治（V12.5 已固化进 `path_solver_v12` / `mocap_retarget`）**：
+  - 顺序固定为 **GVHMR→镜头世界 → `retarget_leg_proportions` → `pin_foot_contacts` → `root_height_for_leg_reach`（末位保险） → `apply_pinned_feet_to_rig`**，一律用 `mr.apply_pinned_walk_from_mocap_track(..., mocap_doc=, shot_f0=)` 一步完成，严禁手拼旧链路；
+  - 钉地强度 = （1 − 脚跟抬起权重）×（接触置信渐入），只在“脚跟着地 + p ≥ 0.85”时 100% 钉死；
+  - 末位保险只平滑**额外下降量**、`knee_margin=2mm`、`max_drop=4cm`、只约束支撑腿（摆动腿允许差 1.5 cm 自然伸直）；
+  - 验收：`retarget_stats.k_rig_over_subject` 合理（0.8–1.1）、`reach_stats.max_drop_capped_frames == 0`、侧视渲染亲眼确认直立行走；人偶相对原片“多出的屈膝”中位 `< 1°`。
+
+### 根因二十：“预处理退化结果被当成测量值 + 自然外景被自动塞进城市楼群”（V12.5 自检发现）
+- **深层成因**：
+  1. Blender 特征点在天空/水面/虚化背景里只找到 ~20 个点，静默退回“规范静止机位”（`solve_method: fallback_canonical`），下游照样当成实测相机用；
+  2. 自动布景用色板“上墙/中墙”图像条带面积判断城市程度，可这两个条带在自然外景里其实是深色树林 → 湖边棕榈林被塞进一排远景楼房。
+- **结构性根治**：
+  - `v125_prepass.json` 的 `summary.warnings` 显式列出 `CAMERA NOT MEASURED` / `SCENE GEOMETRY ASSUMED` / `NO GVHMR TRACKS`，Agent 提示词逐条转述，**有警告必须先处理（VGGT 重解或 2D 反解相机），严禁当成实测数据直接出片**；
+  - `previs_autoset` 只有在 **MoGe-2 检出墙面** 或 **YOLO-World 检出窗/门/路灯/柱/车** 时才建远景楼群，否则只出远山 + 树丛（打印 `backdrop = nature`）。

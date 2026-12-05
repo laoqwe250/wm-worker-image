@@ -1,25 +1,29 @@
 """
-mocap_extract.py (V6.0 Cinema Video 3D Body + 3D Hand + Metric Depth Extractor)
-100% Open-License GPU Motion Capture Stack (Zero Gated SMPL/MANO Registration Walls!):
-  1. Multi-Person 3D Whole-Body Pose (`rtmlib.Wholebody3d` / RTMW3D-X via CUDA ONNXRuntime):
-     Extracts 133 3D metric keypoints + 2D pixels + confidences per person per frame
-     (17 body + 6 feet + 68 face + 21 left hand + 21 right hand).
-  2. Dedicated High-Resolution 3D Hand Pose Model (`MediaPipe HandLandmarker` Tasks API):
-     Runs on zoomed 256x256 wrist/hand crops for top hero tracks and fuses 21 3D world hand
-     landmarks with RTMW3D hand keypoints into crisp biomechanical finger curl/splay/thumb-oppose
-     and 3D palm orientation vectors!
-  3. Monocular Metric Depth (`Depth-Anything-V2-Metric-Indoor/Outdoor-Large-hf` on CUDA):
-     Predicts per-frame absolute metric depth maps (meters) to accurately anchor multi-person
-     depth separation and world-space grounding alongside Blender 3D camera tracking.
-  4. Persistent Multi-Person Tracking + Shot-Aware Savitzky-Golay / One-Euro Temporal Smoothing:
-     Exports:
-       - `mocap_raw.json`: complete smoothed per-track 3D body, 3D head, 3D 5-finger hands & metric depth
-       - `person_boxes.json`: per-frame person bounding boxes (consumed by `blender_camera_track.py`
-         to mask moving people out of Blender's static background feature tracker!)
+mocap_extract.py (V12.0 Golden Stack 3D Body + Re-ID + GVHMR + MoGe-2 + 3D Hand Extractor)
+Modular, License-Switchable GPU Motion Capture & Scene Geometry Stack:
+  1. Multi-Person 2D/3D Whole-Body Pose (`rtmlib.Wholebody3d` / RTMW3D-X via CUDA ONNXRuntime — Apache/open):
+     Extracts 133 keypoints (2D pixels + confidences + 3D coords) per person per frame
+     (17 body + 6 feet + 68 face + 21 left hand + 21 right hand). Always runs so V11.7d
+     Schmitt-trigger bottom-edge wrist gating & MediaPipe hands stay 100% intact!
+  2. Cross-Offscreen Persistent Re-ID Tracking (`--reid auto|botsort|gallery|off`):
+     - `botsort`: `BoT-SORT + OSNet` (`boxmot`) with sparse optical-flow camera-motion compensation (`track_buffer=180`)
+     - `gallery`: Zero-dep 96-D 3-zone (head/torso/lower) CIE-LAB+HSV descriptor + 240-frame dormant fragment merger
+  3. Optional World-Grounded 3D Motion Fusion (`--mocap-backend auto|gvhmr|rtmw3d`):
+     - `gvhmr`: SIGGRAPH Asia `GVHMR` (non-commercial research license; gated SMPL/SMPL-X weights pulled
+       ONLY from private Cloudflare R2, never baked into public Docker images!). Adds gravity-aligned
+       `gvhmr_root_world`, `gvhmr_world_joints_24`, `gvhmr_torso_yaw_rad`, `gvhmr_foot_contact`,
+       `gvhmr_incam_coco17_cv_m`, and `camera_world_track` WITHOUT breaking legacy `body_3d` channels!
+     - `rtmw3d`: Pure commercial-safe open-license mode (100% backwards-compatible).
+  4. Metric Depth & Scene Geometry (`--depth-backend auto|moge2|dav2|none`):
+     - `moge2`: Microsoft `MoGe-2` (MIT) -> metric person/floor depth + exact camera FOV (`estimated_lens_mm_36`)
+       + RANSAC ground plane (`cam_height_m`, `pitch_deg`, `roll_deg`) + background depth percentiles!
+     - `dav2`: `Depth-Anything-V2-Metric` (Small/Base/Large, indoor/outdoor).
+  5. Dedicated High-Resolution 3D Hand Pose (`MediaPipe HandLandmarker` Tasks API, optional).
 
 Usage:
   python mocap_extract.py --video <input.mp4> --out-dir <work_dir> [--cuts 1,120,240]
-      [--depth-domain indoor|outdoor] [--max-hand-tracks 4] [--device cuda|cpu]
+      [--mocap-backend auto|gvhmr|rtmw3d] [--depth-backend auto|moge2|dav2|none]
+      [--reid auto|botsort|gallery|off] [--device cuda|cpu]
 """
 
 import argparse
@@ -27,6 +31,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import time
 import urllib.request
 
@@ -34,18 +39,17 @@ from contextlib import nullcontext
 import cv2
 import numpy as np
 
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 try:
     from compose_videos import acquire_gpu_slot
 except Exception:
-    import sys as _sys
-    _sdir = str(Path(__file__).resolve().parent)
-    if _sdir not in _sys.path:
-        _sys.path.insert(0, _sdir)
-    try:
-        from compose_videos import acquire_gpu_slot
-    except Exception:
-        def acquire_gpu_slot(*_a, **_kw):
-            return nullcontext(0)
+    def acquire_gpu_slot(*_a, **_kw):
+        return nullcontext(0)
+
+import mocap_v12_backends as mv12
 
 
 MEDIAPIPE_HAND_MODEL_URL = (
@@ -54,16 +58,32 @@ MEDIAPIPE_HAND_MODEL_URL = (
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="V6.0 GPU 3D Body + 3D Hand + Metric Depth Mocap Extractor")
+    ap = argparse.ArgumentParser(description="V12.0 GPU 3D Body + Re-ID + GVHMR + MoGe-2 Mocap Extractor")
     ap.add_argument("--video", required=True, help="Input source video (.mp4)")
     ap.add_argument("--out-dir", required=True, help="Output directory for mocap_raw.json and person_boxes.json")
     ap.add_argument("--cuts", default="", help="Comma-separated 1-based shot start frames (e.g. '1,125,250')")
+    ap.add_argument("--mocap-backend", choices=("auto", "gvhmr", "rtmw3d"), default="auto",
+                    help="auto = fuse GVHMR if private SMPL+ckpt present else RTMW3D-X; rtmw3d = commercial-safe pure RTMW3D-X; gvhmr = require GVHMR (fail loud if missing)")
+    ap.add_argument("--depth-backend", choices=("auto", "moge2", "dav2", "none"), default="auto",
+                    help="auto = MoGe-2 if installed else Depth-Anything-V2; moge2 = require MoGe-2 (fail loud if missing)")
+    ap.add_argument("--moge-model", default="Ruicheng/moge-2-vitb-normal",
+                    help="HuggingFace model ID for Microsoft MoGe-2")
+    ap.add_argument("--moge-stride", type=int, default=8,
+                    help="Sample every N frames for MoGe-2 metric depth + FOV + RANSAC ground plane (default 8)")
+    ap.add_argument("--reid", choices=("auto", "botsort", "gallery", "off"), default="auto",
+                    help="Cross-offscreen Re-ID tracker: auto (BoT-SORT+OSNet if installed, plus 96-D dormant gallery), botsort (strict), gallery (zero-dep), off (legacy)")
+    ap.add_argument("--reid-gap", type=int, default=240,
+                    help="Max same-shot dormant gap (frames) stitched by 96-D multi-part LAB+HSV Re-ID gallery (default 240 = 8s@30fps)")
+    ap.add_argument("--gvhmr-dir", default="", help="Optional path to GVHMR repo (default: $WM_GVHMR_DIR or /opt/GVHMR)")
+    ap.add_argument("--gvhmr-models", default="", help="Optional path to private SMPL/SMPL-X + GVHMR checkpoints (default: $WM_GVHMR_MODELS or /workspace/wm_cluster/private_models/gvhmr)")
+    ap.add_argument("--gvhmr-max-tracks", type=int, default=4, help="Top K RTMW3D tracks considered when matching GVHMR primary output")
+    ap.add_argument("--static-cam", action="store_true", help="Pass -s (static camera) to GVHMR demo.py (skips DPVO visual odometry)")
     ap.add_argument("--depth-domain", choices=("indoor", "outdoor", "none"), default="indoor",
-                    help="Depth-Anything-V2 metric checkpoint domain (default: indoor)")
+                    help="Depth-Anything-V2 metric checkpoint domain (default: indoor; 'none' disables depth unless --depth-backend explicit)")
     ap.add_argument("--depth-size", choices=("Small", "Base", "Large"), default="Small",
-                    help="Depth-Anything-V2 model size (Small is pre-baked in V11.4 Docker, 4x faster & <400MB VRAM!)")
+                    help="Depth-Anything-V2 model size (Small is pre-baked in V11/V12 Docker, 4x faster & <400MB VRAM!)")
     ap.add_argument("--depth-stride", type=int, default=2,
-                    help="Compute metric depth every N frames and linearly interpolate between (default 2 -> ~10s on 4090)")
+                    help="Compute Depth-Anything-V2 metric depth every N frames and interpolate (default 2)")
     ap.add_argument("--max-hand-tracks", type=int, default=4,
                     help="Run high-res dedicated MediaPipe 3D HandLandmarker on top K hero tracks")
     ap.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="Inference device")
@@ -311,9 +331,11 @@ def run_rtmw3d_pass(video_path: str, device: str, max_frames: int = 0):
                 if bw < 16 or bh < 32:
                     continue
                 hist = _color_hist(frame_bgr, bbox)
+                reid_vec = mv12.compute_multipart_reid_descriptor(frame_bgr, bbox)
                 dets.append({
                     "bbox": bbox,
                     "hist": hist,
+                    "reid": reid_vec,
                     "body_conf": body_conf,
                     "k2d": p2,
                     "k3d": p3,
@@ -357,9 +379,9 @@ def link_tracks_across_video(raw_frames: list, cut_starts: set, w: int, h: int):
         if f1 in cut_starts and f1 > 1:
             active.clear()
 
-        # Drop stale tracks older than 18 frames
+        # Drop stale tracks older than 30 frames (longer bridge before dormant gallery stitching)
         for tid in list(active.keys()):
-            if f1 - active[tid]["last_f"] > 18:
+            if f1 - active[tid]["last_f"] > 30:
                 del active[tid]
 
         tids = list(active.keys())
@@ -381,10 +403,19 @@ def link_tracks_across_video(raw_frames: list, cut_starts: set, w: int, h: int):
                     dist_norm = math.hypot(dcx - pcx, dcy - pcy) / max(1.0, diag)
                     hist_sim = float(cv2.compareHist(tr["hist"], det["hist"], cv2.HISTCMP_CORREL))
                     hist_sim = max(0.0, hist_sim)
-                    # Reject impossible jumps
-                    if iou_val < 0.04 and dist_norm > 0.14:
+                    reid_sim = hist_sim
+                    if tr.get("reid") is not None and det.get("reid") is not None:
+                        reid_sim = max(0.0, float(np.dot(tr["reid"], det["reid"])))
+                    # Reject impossible jumps (allow slightly wider radius when appearance match is very strong)
+                    max_dist = 0.20 if (reid_sim >= 0.86 and dt >= 5) else 0.14
+                    if iou_val < 0.04 and dist_norm > max_dist:
                         continue
-                    score = iou_val * 2.2 + (1.0 - min(1.0, dist_norm * 5.0)) * 1.1 + hist_sim * 0.7
+                    score = (
+                        iou_val * 2.1
+                        + (1.0 - min(1.0, dist_norm * 4.8)) * 1.05
+                        + hist_sim * 0.35
+                        + reid_sim * 0.65
+                    )
                     pairs.append((score, ti, di))
             pairs.sort(key=lambda x: -x[0])
             for score, ti, di in pairs:
@@ -398,9 +429,18 @@ def link_tracks_across_video(raw_frames: list, cut_starts: set, w: int, h: int):
                 dt = max(1, f1 - active[tid]["last_f"])
                 vx = ((det["bbox"][0] + det["bbox"][2]) - (prev_b[0] + prev_b[2])) * 0.5 / dt
                 vy = ((det["bbox"][1] + det["bbox"][3]) - (prev_b[1] + prev_b[3])) * 0.5 / dt
+                new_reid = active[tid].get("reid")
+                if det.get("reid") is not None:
+                    if new_reid is None:
+                        new_reid = det["reid"].copy()
+                    else:
+                        blended = new_reid * 0.82 + det["reid"] * 0.18
+                        bn = float(np.linalg.norm(blended))
+                        new_reid = (blended / bn) if bn > 1e-6 else blended
                 active[tid] = {
                     "bbox": det["bbox"],
                     "hist": active[tid]["hist"] * 0.80 + det["hist"] * 0.20,
+                    "reid": new_reid,
                     "last_f": f1,
                     "vel_xy": (vx * 0.6 + active[tid]["vel_xy"][0] * 0.4, vy * 0.6 + active[tid]["vel_xy"][1] * 0.4),
                 }
@@ -411,7 +451,13 @@ def link_tracks_across_video(raw_frames: list, cut_starts: set, w: int, h: int):
                 continue
             tid = next_tid
             next_tid += 1
-            active[tid] = {"bbox": det["bbox"], "hist": det["hist"].copy(), "last_f": f1, "vel_xy": (0.0, 0.0)}
+            active[tid] = {
+                "bbox": det["bbox"],
+                "hist": det["hist"].copy(),
+                "reid": det["reid"].copy() if det.get("reid") is not None else None,
+                "last_f": f1,
+                "vel_xy": (0.0, 0.0),
+            }
             tracks[tid] = {f1: det}
 
     # Filter out tiny 1-2 frame flicker detections and rank by prominence (frames * median height)
@@ -628,6 +674,44 @@ def main():
             if tok.isdigit():
                 cut_starts.add(int(tok))
 
+    # Pre-validate EXPLICIT backend requests immediately (zero silent fallback!)
+    gv_ready, gv_info = mv12.check_gvhmr_ready(args.gvhmr_dir, args.gvhmr_models)
+    mg_ready, mg_note = mv12.check_moge2_ready()
+    bm_ready, bm_note = mv12.check_boxmot_ready()
+
+    if args.mocap_backend == "gvhmr" and not gv_ready:
+        raise RuntimeError(
+            "Explicit `--mocap-backend gvhmr` requested, but GVHMR/SMPL checkpoints are NOT ready:\n  - "
+            + "\n  - ".join(gv_info.get("missing") or ["unknown"])
+            + "\nUpload SMPL/SMPL-X & GVHMR checkpoints to private Cloudflare R2 (`upload_private_v12_models.py`) "
+              "and pull with `pull_private_v12_models.sh`, or switch to `--mocap-backend rtmw3d`."
+        )
+    if args.depth_backend == "moge2" and not mg_ready:
+        raise RuntimeError(
+            f"Explicit `--depth-backend moge2` requested, but MoGe-2 is unavailable: {mg_note}\n"
+            "Install with `pip install git+https://github.com/microsoft/MoGe.git`, or use `--depth-backend dav2`."
+        )
+    if args.reid == "botsort" and not bm_ready:
+        raise RuntimeError(
+            f"Explicit `--reid botsort` requested, but boxmot BoT-SORT is unavailable: {bm_note}\n"
+            "Install with `pip install boxmot`, or use `--reid gallery`."
+        )
+
+    use_gvhmr = (args.mocap_backend == "gvhmr") or (args.mocap_backend == "auto" and gv_ready)
+    if args.depth_backend == "none" or (args.depth_backend == "auto" and args.depth_domain == "none"):
+        depth_mode = "none"
+    elif args.depth_backend == "moge2" or (args.depth_backend == "auto" and mg_ready):
+        depth_mode = "moge2"
+    else:
+        depth_mode = "dav2"
+
+    print(
+        f"[mocap_extract] V12 Backend Plan | mocap={'gvhmr+rtmw3d' if use_gvhmr else 'rtmw3d'} "
+        f"(req={args.mocap_backend}, gv_ready={gv_ready}) | depth={depth_mode} "
+        f"(req={args.depth_backend}, mg_ready={mg_ready}) | reid={args.reid} (botsort_ready={bm_ready})",
+        flush=True,
+    )
+
     t_all = time.time()
     # Share the cross-process GPU semaphore lock with Blender EEVEE so 4-6 concurrent clips never OOM VRAM!
     gpu_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
@@ -636,8 +720,38 @@ def main():
             print(f"[mocap_extract] Acquired GPU slot #{_gpu_slot} for RTMW3D-X CUDA pass.", flush=True)
         raw_frames, meta = run_rtmw3d_pass(args.video, device=args.device, max_frames=args.max_frames)
     w, h, n_frames = meta["width"], meta["height"], meta["frames"]
-    ranked = link_tracks_across_video(raw_frames, cut_starts, w, h)
-    print(f"[mocap_extract] Linked {len(ranked)} persistent tracks (>=4 frames).", flush=True)
+
+    # Persistent Re-ID tracking (BoT-SORT+OSNet -> fallback IoU+96D -> 240f dormant gallery stitch)
+    ranked = None
+    reid_backend_used = "legacy_iou_hist"
+    if args.reid in ("auto", "botsort") and bm_ready:
+        ranked_bs, bs_note = mv12.try_botsort_reid_linking(
+            args.video, raw_frames, cut_starts, w, h, device=args.device, track_buffer=min(240, max(90, args.reid_gap)),
+        )
+        if ranked_bs is not None:
+            ranked = ranked_bs
+            reid_backend_used = bs_note
+        elif args.reid == "botsort":
+            raise RuntimeError(f"Explicit `--reid botsort` failed at runtime: {bs_note}")
+        else:
+            print(f"[mocap_extract] WARN: {bs_note}; using built-in 96-D multi-part Re-ID linker.", flush=True)
+
+    if ranked is None:
+        ranked = link_tracks_across_video(raw_frames, cut_starts, w, h)
+        reid_backend_used = "iou_multipart96" if args.reid != "off" else "legacy_iou_hist"
+
+    reid_merges = 0
+    if args.reid != "off" and len(ranked) > 1 and args.reid_gap > 0:
+        ranked, reid_merges = mv12.merge_dormant_reid_fragments(
+            ranked, cut_starts, w, h, max_gap_frames=args.reid_gap,
+        )
+        if reid_merges > 0:
+            reid_backend_used = f"{reid_backend_used}+gallery"
+    print(
+        f"[mocap_extract] Linked {len(ranked)} persistent tracks (>=4 frames) via {reid_backend_used} "
+        f"(dormant_merges={reid_merges}).",
+        flush=True,
+    )
 
     # Save person_boxes.json for Blender's background-masked 3D camera tracker!
     person_boxes_by_frame = {}
@@ -655,13 +769,39 @@ def main():
             args.video, ranked, max_hand_tracks=args.max_hand_tracks, cache_dir=cache_dir, max_frames=args.max_frames
         )
 
-    # Metric depth pass (Depth-Anything-V2-Metric on CUDA — also guarded by shared GPU lock!)
-    depth_ctx = acquire_gpu_slot() if (args.device == "cuda" and args.depth_domain != "none") else nullcontext(0)
-    with depth_ctx:
-        person_depths, floor_depths = run_depth_anything_pass(
-            args.video, ranked, domain=args.depth_domain, size=args.depth_size,
-            stride=max(1, args.depth_stride), device=args.device, max_frames=args.max_frames
-        )
+    # Metric depth + scene geometry pass (MoGe-2 preferred in V12, else Depth-Anything-V2-Metric)
+    person_depths, floor_depths, scene_geometry = {}, {}, {"backend": depth_mode}
+    if depth_mode == "moge2":
+        depth_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
+        with depth_ctx:
+            person_depths, floor_depths, scene_geometry = mv12.run_moge2_pass(
+                args.video, ranked, stride=max(1, args.moge_stride),
+                device=args.device, max_frames=args.max_frames, model_id=args.moge_model,
+            )
+    elif depth_mode == "dav2":
+        depth_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
+        with depth_ctx:
+            person_depths, floor_depths = run_depth_anything_pass(
+                args.video, ranked, domain=args.depth_domain, size=args.depth_size,
+                stride=max(1, args.depth_stride), device=args.device, max_frames=args.max_frames
+            )
+        scene_geometry = {"backend": "dav2", "domain": args.depth_domain, "size": args.depth_size}
+
+    # Optional GVHMR world-grounded SMPL fusion pass (non-commercial research weights from private R2!)
+    gvhmr_by_track: dict = {}
+    camera_world_track = None
+    mocap_backend_used = "rtmw3d"
+    if use_gvhmr and ranked:
+        moge_lens = scene_geometry.get("estimated_lens_mm_36") if isinstance(scene_geometry, dict) else None
+        gv_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
+        with gv_ctx:
+            gvhmr_by_track, camera_world_track = mv12.run_gvhmr_fusion_pass(
+                args.video, out_dir=out_dir, ranked_tracks=ranked, meta=meta,
+                gvhmr_dir=args.gvhmr_dir, models_dir=args.gvhmr_models,
+                max_tracks=args.gvhmr_max_tracks, static_cam=args.static_cam,
+                focal_mm=moge_lens, device=args.device,
+            )
+        mocap_backend_used = "gvhmr+rtmw3d"
 
     # Build smoothed per-track output (keep top 28 tracks so ALL close-up S1 & S2 crowd guests are preserved!)
     FACE_KEY_IDXS = (31, 50, 23, 39, 71, 77)  # chin, nose_bridge, r_jaw, l_jaw, r_mouth, l_mouth (COCO-WholeBody 23..90)
@@ -730,20 +870,60 @@ def main():
                     h_kin["mean_conf"] = round(float(np.mean(sc[h_slice])), 3)
                     hands_f[side] = h_kin
 
-            frames_out[str(f1)] = {
+            f_rec = {
                 "bbox": [round(v, 1) for v in fdict[f1]["bbox"]],
                 "depth_m": round(float(depth_sm[idx]), 4),
-                "body_3d": [[round(float(x), 4) for x in p3[ki]] for ki in range(23)],  # 0..16 body + 17..22 feet
+                "body_3d": [[round(float(x), 4) for x in p3[ki]] for ki in range(23)],  # 0..16 body + 17..22 feet (RTMW3D native format preserved!)
                 "body_2d": [[round(float(x), 2) for x in p2[ki]] for ki in range(23)],
                 "body_conf": [round(float(sc[ki]), 3) for ki in range(23)],
                 "face_3d": [[round(float(x), 4) for x in p3[ki]] for ki in FACE_KEY_IDXS],
                 "face_2d": [[round(float(x), 2) for x in p2[ki]] for ki in FACE_KEY_IDXS],
                 "hands": hands_f,
             }
+            gv_rec = gvhmr_by_track.get(tid, {}).get(f1)
+            if gv_rec is not None:
+                f_rec["gvhmr_root_world"] = gv_rec["root_world"]
+                f_rec["gvhmr_torso_yaw_rad"] = gv_rec["torso_yaw_rad"]
+                f_rec["gvhmr_foot_contact"] = gv_rec["foot_contact"]
+                f_rec["gvhmr_world_joints_24"] = gv_rec["world_joints_24"]
+                if "incam_coco17_cv_m" in gv_rec:
+                    f_rec["gvhmr_incam_coco17_cv_m"] = gv_rec["incam_coco17_cv_m"]
+            frames_out[str(f1)] = f_rec
+
+        # V12.5 track-level body-shape & clothing appearance summary (drives body_mapping_v12.infer_blockman_params)
+        gv_frames = gvhmr_by_track.get(tid, {})
+        betas_list = [r["betas10"] for r in gv_frames.values() if r.get("betas10")]
+        gvhmr_betas = [round(float(x), 4) for x in np.median(np.asarray(betas_list, dtype=np.float64), axis=0)] if betas_list else None
+        gv_heights = []
+        for r in gv_frames.values():
+            jw = r.get("world_joints_24")
+            if jw:
+                zs = [p[2] for p in jw]
+                gv_heights.append(max(zs) - min(zs))
+        reid_vecs = [d["reid"] for d in fdict.values() if d.get("reid") is not None]
+        appearance = None
+        if reid_vecs:
+            med = np.median(np.stack(reid_vecs, axis=0), axis=0)
+
+            def _zone_cos(a, b):
+                na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+                return float(np.dot(a, b) / (na * nb)) if na > 1e-6 and nb > 1e-6 else 0.0
+
+            head_z, torso_z, lower_z = med[0:32], med[32:64], med[64:96]
+            aspects = [(d["bbox"][2] - d["bbox"][0]) / max(1.0, d["bbox"][3] - d["bbox"][1]) for d in fdict.values()]
+            appearance = {
+                "head_torso_sim": round(_zone_cos(head_z, torso_z), 4),
+                "torso_lower_sim": round(_zone_cos(torso_z, lower_z), 4),
+                "median_bbox_aspect": round(float(np.median(aspects)), 4),
+            }
 
         out_tracks.append({
             "track_id": tid,
             "rank": rank_idx + 1,
+            "has_gvhmr": bool(gvhmr_by_track.get(tid)),
+            "gvhmr_betas": gvhmr_betas,
+            "gvhmr_height_m": round(float(np.percentile(gv_heights, 85)) + 0.17, 3) if gv_heights else None,
+            "appearance": appearance,
             "frame_start": f_min,
             "frame_end": f_max,
             "num_frames": len(frames_out),
@@ -755,15 +935,22 @@ def main():
 
     mocap_path = out_dir / "mocap_raw.json"
     mocap_doc = {
-        "schema": "wm_mocap_v6.0",
+        "schema": "wm_mocap_v12.0",
+        "mocap_backend_used": mocap_backend_used,
+        "depth_backend_used": depth_mode,
+        "reid_backend_used": reid_backend_used,
+        "reid_dormant_merges": int(reid_merges),
         "meta": meta,
         "cuts": sorted(cut_starts),
+        "scene_geometry": scene_geometry,
+        "camera_world_track": camera_world_track,
         "floor_depths_m": {str(k): round(v, 4) for k, v in sorted(floor_depths.items())},
         "tracks": out_tracks,
     }
     mocap_path.write_text(json.dumps(mocap_doc, ensure_ascii=False), encoding="utf-8")
     print(
-        f"MOCAP_EXTRACT_OK | frames={n_frames} | tracks={len(out_tracks)} | "
+        f"MOCAP_EXTRACT_OK | schema=wm_mocap_v12.0 | mocap={mocap_backend_used} | depth={depth_mode} | "
+        f"reid={reid_backend_used}(+{reid_merges}) | frames={n_frames} | tracks={len(out_tracks)} | "
         f"elapsed={time.time() - t_all:.1f}s | out={mocap_path}",
         flush=True,
     )

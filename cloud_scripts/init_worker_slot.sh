@@ -121,7 +121,7 @@ ln -sfn /root/.gemini/config/skills /root/.claude/skills
 ln -sfn /root/.gemini/config/skills /root/.codex/skills
 
 cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
-# 云端 RTX 4090 全自动 Blender 影视级视频白模与防降智永久铁律（V11.0 球手 + 彩色精建场景 + 真动捕零抽搐）
+# 云端 RTX 4090 全自动 Blender 影视级视频白模与防降智永久铁律（V12.5：一键感知预处理 + GVHMR 世界对齐 + 防滑步不蹲走 + 三档相机 + 自动彩色布景）
 
 1. **防降智与证据优先铁律（7 套精简必读 Skill，零无关膨胀）**：
    - 白模生产三件套：`/root/.gemini/config/skills/blender-white-model-delivery/SKILL.md`、`blender-previs-craft/SKILL.md`、`blender-hand-animation/SKILL.md`；
@@ -129,21 +129,23 @@ cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
    - **严禁未经刚跑通的命令行实证 + `read_file` 目视检查对比图与 3× 特写就宣称“已完成/已修复”！**
    - **同一几何/动作缺陷连续 2 次参数微调无效必须立即熔断**，退回根因重构几何/轨迹；严禁 `except: pass` 静默吞错；一镜一干净进程，开局定档不中途硬切。
 
-2. **V11.0 最新视觉与动作铁律（以后所有视频严格按此标准生产！）**：
-   - **默认平滑哑光球手人偶（`hand_style="ball"`）**：全员默认调用 `bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`（26 骨骼胶囊四肢+倒角躯干+衣服体块+头发胶囊头+干净球手+全关节衔接球，仅客户明确指定时才切 `hand_style="five_finger"`）。
+2. **V12.0 最新视觉与动作铁律（以后所有视频严格按此标准生产！）**：
+   - **默认 V12 曲面哑光球手人偶（`silhouette="volumetric_v12", hand_style="ball"`）**：全员默认调用 `bk.create_blockman(..., silhouette="volumetric_v12", with_hands=True, hand_style="ball", use_arm_ik=True)`（26 骨骼超椭圆收腰躯干/骨盆 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 衣服体块 + 头发胶囊头 + 干净球手 + 全关节衔接球；`volumetric_v6` 保留向后兼容；仅客户明确指定时才切 `hand_style="five_finger"`）。
+   - **多部件载具/家具/手持道具库（严禁裸方盒）**：调用 `previs_props.py` V12 纯 `bmesh` 套件（`add_motorcycle_prop`/`add_car_prop`/`add_chair_prop`/`add_table_prop`/`add_handheld_cup_prop`/`add_smartphone_prop`/`add_handheld_footwear_prop`/`add_handheld_bag_prop`/`add_layered_tree_prop`），0 显存占用且 `<0.1mm` `scene.json` 重建兼容。
    - **彩色精细 3D 环境布景（1 行预设库优先，严禁黑白灰盒/平板背景）**：优先调用 `import previs_sets as ps; ps.build_preset_set("<预设名>", zone_tag="S1")`（内置 8 套影视级彩色 3D 场景预设，省 40% Token 与时间！）再补充特异前景道具；渲染默认 `bk.setup_soft_ao_scene(..., samples=8)`（EEVEE 8 采样极速柔光 AO 色卡标定），精准对齐宽银幕上下黑边（如 `132px`）。
-   - **真动捕 + 零镜头抽搐 + 零单帧跳变**：动作优先 `mocap_extract.py`（4090 CUDA RTMW3D-X）+ `fit_shot_camera_and_heroes_v7()` 2D 反投影硬对位；**固定/缓推镜严禁注入原始光流 `cam_track.json` 抖动（`camera_sign_flips == 0`）**；角色头/根节点做解缠绕 Savitzky-Golay 平滑（`max_head_world <= 2.5°/f`，`0` 跳变）。
+   - **V12.5 一键感知预处理（先看再做，严禁重复跑重模型）**：调度器已在开工前跑完 `v125_prepass.py`（GVHMR/RTMW3D 动捕 + VGGT/Blender 三档相机 `camera_track_v12.json` + MoGe-2 平面/地形/色板/光照/YOLO-World 自动摆场 `scene_bundle_v12.json` + 体型发型 `body_params.json`）；建片直接复用：`mr.apply_camera_track_to_scene(...)`（切镜硬切）、`previs_autoset.build_auto_set(bundle, shot_key=...)`、`create_blockman(**create_blockman_kwargs)`、走路一律 `mr.apply_pinned_walk_from_mocap_track(arm, track, f_lo, f_hi, mocap_doc=mocap, shot_f0=...)`（GVHMR→镜头世界 + 腿长重定向 + 脚跟着地钉死，0 太空步、0 蹲着走，`max_drop_capped_frames == 0`）、多人走位 `path_solver_v12.solve_multi_actor_paths_qp`、出画 `fill_track_gaps_spline`；`v125_prepass.json` 的 `summary.warnings`（相机未实测 / 场景几何为假设 / 无 GVHMR）必须先处理再动工。
+   - **V12 黄金动捕 + 零镜头抽搐 + 零单帧跳变**：预处理失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`（`BoT-SORT+OSNet`/96D 跨出画 Re-ID + 私有 R2 `GVHMR` 非商单世界坐标融合 `RTMW3D-X` + `MoGe-2` 真实焦段与地平面；**商业单改传 `--mocap-backend rtmw3d`**），配合 `load_scene_camera_prior()`、`extract_gvhmr_track_priors()`、`fit_shot_camera_and_heroes_v7()` 与 V11.7d `retarget_true_3d_mocap_arms()` 底边手腕迟滞门控；**固定/缓推镜严禁注入原始光流抖动（`camera_sign_flips == 0`）**；角色头/根节点做解缠绕 Savitzky-Golay 平滑（`max_head_world <= 2.5°/f`，`0` 跳变）。
    - **真实解剖卧姿/坐姿**：严禁把直立人偶侧歪 `50°` 假装躺卧；趴卧/侧卧须骨盆与双腿水平平贴真实床面 + 脊柱反弓 + 低弯膝防脚露进画角，并用 `--orbit-3d` 核验。
    - **道具 `0.000mm` 单曲线连续轨迹**：严禁 `if f < F_GRASP ... else ...` 切换道具位置导致瞬移跳变！必须预计算单条 C² 连续 3D 轨迹反推球手腕位（计入球手半径偏置 `hand_radius_w + 0.056m`），严格还原原片器型（如无把中式茶碗 vs 马克杯），禁止对持物臂盲跑 `auto_resolve_arm_clips()`。
    - **双人挽臂 V6 高位交叉臂钩**：必须做外拱臂弯 + 内臂从腋下穿入并把前臂与球手清晰抬至对方肘窝正前方高位（`Z≈1.15–1.25m`），0 悬空、0 穿模；客户已认可的动作版本只增量保留、严禁推倒退化。
 
 3. **六大审核红线与 V1.1 交付底线（全帧 `step=1 --strict` 零妥协）**：
    - 0. `audit_alignment_2d.py --strict`（头 `<=3% W`、肩 `<=4%`、腕 `<=5%`、高低零颠倒）；
-   - 1. `audit_blend_redlines.py --step 1 --strict`（全员含群演、道具、家具与单网格自穿 Guard H 均为 `0 CLIP, 0 FLOOR PEN, 0 TWITCH`）；
-   - 2. 完整关节球 + 纯旋转 IK，0 脱节、0 空集合；
+   - 1. `audit_blend_redlines.py --step 1 --strict`（全员含群演、动态 `hide_render` 父级载具/滑轮、道具陷地与单网格自穿 Guard H 均为 `0 CLIP, 0 FLOOR PEN, 0 TWITCH`）；
+   - 2. 11 项必需肢体网格完整非隐藏 + 完整关节球 + 纯旋转 IK，0 脱节、0 空集合；
    - 3. `>=1080p`、`W×2H` (`vstack_2h`) 原片在上白模在下对比视频、无损原音频拷贝、精准黑边；
    - 4. 站位/朝向/遮挡/动静分离与原片逐拍一致；
-   - 5. **色卡与渲染后必检重做铁律**：**全部角色胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白 `ROLE_MARKER_WHITE`，身前交互道具明黄 `PROP_FRONT_YELLOW`，全部人物（含群演）用红/蓝/绿/黄/紫五色**；包内含 `<0.1mm` 实测 `meta/reconstruction_report.json`，输出 `PACK_AND_CHECK_OK` 与 `QA_COMPARE_OK`；**每一条视频（全组别 G1–G4 零豁免！）渲染完必须由独立零上下文视觉裁判 `visual_critic_judge.py` 逐张核验 `final_verify_*.jpg` 与 `3×` 特写，发现任何问题自动打回重做直至 `VISUAL_CRITIC_PASS` 才允许上传交付！**
+   - 5. **色卡与渲染后必检重做铁律**：**全部角色胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白 `ROLE_MARKER_WHITE`，身前交互道具明黄 `PROP_FRONT_YELLOW`，全部人物（含群演）用红/蓝/绿/黄/紫五色**；包内含 `<0.1mm` 实测 `meta/reconstruction_report.json`，输出 `PACK_AND_CHECK_OK` 与 `QA_COMPARE_OK`；**每一条视频（全组别 G1–G4 零豁免！）渲染完必须由独立零上下文视觉裁判 `visual_critic_judge.py` 逐张核验 `final_verify_*.jpg` 与 `3×` 特写，发现任何问题自动打回重做直至 `VISUAL_CRITIC_PASS`（最多 2 轮视觉返工，超限自动进 `quarantine`）！**
 RULES_EOF
 cp -f /root/.gemini/config/GEMINI.md /data/workspaces/AGENTS.md
 cp -f /root/.gemini/config/GEMINI.md /data/workspaces/CLAUDE.md

@@ -1,0 +1,65 @@
+name: Build & Push Pre-Baked V12 4090 Worker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Docker image tag (default v12)"
+        required: false
+        default: "v12"
+  push:
+    branches: [ main ]
+    paths:
+      - "cloud_scripts/Dockerfile.wm-worker-v12"
+      - "cloud_scripts/pull_private_v12_models.sh"
+      - "cloud_scripts/install_dpvo_on_gpu.sh"
+      - "cloud_scripts/install_ai3d_on_gpu.sh"
+      - "cloud_skill/blender-white-model-delivery/scripts/*.py"
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/wm-worker
+
+jobs:
+  build-and-push-v12:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against accidental gated SMPL/SMPL-X files in repo
+        run: |
+          if find . -maxdepth 6 \( -name 'SMPL_*.pkl' -o -name 'SMPLX_*.npz' -o -name 'SMPLX_*.pkl' -o -name 'gvhmr_siga24_release.ckpt' \) | grep -q .; then
+            echo "ERROR: Gated SMPL/GVHMR weights MUST NEVER be committed or baked into public GHCR!"
+            exit 1
+          fi
+          echo "COMPLIANCE_OK: zero gated body model weights in build context."
+
+      - name: Free disk space on runner (large CUDA PyTorch base image)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push V12 pre-baked worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./cloud_scripts/Dockerfile.wm-worker-v12
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.event.inputs.tag || 'v12' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

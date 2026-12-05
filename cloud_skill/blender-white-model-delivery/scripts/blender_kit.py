@@ -880,6 +880,323 @@ def _create_visor_mesh(name, radius, mat, scale_xyz=(1.0, 1.0, 1.0)):
     return mesh
 
 
+def _create_sculpted_torso_mesh(name, profile_rings, mat, segments=28, smooth=True):
+    """
+    V12.0 Lofted Super-Ellipse Anatomical Torso / Waist / Pelvis Mesh (pure bmesh, 0 VRAM).
+    Each entry in `profile_rings` is `(z, rx, ry_front, ry_back, y_shift, p_exp)`:
+      - `rx`: half-width along +/-X
+      - `ry_front`: front (-Y) half-depth; `ry_back`: back (+Y) half-depth
+      - `y_shift`: anatomical sagittal offset (-Y forward, +Y back)
+      - `p_exp`: super-ellipse exponent (2.0 = ellipse, 2.7..3.1 = rounded cushion torso)
+    Adds smooth dome bevel cap rings + pole fans so shading is crisp soft-clay with zero box edges.
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+
+    def _add_ring(z, rx, ry_f, ry_b, y_sh, p_exp):
+        row = []
+        inv_p = 2.0 / max(1.6, float(p_exp))
+        for i in range(segments):
+            ang = 2.0 * math.pi * i / segments
+            ca, sa = math.cos(ang), math.sin(ang)
+            sx = math.copysign(abs(ca) ** inv_p, ca)
+            sy = math.copysign(abs(sa) ** inv_p, sa)
+            ry = ry_f if sy < 0.0 else ry_b
+            row.append(bm.verts.new((rx * sx, ry * sy + y_sh, z)))
+        return row
+
+    z_bot, rx_b, ryf_b, ryb_b, ysh_b, p_b = profile_rings[0]
+    z_top, rx_t, ryf_t, ryb_t, ysh_t, p_t = profile_rings[-1]
+    cap_h_b = min(0.022, min(rx_b, ryf_b, ryb_b) * 0.28)
+    cap_h_t = min(0.024, min(rx_t, ryf_t, ryb_t) * 0.30)
+
+    rings = []
+    # Smooth bottom dome cap rings
+    rings.append(_add_ring(z_bot + cap_h_b * 0.14, rx_b * 0.42, ryf_b * 0.42, ryb_b * 0.42, ysh_b, 2.1))
+    rings.append(_add_ring(z_bot + cap_h_b * 0.50, rx_b * 0.80, ryf_b * 0.80, ryb_b * 0.80, ysh_b, max(2.1, p_b * 0.90)))
+    for idx, (z, rx, ryf, ryb, ysh, pe) in enumerate(profile_rings):
+        zz = z
+        if idx == 0:
+            zz = z_bot + cap_h_b
+        elif idx == len(profile_rings) - 1:
+            zz = z_top - cap_h_t
+        rings.append(_add_ring(zz, rx, ryf, ryb, ysh, pe))
+    # Smooth top dome cap rings
+    rings.append(_add_ring(z_top - cap_h_t * 0.50, rx_t * 0.80, ryf_t * 0.80, ryb_t * 0.80, ysh_t, max(2.1, p_t * 0.90)))
+    rings.append(_add_ring(z_top - cap_h_t * 0.14, rx_t * 0.42, ryf_t * 0.42, ryb_t * 0.42, ysh_t, 2.1))
+
+    v_bot = bm.verts.new((0.0, ysh_b, z_bot))
+    v_top = bm.verts.new((0.0, ysh_t, z_top))
+
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((v_bot, rings[0][j], rings[0][i]))
+    for r_i in range(len(rings) - 1):
+        ra, rb = rings[r_i], rings[r_i + 1]
+        for i in range(segments):
+            j = (i + 1) % segments
+            bm.faces.new((ra[i], ra[j], rb[j], rb[i]))
+    last_r = rings[-1]
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((last_r[i], last_r[j], v_top))
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_sculpted_limb_mesh(
+    name,
+    top_r,
+    bot_r,
+    length,
+    mat,
+    bulge_ratio=1.07,
+    bulge_t=0.35,
+    y_aspect=1.03,
+    segments=22,
+    rings_cap=5,
+    shaft_rings=5,
+    smooth=True,
+):
+    """
+    V12.0 Sculpted Organic Capsule Limb (pure bmesh, flush hemispherical caps + subtle muscle fullness curve).
+    Matches adjacent joint spheres identically at top/bottom poles (0 detach, >140 deg bend without corner clip!).
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    rt = max(0.006, float(top_r))
+    rb = max(0.006, float(bot_r))
+    total_len = max(rt + rb + 0.008, float(length))
+    z_top_c = total_len * 0.5 - rt
+    z_bot_c = -total_len * 0.5 + rb
+
+    rings = []
+    v_top_pole = bm.verts.new((0.0, 0.0, total_len * 0.5))
+    for ir in range(1, rings_cap + 1):
+        phi = (math.pi * 0.5) * (ir / rings_cap)
+        r_ring = rt * math.sin(phi)
+        z_ring = z_top_c + rt * math.cos(phi)
+        rings.append([
+            bm.verts.new((r_ring * math.cos(2.0 * math.pi * s / segments), r_ring * math.sin(2.0 * math.pi * s / segments), z_ring))
+            for s in range(segments)
+        ])
+
+    # Intermediate anatomical fullness shaft rings (t=0 at top equator -> t=1 at bottom equator)
+    bt = max(0.18, min(0.82, float(bulge_t)))
+    gamma = math.log(0.5) / math.log(bt)
+    for isr in range(1, shaft_rings + 1):
+        t = isr / float(shaft_rings + 1)
+        z_ring = z_top_c * (1.0 - t) + z_bot_c * t
+        r_base = rt * (1.0 - t) + rb * t
+        env = math.sin(math.pi * (t ** gamma))
+        scale_r = 1.0 + (float(bulge_ratio) - 1.0) * env
+        rx = r_base * scale_r
+        ry = r_base * (scale_r * (1.0 + (float(y_aspect) - 1.0) * env))
+        rings.append([
+            bm.verts.new((rx * math.cos(2.0 * math.pi * s / segments), ry * math.sin(2.0 * math.pi * s / segments), z_ring))
+            for s in range(segments)
+        ])
+
+    for ir in range(0, rings_cap):
+        phi = (math.pi * 0.5) * (ir / rings_cap)
+        r_ring = rb * math.cos(phi)
+        z_ring = z_bot_c - rb * math.sin(phi)
+        rings.append([
+            bm.verts.new((r_ring * math.cos(2.0 * math.pi * s / segments), r_ring * math.sin(2.0 * math.pi * s / segments), z_ring))
+            for s in range(segments)
+        ])
+
+    v_bot_pole = bm.verts.new((0.0, 0.0, -total_len * 0.5))
+
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((v_top_pole, rings[0][i], rings[0][j]))
+    for r_idx in range(len(rings) - 1):
+        ra, rb_row = rings[r_idx], rings[r_idx + 1]
+        for i in range(segments):
+            j = (i + 1) % segments
+            bm.faces.new((ra[i], rb_row[i], rb_row[j], ra[j]))
+    last_r = rings[-1]
+    for i in range(segments):
+        j = (i + 1) % segments
+        bm.faces.new((last_r[i], v_bot_pole, last_r[j]))
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_curved_chest_patch_mesh(name, width, height, front_rx, front_ry, p_exp, mat, clearance=0.0045, u_steps=12):
+    """
+    V12.0 Conformal PURE-WHITE chest orientation patch hugging the sculpted super-ellipse chest surface
+    at exact constant `clearance` (4.5mm proud — zero clipping, zero z-fighting, zero floating corners!).
+    Local origin sits on chest centerline `(0, y_shift, z_patch)`.
+    """
+    mesh = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    hw, hh = float(width) * 0.5, float(height) * 0.5
+    rx = max(hw + 0.015, float(front_rx))
+    ry = max(0.03, float(front_ry))
+    pe = max(1.8, float(p_exp))
+    top_row, bot_row = [], []
+    for iu in range(u_steps + 1):
+        x = -hw + width * (iu / float(u_steps))
+        ux = min(0.96, abs(x) / rx)
+        y_surf = -ry * ((1.0 - (ux ** pe)) ** (1.0 / pe))
+        y = y_surf - float(clearance)
+        bot_row.append(bm.verts.new((x, y, -hh)))
+        top_row.append(bm.verts.new((x, y, hh)))
+    for iu in range(u_steps):
+        f = bm.faces.new((bot_row[iu], bot_row[iu + 1], top_row[iu + 1], top_row[iu]))
+        f.smooth = True
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.materials.append(mat)
+    return mesh
+
+
+def _create_hair_headwear_mesh(name, style, head_r, head_scale, mat, smooth=True):
+    """
+    V12.5 lightweight hairstyle / headwear shell (pure bmesh, ~120-260 faces) in HEAD-LOCAL coords (origin = head centre).
+    Styles: 'short' | 'bob' | 'ponytail' | 'bun' | 'hat' | 'helmet'.
+    Shells sit at >= 1.10x the head ellipsoid (fully encloses the capsule head incl. crown boost) and the face/visor
+    window (azimuth +/-0.88 rad around -Y, elevation < 0.48 rad) is ALWAYS cut open so the pure-white `眼睛面片`
+    stays 100% visible. Uses the character body material (Studio colour card: actor meshes stay in the 5 role colours).
+    """
+    hx, hy, hz = float(head_scale[0]), float(head_scale[1]), float(head_scale[2])
+    r = float(head_r)
+    bm = bmesh.new()
+
+    def _shell(k, keep_fn, u_seg=20, v_seg=12):
+        ret = bmesh.ops.create_uvsphere(bm, u_segments=u_seg, v_segments=v_seg, radius=1.0)
+        verts = ret["verts"]
+        faces = list({f for v in verts for f in v.link_faces})
+        kill = []
+        for f in faces:
+            c = f.calc_center_median()
+            n = c.normalized()
+            el = math.asin(max(-1.0, min(1.0, n.z)))
+            az = math.atan2(n.y, n.x)  # -pi/2 == straight front (-Y)
+            if not keep_fn(az, el):
+                kill.append(f)
+        if kill:
+            bmesh.ops.delete(bm, geom=kill, context="FACES")
+        live = [v for v in verts if v.is_valid]
+        for v in live:
+            v.co.x *= r * hx * k
+            v.co.y *= r * hy * k
+            v.co.z *= r * hz * k
+        return live
+
+    def _front_dist(az):
+        return abs(((az + math.pi * 0.5) + math.pi) % (2.0 * math.pi) - math.pi)
+
+    def _keep_short(az, el):
+        if el < -0.30:
+            return False
+        if _front_dist(az) < 0.95 and el < 0.50:   # face + visor window
+            return False
+        if _front_dist(az) < 1.75 and el < -0.02:  # open sides below ear line, keep the nape
+            return False
+        return True
+
+    def _keep_bob(az, el):
+        if el < -0.62:
+            return False
+        if _front_dist(az) < 0.92 and el < 0.48:
+            return False
+        if _front_dist(az) < 1.25 and el < -0.20:
+            return False
+        return True
+
+    def _keep_helmet(az, el):
+        if el < -0.58:
+            return False
+        if _front_dist(az) < 1.05 and -0.48 < el < 0.56:
+            return False
+        if _front_dist(az) < 0.70 and el <= -0.48:  # open chin
+            return False
+        return True
+
+    st = str(style or "none").lower().strip()
+    if st in ("short", "ponytail", "bun"):
+        _shell(1.10, _keep_short)
+    elif st == "bob":
+        vs = _shell(1.12, _keep_bob)
+        for v in vs:  # gentle outward flare at the bob hem
+            if v.co.z < 0.0:
+                fl = 1.0 + 0.10 * min(1.0, -v.co.z / (r * hz))
+                v.co.x *= fl
+                v.co.y *= fl
+    elif st == "helmet":
+        _shell(1.20, _keep_helmet, u_seg=22, v_seg=12)
+    elif st == "hat":
+        # Crown (lathe) + flat brim ring floating clear above the visor top edge
+        top_z = r * hz * 1.30
+        brim_z = r * hz * 0.52
+        crown_r = r * max(hx, hy) * 1.10
+        prof = [(crown_r * 1.02, brim_z), (crown_r, brim_z + 0.05), (crown_r * 0.92, top_z - 0.012), (crown_r * 0.70, top_z)]
+        segs = 22
+        rings = []
+        for rr, zz in prof:
+            rings.append([bm.verts.new((rr * math.cos(2 * math.pi * i / segs), rr * math.sin(2 * math.pi * i / segs), zz)) for i in range(segs)])
+        for a, b in zip(rings[:-1], rings[1:]):
+            for i in range(segs):
+                j = (i + 1) % segs
+                bm.faces.new((a[i], a[j], b[j], b[i]))
+        bm.faces.new(rings[-1])
+        r_out = crown_r * 1.55
+        t = 0.012
+        ring_pts = []
+        for zz in (brim_z - t, brim_z):
+            ring_pts.append([bm.verts.new((r_out * math.cos(2 * math.pi * i / segs), r_out * math.sin(2 * math.pi * i / segs), zz)) for i in range(segs)])
+            ring_pts.append([bm.verts.new((crown_r * 1.02 * math.cos(2 * math.pi * i / segs), crown_r * 1.02 * math.sin(2 * math.pi * i / segs), zz)) for i in range(segs)])
+        lo_out, lo_in, hi_out, hi_in = ring_pts
+        for i in range(segs):
+            j = (i + 1) % segs
+            bm.faces.new((lo_out[i], lo_out[j], hi_out[j], hi_out[i]))   # outer rim
+            bm.faces.new((hi_out[i], hi_out[j], hi_in[j], hi_in[i]))     # top
+            bm.faces.new((lo_in[i], lo_in[j], lo_out[j], lo_out[i]))     # bottom
+    else:
+        bm.free()
+        return None
+
+    if st == "ponytail":
+        # Tapered capsule hanging down-back from the occiput (+Y is back): thick tie end on top, thin tip lower & further back
+        base = (0.0, r * hy * 1.02, r * hz * 0.05)
+        ret = bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=10, radius1=0.020, radius2=0.034, depth=0.20)
+        bmesh.ops.rotate(bm, cent=(0, 0, 0), matrix=Matrix.Rotation(0.42, 3, "X"), verts=ret["verts"])
+        bmesh.ops.translate(bm, vec=(base[0], base[1] + 0.041, base[2] - 0.091), verts=ret["verts"])
+        tie = bmesh.ops.create_uvsphere(bm, u_segments=10, v_segments=6, radius=0.032)
+        bmesh.ops.translate(bm, vec=(base[0], base[1] + 0.004, base[2] + 0.004), verts=tie["verts"])
+    elif st == "bun":
+        bun = bmesh.ops.create_uvsphere(bm, u_segments=12, v_segments=8, radius=0.052)
+        bmesh.ops.translate(bm, vec=(0.0, r * hy * 0.62, r * hz * 0.98), verts=bun["verts"])
+
+    bm.normal_update()
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    if smooth:
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+    mesh.materials.append(mat)
+    return mesh
+
+
 def _create_chest_patch_mesh(name, width, height, mat):
     """Front PURE-WHITE chest orientation patch on -Y face of upper chest."""
     mesh = bpy.data.meshes.new(name)
@@ -904,35 +1221,35 @@ def create_blockman(
     proportion="standard",
     use_arm_ik=True,
     use_leg_ik=False,
-    silhouette="volumetric_v6",
+    silhouette="volumetric_v12",
     hair_scale=None,
     sleeve_scale=1.08,
     garment="none",
+    hair_style="none",
 ):
     """
-    Build the V8.0 Volumetric Clothed Capsule-Bevel Mannequin Rig:
-      - Smooth capsule limbs sized to sleeve contour (`sleeve_scale`, hemispherical caps -> zero cube-corner
-        blockage & zero joint detachment), smoothly beveled volumetric torso/waist/pelvis (3-seg bevel)
-      - Hair-volume dome-capsule head (`hair_scale`) + PURE WHITE `眼睛面片` & `胸口面片` (Studio Audit Rule #5)
-      - Optional clothed garment silhouette volumes (`garment`: 'none'|'suit'|'coat'|'skirt'|'dress'|'cloak')
-      - `hand_style="ball"` (V8.0 default!): sleek matte spherical ball hands (`手掌.L/R`) bridged by `腕球.L/R`
-        (26 bones total -> zero awkward fingers, zero finger clips, 5x faster BVH audit & scene.json!)
-      - `hand_style="five_finger"` (optional): articulated 5-finger capsule hands (46 bones total)
-      - Multi-segment flexible spine (`髋` -> `腰` -> `躯干` -> `颈` -> `头`) & articulated feet (`脚.L/R`)
-      - REAL Blender IK constraints + Interactive Control Bones (`CTRL_手_IK.L/R`, `CTRL_肘_Pole.L/R`)
-      - Stands on Z=0, 1.71m tall at scale=1.0, facing -Y in rest pose.
+    Build the V12.0 Sculpted Volumetric Previs Mannequin Rig (default `silhouette="volumetric_v12"`;
+    keeps `silhouette="volumetric_v6"` 100% untouched for backwards compatibility!):
+      - V12 sculpted super-ellipse torso/waist/pelvis taper + organic fullness capsule limbs (`sleeve_scale`,
+        hemispherical caps flush with joint spheres -> zero cube edges, zero joint detachment)
+      - Conformal curved PURE WHITE `胸口面片` & `眼睛面片` (Studio Audit Rule #5, 4.5mm proud, 0 z-fighting)
+      - Hair-volume dome-capsule head (`hair_scale`) + optional clothed garment volumes (`suit|coat|skirt|dress|cloak`)
+      - `hand_style="ball"` (default): sleek matte spherical ball hands (`手掌.L/R`) bridged by `腕球.L/R` (26 bones)
+      - `hand_style="five_finger"` (optional): articulated 5-finger capsule hands (46 bones)
+      - Identical 26 bone names & heights (`Z=0..1.71m`, facing -Y in rest pose, `scene.json` <0.1mm compatible).
     """
     parent_col = ensure_collection(collection_name)
     char_col = ensure_collection(prefix, parent=parent_col)
 
-    is_v6 = (silhouette == "volumetric_v6")
+    is_v12 = (silhouette == "volumetric_v12")
+    is_v6 = silhouette in ("volumetric_v6", "volumetric_v12")
     body_mat = make_material(
         f"{prefix}_身体_材质",
         body_rgba,
-        roughness=0.38 if is_v6 else 0.78,
+        roughness=0.36 if is_v12 else (0.38 if is_v6 else 0.78),
         specular=0.28 if is_v6 else 0.20,
-        coat_weight=0.04 if is_v6 else 0.0,
-        ao_darken=0.24 if is_v6 else 0.0,
+        coat_weight=0.05 if is_v12 else (0.04 if is_v6 else 0.0),
+        ao_darken=0.26 if is_v12 else (0.24 if is_v6 else 0.0),
     )
     _ = marker_rgba  # Locked to pure white ROLE_MARKER_WHITE per Studio Redline #5
     marker_mat = make_material(
@@ -1107,7 +1424,13 @@ def create_blockman(
 
     bev_segs = 3 if is_v6 else 2
 
-    def _mk_limb(mname, rt, rb, mlen):
+    def _mk_limb(mname, rt, rb, mlen, bulge=1.07, bulge_t=0.35, y_aspect=1.03):
+        if is_v12:
+            return _create_sculpted_limb_mesh(
+                mname, rt, rb, mlen, body_mat,
+                bulge_ratio=bulge, bulge_t=bulge_t, y_aspect=y_aspect,
+                segments=22, rings_cap=5, shaft_rings=5,
+            )
         if is_v6:
             return _create_capsule_limb_mesh(mname, rt, rb, mlen, body_mat, segments=20, rings_cap=5)
         return _create_tapered_limb_mesh(mname, rt, rt, rb, rb, mlen, body_mat)
@@ -1117,38 +1440,89 @@ def create_blockman(
             return _create_capsule_head_mesh(mname, head_r, body_mat, hair_scale=head_scale, segments=28, rings=18)
         return _create_uv_sphere_mesh(mname, head_r, body_mat, 28, 16, scale_xyz=head_scale)
 
+    if is_v12:
+        # Athletic V-taper (standard) / graceful cinched silhouette (agile) — exact bounding heights match V6!
+        pw, pd, ph = pelvis_w * 0.5, pelvis_d * 0.5, pel_h * 0.5
+        pelvis_rings = [
+            (-ph,         pw * (0.90 if is_agile else 0.88), pd * 0.88, pd * 0.96,  0.004, 2.3),
+            (-ph * 0.25,  pw * (1.03 if is_agile else 1.00), pd * 0.96, pd * 1.08,  0.005, 2.5),
+            ( ph * 0.42,  pw * (0.98 if is_agile else 0.97), pd * 0.94, pd * 1.01,  0.002, 2.6),
+            ( ph,         pw * (0.87 if is_agile else 0.92), pd * 0.88, pd * 0.90,  0.000, 2.6),
+        ]
+        pelvis_mesh = _create_sculpted_torso_mesh(f"{prefix}_骨盆", pelvis_rings, body_mat, segments=28)
+
+        ww, wd, wh = waist_w * 0.5, waist_d * 0.5, waist_h * 0.5
+        cinch = 0.86 if is_agile else 0.91
+        waist_rings = [
+            (-wh,         ww * (0.94 if is_agile else 0.95), wd * 0.93, wd * 0.95,  0.002, 2.55),
+            (-wh * 0.10,  ww * cinch,                        wd * 0.90, wd * 0.90, -0.002, 2.50),
+            ( wh * 0.45,  ww * (0.90 if is_agile else 0.94), wd * 0.94, wd * 0.93, -0.002, 2.60),
+            ( wh,         ww * (0.91 if is_agile else 0.94), wd * 0.94, wd * 0.93, -0.001, 2.65),
+        ]
+        waist_mesh = _create_sculpted_torso_mesh(f"{prefix}_腰", waist_rings, body_mat, segments=28)
+
+        cw, cd, ch = chest_w * 0.5, chest_d * 0.5, chest_h * 0.5
+        chest_front_ry = cd * (1.05 if is_agile else 1.04)
+        chest_front_ysh = -0.003
+        chest_p_exp = 2.85
+        chest_rings = [
+            (-ch,         cw * (0.87 if is_agile else 0.90), cd * 0.93, cd * 0.92, -0.001, 2.65),
+            (-ch * 0.36,  cw * (0.94 if is_agile else 0.96), cd * 0.99, cd * 0.96, -0.002, 2.75),
+            ( ch * 0.16,  cw * (0.99 if is_agile else 1.01), chest_front_ry, cd * 1.02, chest_front_ysh, chest_p_exp),
+            ( ch * 0.58,  cw * (0.98 if is_agile else 1.00), cd * 0.96, cd * 0.98,  0.000, 2.75),
+            ( ch,         cw * (0.76 if is_agile else 0.78), cd * 0.78, cd * 0.80,  0.003, 2.4),
+        ]
+        chest_mesh = _create_sculpted_torso_mesh(f"{prefix}_躯干", chest_rings, body_mat, segments=28)
+        patch_mesh = _create_curved_chest_patch_mesh(
+            f"{prefix}_胸口面片",
+            0.168 if is_agile else 0.184,
+            0.068 if is_agile else 0.072,
+            front_rx=cw * (0.99 if is_agile else 1.01),
+            front_ry=chest_front_ry,
+            p_exp=chest_p_exp,
+            mat=marker_mat,
+            clearance=0.0055,
+        )
+        patch_loc = (0.0, chest_front_ysh, 1.310)
+    else:
+        pelvis_mesh = _create_beveled_box_mesh(f"{prefix}_骨盆", (pelvis_w, pelvis_d, pel_h), body_mat, bevel_frac=0.24, segments=bev_segs)
+        waist_mesh = _create_beveled_box_mesh(f"{prefix}_腰", (waist_w, waist_d, waist_h), body_mat, bevel_frac=0.24, segments=bev_segs, top_scale_xy=(1.04, 1.03))
+        chest_mesh = _create_beveled_box_mesh(f"{prefix}_躯干", (chest_w, chest_d, chest_h), body_mat, bevel_frac=0.22, segments=bev_segs, top_scale_xy=(1.02, 1.01))
+        patch_mesh = _create_chest_patch_mesh(f"{prefix}_胸口面片", 0.172 if is_agile else 0.186, 0.070 if is_agile else 0.074, marker_mat)
+        patch_loc = (0.0, chest_y, 1.312)
+
     visor_scale = (head_scale[0] * 1.045, head_scale[1] * 1.045, head_scale[2] * 1.015) if is_v6 else head_scale
 
     part_specs = [
         # Pelvis + flush hip joints
-        ("骨盆", "髋", _create_beveled_box_mesh(f"{prefix}_骨盆", (pelvis_w, pelvis_d, pel_h), body_mat, bevel_frac=0.24, segments=bev_segs), (0.0, 0.0, 0.942), (0.0, 0.0, 0.0)),
+        ("骨盆", "髋", pelvis_mesh, (0.0, 0.0, 0.942), (0.0, 0.0, 0.0)),
         ("髋球.L", "髋", _create_uv_sphere_mesh(f"{prefix}_髋球.L", hip_r, body_mat, 18, 12), (hip_sx, 0.0, hip_z), (0.0, 0.0, 0.0)),
         ("髋球.R", "髋", _create_uv_sphere_mesh(f"{prefix}_髋球.R", hip_r, body_mat, 18, 12), (-hip_sx, 0.0, hip_z), (0.0, 0.0, 0.0)),
         # Flexible Lower Spine / Waist!
-        ("腰", "腰", _create_beveled_box_mesh(f"{prefix}_腰", (waist_w, waist_d, waist_h), body_mat, bevel_frac=0.24, segments=bev_segs, top_scale_xy=(1.04, 1.03)), (0.0, 0.0, 1.072), (0.0, 0.0, 0.0)),
+        ("腰", "腰", waist_mesh, (0.0, 0.0, 1.072), (0.0, 0.0, 0.0)),
         # Upper Chest + Pure-White Chest Patch + Flush Shoulder Caps
-        ("躯干", "躯干", _create_beveled_box_mesh(f"{prefix}_躯干", (chest_w, chest_d, chest_h), body_mat, bevel_frac=0.22, segments=bev_segs, top_scale_xy=(1.02, 1.01)), (0.0, 0.0, chest_cz), (0.0, 0.0, 0.0)),
-        ("胸口面片", "躯干", _create_chest_patch_mesh(f"{prefix}_胸口面片", 0.172 if is_agile else 0.186, 0.070 if is_agile else 0.074, marker_mat), (0.0, chest_y, 1.312), (0.0, 0.0, 0.0)),
+        ("躯干", "躯干", chest_mesh, (0.0, 0.0, chest_cz), (0.0, 0.0, 0.0)),
+        ("胸口面片", "躯干", patch_mesh, patch_loc, (0.0, 0.0, 0.0)),
         ("肩球.L", "躯干", _create_uv_sphere_mesh(f"{prefix}_肩球.L", sh_r, body_mat, 20, 14), (sh_x, 0.0, sh_z), (0.0, 0.0, 0.0)),
         ("肩球.R", "躯干", _create_uv_sphere_mesh(f"{prefix}_肩球.R", sh_r, body_mat, 20, 14), (-sh_x, 0.0, sh_z), (0.0, 0.0, 0.0)),
         # Articulated Neck + Hair-Volume Capsule Head + Pure-White Eye Visor
         ("颈部", "颈", _create_tapered_limb_mesh(f"{prefix}_颈部", 0.050, 0.052, 0.058, 0.058, 0.112, body_mat, segments=18), (0.0, 0.0, 1.450), (0.0, 0.0, 0.0)),
         ("头", "头", _mk_head(f"{prefix}_头"), (0.0, 0.0, head_cz), (0.0, 0.0, 0.0)),
         ("眼睛面片", "头", _create_visor_mesh(f"{prefix}_眼睛面片", head_r, marker_mat, scale_xyz=visor_scale), (0.0, 0.0, head_cz), (0.0, 0.0, 0.0)),
-        # Smooth Capsule Arms matching sleeve fullness!
-        ("上臂.L", "上臂.L", _mk_limb(f"{prefix}_上臂.L", up_r_top, up_r_bot, upper_len), (arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
-        ("上臂.R", "上臂.R", _mk_limb(f"{prefix}_上臂.R", up_r_top, up_r_bot, upper_len), (-arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
+        # Smooth Sculpted / Capsule Arms matching sleeve fullness!
+        ("上臂.L", "上臂.L", _mk_limb(f"{prefix}_上臂.L", up_r_top, up_r_bot, upper_len, bulge=1.06, bulge_t=0.38, y_aspect=1.03), (arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
+        ("上臂.R", "上臂.R", _mk_limb(f"{prefix}_上臂.R", up_r_top, up_r_bot, upper_len, bulge=1.06, bulge_t=0.38, y_aspect=1.03), (-arm_sx, elbow_y * 0.5, upper_cz), (0.0, 0.0, 0.0)),
         ("肘球.L", "上臂.L", _create_uv_sphere_mesh(f"{prefix}_肘球.L", el_r, body_mat, 18, 12), (arm_sx, elbow_y, elbow_z), (0.0, 0.0, 0.0)),
         ("肘球.R", "上臂.R", _create_uv_sphere_mesh(f"{prefix}_肘球.R", el_r, body_mat, 18, 12), (-arm_sx, elbow_y, elbow_z), (0.0, 0.0, 0.0)),
-        ("前臂.L", "前臂.L", _mk_limb(f"{prefix}_前臂.L", fo_r_top, fo_r_bot, fore_len), (arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
-        ("前臂.R", "前臂.R", _mk_limb(f"{prefix}_前臂.R", fo_r_top, fo_r_bot, fore_len), (-arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
-        # Smooth Capsule Legs + Ankles + Articulated Solid Feet!
-        ("大腿.L", "大腿.L", _mk_limb(f"{prefix}_大腿.L", th_r_top, th_r_bot, th_len), (hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
-        ("大腿.R", "大腿.R", _mk_limb(f"{prefix}_大腿.R", th_r_top, th_r_bot, th_len), (-hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
+        ("前臂.L", "前臂.L", _mk_limb(f"{prefix}_前臂.L", fo_r_top, fo_r_bot, fore_len, bulge=1.07, bulge_t=0.28, y_aspect=1.02), (arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
+        ("前臂.R", "前臂.R", _mk_limb(f"{prefix}_前臂.R", fo_r_top, fo_r_bot, fore_len, bulge=1.07, bulge_t=0.28, y_aspect=1.02), (-arm_sx, elbow_y * 0.5, fore_cz), (0.0, 0.0, 0.0)),
+        # Smooth Sculpted / Capsule Legs + Ankles + Articulated Solid Feet!
+        ("大腿.L", "大腿.L", _mk_limb(f"{prefix}_大腿.L", th_r_top, th_r_bot, th_len, bulge=1.06, bulge_t=0.34, y_aspect=1.05), (hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
+        ("大腿.R", "大腿.R", _mk_limb(f"{prefix}_大腿.R", th_r_top, th_r_bot, th_len, bulge=1.06, bulge_t=0.34, y_aspect=1.05), (-hip_sx, knee_y * 0.5, th_cz), (0.0, 0.0, 0.0)),
         ("膝球.L", "大腿.L", _create_uv_sphere_mesh(f"{prefix}_膝球.L", kn_r, body_mat, 18, 12), (hip_sx, knee_y, knee_z), (0.0, 0.0, 0.0)),
         ("膝球.R", "大腿.R", _create_uv_sphere_mesh(f"{prefix}_膝球.R", kn_r, body_mat, 18, 12), (-hip_sx, knee_y, knee_z), (0.0, 0.0, 0.0)),
-        ("小腿.L", "小腿.L", _mk_limb(f"{prefix}_小腿.L", cf_r_top, cf_r_bot, cf_len), (hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
-        ("小腿.R", "小腿.R", _mk_limb(f"{prefix}_小腿.R", cf_r_top, cf_r_bot, cf_len), (-hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
+        ("小腿.L", "小腿.L", _mk_limb(f"{prefix}_小腿.L", cf_r_top, cf_r_bot, cf_len, bulge=1.10, bulge_t=0.30, y_aspect=1.06), (hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
+        ("小腿.R", "小腿.R", _mk_limb(f"{prefix}_小腿.R", cf_r_top, cf_r_bot, cf_len, bulge=1.10, bulge_t=0.30, y_aspect=1.06), (-hip_sx, knee_y * 0.5, cf_cz), (0.0, 0.0, 0.0)),
         ("踝球.L", "小腿.L", _create_uv_sphere_mesh(f"{prefix}_踝球.L", an_r, body_mat, 16, 10), (hip_sx, 0.0, ankle_z), (0.0, 0.0, 0.0)),
         ("踝球.R", "小腿.R", _create_uv_sphere_mesh(f"{prefix}_踝球.R", an_r, body_mat, 16, 10), (-hip_sx, 0.0, ankle_z), (0.0, 0.0, 0.0)),
         ("脚.L", "脚.L", _create_foot_mesh(f"{prefix}_脚.L", 0.094 if is_agile else 0.100, 0.238, 0.082, 0.044, body_mat), (hip_sx, 0.0, 0.002), (0.0, 0.0, 0.0)),
@@ -1177,6 +1551,15 @@ def create_blockman(
         part_specs.append(
             ("帽檐", "头", _create_beveled_box_mesh(f"{prefix}_帽檐", (0.195, 0.135, 0.022), body_mat, bevel_frac=0.22), (0.0, -0.118, head_cz + 0.082), (-0.12, 0.0, 0.0))
         )
+
+    # V12.5 hairstyle / headwear variants (`发型` = hair shell, `头饰` = hat/helmet), parented to `头`
+    hs = str(hair_style or "none").lower().strip()
+    if hs not in ("none", "short", "bob", "ponytail", "bun", "hat", "helmet"):
+        raise ValueError(f"create_blockman: unknown hair_style '{hair_style}' (use none|short|bob|ponytail|bun|hat|helmet)")
+    if hs != "none":
+        hw_label = "头饰" if hs in ("hat", "helmet") else "发型"
+        hw_mesh = _create_hair_headwear_mesh(f"{prefix}_{hw_label}", hs, head_r, head_scale, body_mat)
+        part_specs.append((hw_label, "头", hw_mesh, (0.0, 0.0, head_cz), (0.0, 0.0, 0.0)))
 
     if with_hands:
         for side, sx in (("L", arm_sx), ("R", -arm_sx)):

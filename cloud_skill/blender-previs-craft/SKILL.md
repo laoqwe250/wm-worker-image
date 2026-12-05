@@ -11,15 +11,15 @@ description: >-
   (previs_motion.py), and post-export pixel QA (qa_compare_motion.py).
 ---
 
-# Blender 影视级白模美术工艺与高动态表演规范（Previs Craft V11.0 球手 + 彩色精建场景 + 零抽搐零跳变）
+# Blender 影视级白模美术工艺与高动态表演规范（Previs Craft V12.0 曲面球手人偶 + 多部件载具/道具库 + 彩色精建场景）
 
-本 Skill 与 `blender-white-model-delivery`、`agy-anti-downgrade` 配套执行，用于把白模作品永久拉升到**一线动画工作室基准水准**（默认 26 骨骼 V11 平滑哑光球手人偶 `hand_style="ball"` + 彩色多层次 3D 建筑/自然布景 + 柔光 AO 标定渲染 + 六大审核红线 0 失误）。
+本 Skill 与 `blender-white-model-delivery`、`agy-anti-downgrade` 配套执行，用于把白模作品永久拉升到**一线动画工作室基准水准**（默认 26 骨骼 V12 超椭圆收腰曲面球手人偶 `silhouette="volumetric_v12", hand_style="ball"` + `previs_props.py` 纯 `bmesh` 载具/家具/手持道具库 + 彩色多层次 3D 建筑/自然布景 + 柔光 AO 标定渲染 + 六大审核红线 0 失误）。
 
 > [!IMPORTANT]
 > **八大“严禁敷衍与穿帮”铁律（每次制作新视频必须逐条兑现）**
-> 0. **严禁黑白灰盒背景 + 默认平滑球手人偶 + 零抽搐镜头**：
->    - **绝对禁止黑白色、死暗灰盒或平板假墙背景！** 一律使用 `bk.setup_soft_ao_scene(..., samples=8)`（V11.1 EEVEE 8 采样极速柔光 AO 色卡标定），并优先 **1 行调用 `previs_sets.build_preset_set(...)`**（8 套高精彩色 3D 场景预设：`chinese_tea_bedroom` / `colonial_banquet_courtyard` / `colonial_hotel_corridor` / `retro_hk_office` / `modern_living_room` / `coastal_highway` / `night_city_road` / `shopping_mall_atrium`）再微调前景道具，既省 40% Token 又零穿模；
->    - 全员默认使用 **`bk.create_blockman(..., silhouette="volumetric_v6", with_hands=True, hand_style="ball", use_arm_ik=True)`**（仅客户明确指定时才切 `hand_style="five_finger"`）；
+> 0. **严禁黑白灰盒背景 + 默认 V12 曲面球手人偶 + 零抽搐镜头**：
+>    - **绝对禁止黑白色、死暗灰盒或平板假墙背景！** 一律使用 `bk.setup_soft_ao_scene(..., samples=8)`（EEVEE 8 采样极速柔光 AO 色卡标定），并优先 **1 行调用 `previs_sets.build_preset_set(...)`**（8 套高精彩色 3D 场景预设：`chinese_tea_bedroom` / `colonial_banquet_courtyard` / `colonial_hotel_corridor` / `retro_hk_office` / `modern_living_room` / `coastal_highway` / `night_city_road` / `shopping_mall_atrium`）再微调前景道具，既省 40% Token 又零穿模；
+>    - 全员默认使用 **`bk.create_blockman(..., silhouette="volumetric_v12", with_hands=True, hand_style="ball", use_arm_ik=True)`**（流畅收腰 V 形胸腔 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴；`volumetric_v6` 完整保留向后兼容；仅客户明确指定时才切 `hand_style="five_finger"`）；
 >    - 固定/缓推镜头**严禁直接注入原始光流 `cam_track.json` 抖动**（必须 `camera_sign_flips == 0`），角色头部与深度必须解缠绕 Savitzky-Golay 平滑；
 >    - 卧姿/趴卧严禁把直立人偶侧歪 `50°` 假装躺床（必须水平贴实真实高度床面 + 脊柱反弓 + 低弯膝防脚戳画角）；手持道具必须用**单条 C² 连续轨迹曲线**反推球手腕位（杜绝 `if/else` 瞬移跳变）；双人挽臂必须做 V6 高位开放拱门交叉臂钩（`Z≈1.15–1.25m` 清晰扣紧）。
 > 1. **严禁用旋转方盒子堆山坡、雪山、岩石或云朵**：所有自然地形/雪岭/悬崖/巨石/前景掩体雪脊/云团，**必须**调用 `previs_terrain.py` 生成真三维低多边形三角碎面（Flat Shading + 多级雪岩分色），并尽量根据原片天际线轮廓回投 `(x, z)` 轮廓点；云朵必须用 `build_soft_cloud()`，严禁悬空灰长条！
@@ -101,15 +101,45 @@ beam.finalize_visibility(act)
 ```
 - 所有蒙皮顶点组与 `ARMATURE` 修改器已原生支持 `export_scene_json.py` 与 `reconstruct.py` 100% 完整导出与重建！
 
-### 4. 多部件复合英雄道具（`previs_props.py`）
+### 4. V12.0 纯 `bmesh` 多部件载具 / 家具 / 手持道具 / 树木库（`previs_props.py`，0 显存占用 + `<0.1mm` `scene.json` 重建兼容）
+- **色卡自动合规**：全部手持道具（`Slot 0` 锁死明黄 `PROP_FRONT_YELLOW`）；载具/家具/树木子网格自动剥离 `PROP_` 前缀并用自然低中饱和色（绝不撞五色角色或误触红线 #5）。
 ```python
 import previs_props as pp
 
+# 武器 / 卷轴
 sword_r = pp.add_sword_prop("手持长剑_右", handle_len=0.17, blade_len=0.72)
 scroll = pp.add_scroll_sheath_prop("手持法宝卷轴", length=0.40, radius=0.025, with_guard=True)
 pp.place_prop_in_grasp(arm, "R", sword_r, axial_shift=0.04, frame=f)
 tip_pos = pp.get_prop_tip_world(scroll)  # 直接给 wisp_tail 丝带起点绑定！
+
+# V12 身前明黄手持道具（Slot 0 = PROP_FRONT_YELLOW，严禁单根裸圆柱/裸方块！）
+cup = pp.add_handheld_cup_prop("手持茶碗", style="tea_bowl")          # tea_bowl | mug | glass | coffee_to_go
+phone = pp.add_smartphone_prop("手持手机", location=(0, 0, 0.85))      # 明黄边框 + 凹陷深色屏 + 镜头凸台
+sandal = pp.add_handheld_footwear_prop("手持凉鞋", style="sandal")     # sandal | shoe | folded_cloth
+bag = pp.add_handheld_bag_prop("手持托特包", style="tote")             # tote | briefcase | backpack
+
+# V12 载具 / 家具 / 分层低模植被（全部脚/轮贴地 Z=0.001..0.002m，0 陷地！）
+moto = pp.add_motorcycle_prop("PROP_摩托车", location=(0, 2.3, 0), yaw=0.0)  # 窄腰 +/-0.095m 易跨骑+双人座垫+圆环轮胎
+car = pp.add_car_prop("轿车", style="sedan", location=(-2.5, 4.0, 0))        # sedan | suv（含深色平直车窗与后视镜）
+chair = pp.add_chair_prop("餐椅", style="dining", location=(1.5, 0.9, 0))    # dining | office | stool | armchair
+table = pp.add_table_prop("长桌", style="rect", size_xyz=(1.4, 0.8, 0.75))   # rect | round | desk | tea_table
+tree = pp.add_layered_tree_prop("阔叶树", style="broadleaf", height=4.5)     # broadleaf | pine | palm | coastal_bush
 ```
+
+### 4b. V12.5 一键彩色自动布景 + 发型头饰库 + 按需 AI 稀有道具
+```python
+import previs_autoset as pa          # 读 v125_prepass 的 scene_v12/scene_bundle_v12.json
+summary = pa.build_auto_set(bundle_path, shot_key="S01", zone_offset=(0, 0, 0))
+# 地面 地面_*（原片色板拼块）、MoGe 墙面（勒脚/窗带分层）、坡道、30×20 低模地形、远山/树丛（有墙或城市检测才建远景楼群）、
+# YOLO-World 自动摆场（previs_props 车/树/桌椅 + 本模块新增 add_sofa_prop / add_bed_prop / add_street_lamp_prop /
+# add_pillar_prop / add_door_prop / add_window_prop / add_bench_prop / add_bicycle_prop / add_potted_plant_prop / add_bus_prop，
+# 全部多部件 bmesh、自然低饱和色、Z>=0）、太阳灯方位与 ≤15% 色温（view_transform 仍为 Standard，色卡不变）
+arm = bk.create_blockman("角色B", body_rgba=bk.PALETTE["ROLE_BLUE"], silhouette="volumetric_v12", hand_style="ball",
+                         use_arm_ik=True, hair_style="ponytail")   # none | short | bob | ponytail | bun | hat | helmet
+prop = pp.import_ai_prop(glb_path, name="雕塑", height_m=1.2, location=(2, 4, 0))  # 仅限库里没有的稀有核心道具（800–1500 面、强制色卡；handheld=True 时强制明黄）
+```
+- 发型/头饰挂在 `头` 骨骼上，沿用角色身体色，白色眼片永远露在外面（已过 `audit_blend_redlines --strict`）。
+- AI 道具先在 GPU 上 `bash cloud_scripts/install_ai3d_on_gpu.sh`，再 `python scripts/ai_prop_gen_v12.py --video src.mp4 --frame N --bbox x0,y0,x1,y1 --out prop.glb`；**人偶 / 墙体 / 常规桌椅严禁用 AI 生成**。
 
 ### 5. 高动态全身体态与屏占比反推控制（`previs_motion.py`）
 ```python

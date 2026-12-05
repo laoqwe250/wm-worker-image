@@ -30,6 +30,87 @@ import time
 
 ID_REGEX = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*-[0-9]+$")
 
+# V12.5: GVHMR + MoGe-2 + VGGT + YOLO-World pre-pass is VRAM heavy -> at most N concurrent per GPU.
+GPU_PREPASS_SLOTS = max(1, int(os.environ.get("WM_GPU_PREPASS_SLOTS", "2")))
+V125_PREPASS_TIMEOUT = int(os.environ.get("WM_V125_PREPASS_TIMEOUT", "2400"))
+
+
+def acquire_gpu_prepass_slot(tag: str):
+    """Block until one of GPU_PREPASS_SLOTS flock slots is free; returns the open (locked) file handle."""
+    import fcntl
+
+    lock_dir = Path(os.environ.get("WM_LOCK_DIR", "/tmp"))
+    t0 = time.time()
+    while True:
+        for i in range(GPU_PREPASS_SLOTS):
+            fh = open(lock_dir / f"wm_gpu_prepass_{i}.lock", "w")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.close()
+                continue
+            print(f"[{tag}] GPU pre-pass slot {i}/{GPU_PREPASS_SLOTS} acquired after {time.time() - t0:.0f}s", flush=True)
+            return fh
+        time.sleep(2.0)
+
+
+def run_v125_prepass(shot_id: str, skill_dir: Path, local_src: Path, work_dir: Path, cuts: list,
+                     license_mode: str, env: dict, log_path: Path) -> dict:
+    """Run scripts/v125_prepass.py once per clip (mocap -> camera v12 -> scene bundle -> body params).
+    Never raises: the returned dict (and v125_prepass.json) tells the agent exactly what succeeded."""
+    report_path = work_dir / "v125_prepass.json"
+    if report_path.is_file():
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    cmd = [sys.executable, str(skill_dir / "scripts" / "v125_prepass.py"), "--video", str(local_src),
+           "--work-dir", str(work_dir), "--device", "cuda", "--license-mode", license_mode]
+    cuts_all = ",".join(str(int(c)) for c in (cuts or []) if int(c) >= 1)
+    if cuts_all:
+        cmd += ["--cuts", cuts_all]
+    fh = acquire_gpu_prepass_slot(shot_id)
+    t0 = time.time()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=V125_PREPASS_TIMEOUT, env=env)
+        log_path.write_text((proc.stdout or "") + "\n" + (proc.stderr or ""), encoding="utf-8")
+        rc = proc.returncode
+    except subprocess.TimeoutExpired:
+        rc = -9
+        log_path.write_text(f"TIMEOUT after {V125_PREPASS_TIMEOUT}s", encoding="utf-8")
+    finally:
+        fh.close()  # releases the flock
+    print(f"[{shot_id}] V12.5 pre-pass rc={rc} in {time.time() - t0:.0f}s (log: {log_path})", flush=True)
+    if report_path.is_file():
+        return json.loads(report_path.read_text(encoding="utf-8"))
+    return {"schema": "wm_v125_prepass_v1", "work_dir": str(work_dir), "steps": {},
+            "summary": {"failed_steps": ["prepass_crashed"], "warnings": [f"v125_prepass rc={rc}, see {log_path}"]}}
+
+
+def build_v125_prompt_block(v125: dict | None) -> str:
+    if not v125:
+        return ""
+    wd = Path(v125.get("work_dir", ""))
+    sm = v125.get("summary") or {}
+    failed = sm.get("failed_steps") or []
+    warns = sm.get("warnings") or []
+    mo = sm.get("mocap") or {}
+    cam = sm.get("camera") or []
+    scn = sm.get("scene") or []
+    status = "OK" if not failed else f"PARTIAL（失败步骤: {failed}，对应文件需按 Skill 手动补跑或改用 2D 反解）"
+    lines = [
+        "【V12.5 0-Token 感知预处理已在本机 GPU 跑完（直接复用，严禁重复跑同样的重模型！）】",
+        f"- 总报告: `{wd / 'v125_prepass.json'}` | 状态: **{status}**",
+        f"- 动捕: `{wd / 'mocap_raw.json'}` + `{wd / 'person_boxes.json'}`（{mo.get('tracks')} 条 track，GVHMR 世界坐标主角 track: {mo.get('gvhmr_tracks')}，MoGe-2 焦段 {mo.get('lens_mm_36')} mm）",
+        f"- 相机: `{wd / 'camera_track_v12.json'}`（逐镜三档滤波 {[(c.get('frames'), c.get('class'), c.get('backend')) for c in cam]}，sign flips 全 0，硬切不插值）→ `cam = mr.apply_camera_track_to_scene(json.load(open(path)))`",
+        f"- 场景: `{wd / 'scene_v12' / 'scene_bundle_v12.json'}`（{[(s.get('shot_key'), s.get('planes_source'), 'walls=%s' % s.get('walls'), 'layout=%s' % s.get('layout_items')) for s in scn]}）→ 每镜 `import previs_autoset as pa; pa.build_auto_set(bundle_path, shot_key='S01', zone_offset=(...))` 一键铺好贴合原片透视的地面/墙/坡/低模地形/原片自然色板/主光方向与色温/自动摆场（车/树/桌椅/路灯/柱子按真实坐标），Agent 只精修主角交互道具；",
+        f"- 体型: `{wd / 'body_params.json'}` → `bk.create_blockman(..., silhouette='volumetric_v12', hand_style='ball', use_arm_ik=True, **p['create_blockman_kwargs'])`（身高/胖瘦/衣着/袖长/发型头饰 short|bob|ponytail|bun|hat|helmet 自动映射，仍是纯角色色+纯白眼片）",
+        "- 走路/站立/转身（GVHMR track）：`mr.apply_pinned_walk_from_mocap_track(arm, track, f_lo, f_hi, fps=fps, mocap_doc=mocap, shot_f0=<本镜首帧>)`（必须传 mocap_doc：GVHMR 世界自动换算到本镜相机/场景世界；腿长比例重定向 + 足底接触钉地 + 脚跟抬起滚动 + 末位保险降髋 ≤4cm）→ 0 太空步、0 蹲着走；返回的 `retarget_stats/reach_stats` 必须写进日志核对（`max_drop_capped_frames == 0`）。",
+        "- 多人交错/人车并行：`path_solver_v12.solve_multi_actor_paths_qp(...)`（人-人/人-车 ≥0.48m 硬约束、C² 平滑、一次出解，禁止逐帧硬推）；出画/遮挡段：`path_solver_v12.fill_track_gaps_spline(..., cam_proj=projection_matrices_from_camera_track(cam_doc))`（C¹ 弧线，画外不探头）。",
+        "- 库里没有的稀有核心道具（雕塑/异形武器/古董花瓶/动物/特种机械）才用 `ai_prop_gen_v12.py` 生成 + `previs_props.import_ai_prop(...)`（800–1500 面、强制色卡材质）；人偶/墙体/常规桌椅严禁用 AI 生成。",
+    ]
+    for w in warns:
+        lines.append(f"- ⚠️ 预处理警告: {w}")
+    return "\n".join(lines) + "\n"
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -109,6 +190,7 @@ def build_agent_prompt(
     delivery_dir: Path,
     ctx: dict,
     repair: bool,
+    v125: dict | None = None,
 ) -> str:
     repair_flag = " --repair" if repair else ""
     spec = ctx["video_spec"]
@@ -167,29 +249,30 @@ def build_agent_prompt(
         if ctx.get("forensic_auto_sheets"):
             cv_line += f"- 【V5.0 自动长镜/暗景高密 CLAHE 条带】: `{ctx['forensic_auto_sheets']}`（动工前必逐张 `read_file` 核准前后景顺序与全部急停/拐弯/击打节拍！）\n"
     return (
-        f"请立即读取并严格遵循以下 V11.0 生产与防降智 Skill 完成高速高质量三维白模构建、严苛审核与 V1.1 封包：\n"
-        f"  - `$HOME/.gemini/config/skills/blender-white-model-delivery/SKILL.md`（V11.0 球手人偶 + 彩色精细3D场景 + 2D反投影硬对位 + 零抽搐零跳变 + 16大根因铁律）\n"
-        f"  - `$HOME/.gemini/config/skills/blender-previs-craft/SKILL.md`（彩色三层建筑/有机地形/真弯曲 VFX/反跑步机运镜）\n"
+        f"请立即读取并严格遵循以下 V12.0 黄金技术栈生产与防降智 Skill 完成高速高质量三维白模构建、严苛审核与 V1.1 封包：\n"
+        f"  - `$HOME/.gemini/config/skills/blender-white-model-delivery/SKILL.md`（V12.0 曲面球手人偶 `volumetric_v12` + BoT-SORT/96D Re-ID + GVHMR/RTMW3D-X 双模融合 + MoGe-2 度量焦段地平面 + 彩色精细3D场景 + 零抽搐零跳变 + 18大根因铁律）\n"
+        f"  - `$HOME/.gemini/config/skills/blender-previs-craft/SKILL.md`（V12 多部件载具/家具/手持道具库 `previs_props.py` + 彩色三层建筑/有机地形/真弯曲 VFX/反跑步机运镜）\n"
         f"  - `$HOME/.gemini/config/skills/agy-anti-downgrade/SKILL.md` 与 `verification-before-completion/SKILL.md`（严禁未经实测与目视验片宣称完成，2次微调无效即根因重构！）\n"
-        f"【0-Token 预处理 + V11.0 四组别自动分级已就绪！】\n"
+        f"【0-Token 预处理 + V12.0 四组别自动分级已就绪！】\n"
         f"- 自动判定难度组别: **`{tier_name}` ({tier_zh})** | 依据: `{tier_prof.get('reasons', [])}`\n"
         f"- 永久基础包名 `{{id}}`: `{shot_id}`（严禁使用 `clip_` 占位，必须为英文片名-序号）\n"
         f"- 已就绪原视频: `{staging_dir / 'target' / 'original.mp4'}` (`{spec['width']}x{spec['height']}`, `{spec['frames']}` 帧, `{spec['fps']}/{spec['fps_base']}` fps)\n"
-        f"- 渲染管线: `bk.setup_soft_ao_scene(..., samples=8)`（V11.1 EEVEE 8采样极速柔光 AO 色卡标定，比12采样快~30%且画质一致，宽银幕自动精准还原上下黑边，主工程与白模强制 `>=1080p`！）\n"
-        f"- **彩色精细 3D 场景 1 行预设库（省 40% Token 与时间！）**：优先调用 `import previs_sets as ps; ps.build_preset_set('<预设名>', zone_tag='S1')` 一键建齐彩色多层次 3D 背景，再按原片微调前景道具！内置 8 套预设：`chinese_tea_bedroom`、`colonial_banquet_courtyard`、`colonial_hotel_corridor`、`retro_hk_office`、`modern_living_room`、`coastal_highway`、`night_city_road`、`shopping_mall_atrium`。\n"
+        f"- 渲染管线: `bk.setup_soft_ao_scene(..., samples=8)`（EEVEE 8采样极速柔光 AO 色卡标定，宽银幕自动精准还原上下黑边，主工程与白模强制 `>=1080p`！）\n"
+        f"- **彩色精细 3D 场景与道具 1 行预设库（省 40% Token！）**：场景优先 `import previs_sets as ps; ps.build_preset_set('<预设名>', zone_tag='S1')`（8 套：`chinese_tea_bedroom`、`colonial_banquet_courtyard`、`colonial_hotel_corridor`、`retro_hk_office`、`modern_living_room`、`coastal_highway`、`night_city_road`、`shopping_mall_atrium`）；**载具/家具/手持物/树木严禁裸方盒**，一律调用 `previs_props.py` V12 套件（`add_motorcycle_prop`/`add_car_prop`/`add_chair_prop`/`add_table_prop`/`add_handheld_cup_prop`/`add_smartphone_prop`/`add_handheld_footwear_prop`/`add_handheld_bag_prop`/`add_layered_tree_prop`）。\n"
         f"- 自动检测到的切镜起始帧(1-based): `{cuts}`\n"
         f"- 带 `(u,v)` 坐标辅助线的 12 帧参考拼图: `{scratch_dir / 'ref_grid_12f.png'}`\n"
         f"{bright_line}"
         f"{cv_line}"
+        f"{build_v125_prompt_block(v125)}"
         f"- 已初始化好的主工程路径: `{staging_dir / 'model_3d' / f'{shot_id}.blend'}`\n"
         f"- 独立暂存目录 `<staging_dir>`: `{staging_dir}`\n"
         f"- 最终三件套目录 `<delivery_dir>`: `{delivery_dir}`\n\n"
         f"{tier_playbook}\n\n"
-        f"V11.0 硬性红线与交付命令（全组别统一底线）：\n"
-        f"1. **默认平滑哑光球手人偶**：`create_blockman(..., silhouette='volumetric_v6', with_hands=True, hand_style='ball', use_arm_ik=True)`（26 骨骼胶囊人偶 + 衣服体块 + 头发胶囊头 + 球手），胸贴眼片纯白、身前道具明黄、全员五色、**彩色精细 3D 背景（严禁黑白灰盒！）**、0 空集合。\n"
-        f"2. **真动捕零抽搐零跳变**：优先跑 `mocap_extract.py --device cuda` + `fit_shot_camera_and_heroes_v7()`；固定/缓推镜严禁注入原始光流抖动（`camera_sign_flips == 0`）；卧姿必须水平贴实床面+脊柱反弓严禁侧歪木板；手持道具用单条 C² 连续轨迹反推球手腕位（0 跳变，严禁对持物臂盲跑 `auto_resolve_arm_clips`）；双人挽臂用 V6 高位交叉臂钩。\n"
+        f"V12.0 硬性红线与交付命令（全组别统一底线）：\n"
+        f"1. **默认 V12 曲面哑光球手人偶**：`create_blockman(..., silhouette='volumetric_v12', with_hands=True, hand_style='ball', use_arm_ik=True)`（26 骨骼流畅腰胸收腰 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 球手），胸贴眼片纯白、身前道具明黄、全员五色、**彩色精细 3D 背景（严禁黑白灰盒！）**、0 空集合。\n"
+        f"2. **V12 黄金动捕 + 零抽搐零跳变**：直接复用上方 V12.5 预处理产出的 `mocap_raw.json`（仅当预处理动捕失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`，商用任务改传 `--mocap-backend rtmw3d`），用 `load_scene_camera_prior()` 读取 MoGe-2 真实焦段/地平面先验、`extract_gvhmr_track_priors()` 读取世界坐标防滑步先验，并保留 V11.7d `retarget_true_3d_mocap_arms()` 底边手腕迟滞门控；固定/缓推镜严禁注入原始光流抖动（`camera_sign_flips == 0`）；卧姿必须水平贴实床面+脊柱反弓；手持道具用单条 C² 连续轨迹反推球手腕位；双人挽臂用高位交叉臂钩。\n"
         f"3. 先 `fast_preview.py --source {staging_dir / 'target' / 'original.mp4'} --blend {staging_dir / 'model_3d' / f'{shot_id}.blend'} --out-dir {scratch_dir / 'fast_preview'} --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 40{prev_cu_flag}` 极速核验并清零问题。\n"
-        f"4. 全帧硬门禁：`audit_alignment_2d.py --step 1 --strict` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...] --json-out {scratch_dir / 'audit_report.json'}` 输出 `AUDIT_REDLINES_OK`。\n"
+        f"4. 全帧零盲区硬门禁：`audit_alignment_2d.py --step 1 --strict` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...] --json-out {scratch_dir / 'audit_report.json'}`（已涵盖动态 `hide_render` 父级载具/滑轮穿模、道具陷地与 11 项必需肢体完整性校验）输出 `AUDIT_REDLINES_OK`。\n"
         f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！\n"
         f"6. **严禁死循环刷补丁（硬熔断纪律）**：同一穿模/对齐/动作问题最多局部微调 `2` 次；第 2 次仍未消除必须立刻停手微调，改用根因重构（如拉开站距 3–4cm、切换 `previs_sets` 场景或简化接触姿态），单轮内严禁反复全量 1080p 重渲超过 1 次！"
     )
@@ -398,13 +481,21 @@ def process_one_shot(
             else:
                 local_src = scratch_dir / f"input{source_video.suffix.lower()}"
             ctx = json.loads((scratch_dir / "shot_context.json").read_text(encoding="utf-8"))
+            v125 = None
+            if not task.get("skip_v125_prepass"):
+                v125 = run_v125_prepass(
+                    shot_id, skill_dir, local_src, scratch_dir / "v125",
+                    ctx.get("detected_cut_start_frames") or [1],
+                    str(task.get("license_mode") or "noncommercial"), worker_env,
+                    shot_ws / "v125_prepass.log",
+                )
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
             tier_timeout_sec = {"G1": 720, "G2": 720, "G3": 900, "G4": 1200}.get(tier_code, 900)
             critic_min_score = 80 if tier_code in ("G1", "G2") else 85
 
-            prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair)
+            prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125)
             if repair_feedback:
                 prompt += (
                     f"\n\n【定向返工指令（第 {rework_used}/{max_rework_rounds} 轮，硬上限 {max_rework_rounds} 轮后熔断隔离！）】\n"

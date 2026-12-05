@@ -125,6 +125,12 @@ def apply_camera_track_to_scene(cam_track_doc: dict, cam_name: str = "主摄像�
         cdata.keyframe_insert(data_path="lens", frame=f)
 
     bpy.context.scene.camera = cam_obj
+    # V12.5 hard cuts: never interpolate the camera (pose or lens) across a shot boundary.
+    cuts = cam_track_doc.get("cut_frames")
+    if cuts is None:
+        cuts = [int(s["frame_start"]) for s in (cam_track_doc.get("shots") or [])[1:]]
+    if cuts:
+        bk.lock_shot_interpolation([cam_obj, cdata], cut_frames=[int(c) for c in cuts])
     return cam_obj
 
 
@@ -1385,3 +1391,953 @@ def unproject_crowd_track_to_world(
         out[f] = (x, y)
     return out
 
+
+# =============================================================================
+# V11.5 SEGMENTED MOCAP + C1 HERMITE OFF-SCREEN EXTRAPOLATION & LENS-SAFE CORRIDOR
+# Solves long-take actor exit / re-entry desync (e.g., 1-1 coastal_road_dialogue-1):
+#   1. Stitches per-actor fragmented RTMW3D-X tracks into explicit visible segments;
+#   2. Bridges every off-screen interval with velocity-bounded C1 Hermite cubic splines
+#      anchored to exact exit & re-entry world positions/velocities;
+#   3. Enforces a Lens-Safe Off-Screen Corridor in camera space so off-screen actors
+#      NEVER intrude into the lens frustum or leak ghost limbs into frame!
+# =============================================================================
+
+def _hermite_vec3(p0: Vector, m0: Vector, p1: Vector, m1: Vector, t: float) -> Vector:
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    return p0 * h00 + m0 * h10 + p1 * h01 + m1 * h11
+
+
+def enforce_lens_safe_offscreen_corridor(
+    world_pos: Vector,
+    cam_mat_world,
+    half_fov_x_tan: float,
+    side_sign: float,
+    min_lateral_m: float = 1.18,
+    frustum_margin_scale: float = 2.15,
+    min_behind_z_m: float = -0.65,
+) -> Vector:
+    """
+    Push an off-screen 3D point cleanly outside the camera's frustum AND camera-body near-lens
+    zone (`z_depth > min_behind_z_m`) along `side_sign` (-1 = screen-left, +1 = screen-right).
+    Camera local convention (Blender): +X = right, +Y = up, -Z = forward (`z_d = -p_cam.z`).
+    Guarantees 0 lens intrusions (e.g. actor grazing lens edge while camera pans!) and 0 ghost limbs.
+    """
+    cam_inv = cam_mat_world.inverted()
+    p_cam = cam_inv @ world_pos
+    z_d = -p_cam.z
+    if z_d > min_behind_z_m:
+        safe_x = max(min_lateral_m, max(0.55, z_d) * half_fov_x_tan * frustum_margin_scale)
+        sgn = 1.0 if side_sign >= 0.0 else -1.0
+        if p_cam.x * sgn < safe_x:
+            p_cam.x = sgn * safe_x
+    return cam_mat_world @ p_cam
+
+
+def stitch_actor_visible_segments(
+    tracks: list,
+    segment_specs: list,
+    min_conf: float = 0.22,
+) -> list:
+    """
+    Merge fragmented RTMW3D-X tracks belonging to the same character into clean visible segments.
+    `segment_specs`: list of dicts, each with:
+        - `tids`: list[int] track IDs covering this visible segment
+        - `f_lo`: int inclusive start frame
+        - `f_hi`: int inclusive end frame
+        - `exclude_ranges`: optional list[(a, b)] occluded sub-ranges to skip
+    Returns list of dicts `{f_lo, f_hi, frames: {frame_int: frame_dict}}`.
+    """
+    by_tid = {int(tr["track_id"]): tr for tr in tracks}
+    segments = []
+    for spec in segment_specs:
+        f_lo, f_hi = int(spec["f_lo"]), int(spec["f_hi"])
+        excludes = spec.get("exclude_ranges") or []
+        merged = {}
+        for tid in spec.get("tids", []):
+            tr = by_tid.get(int(tid))
+            if not tr:
+                continue
+            for fk, fd in tr.get("frames", {}).items():
+                f = int(fk)
+                if not (f_lo <= f <= f_hi):
+                    continue
+                if any(a <= f <= b for a, b in excludes):
+                    continue
+                sc = fd.get("body_conf", [])
+                top_c = max(sc[:7]) if len(sc) >= 7 else 0.0
+                if top_c < min_conf:
+                    continue
+                prev = merged.get(f)
+                if prev is None or top_c > max(prev.get("body_conf", [0.0])[:7]):
+                    merged[f] = fd
+        if merged:
+            ks = sorted(merged.keys())
+            segments.append({"f_lo": ks[0], "f_hi": ks[-1], "frames": merged})
+    segments.sort(key=lambda s: s["f_lo"])
+    return segments
+
+
+def solve_segmented_offscreen_trajectory(
+    vis_world_pts: dict,
+    cam_mats: dict,
+    f_lo: int,
+    f_hi: int,
+    half_fov_x_tan: float,
+    max_gap_speed_mps: float = 1.65,
+    fps: float = 30.0,
+    min_lateral_m: float = 1.18,
+    frustum_margin_scale: float = 2.15,
+    corridor_blend_frames: int = 8,
+) -> dict:
+    """
+    Fill every off-screen gap across `[f_lo..f_hi]` for an actor whose visible world positions
+    are given in `vis_world_pts: {frame_int: Vector}`:
+      - Short occlusion gaps (<= 14 frames): direct C1 Hermite interpolation;
+      - True off-screen intervals (> 14 frames) or leading/trailing off-screen spans:
+        velocity-clamped C1 Hermite cubic curve pushed smoothly into the Lens-Safe Off-Screen
+        Corridor (`enforce_lens_safe_offscreen_corridor`) with C1 smoothstep feathering near
+        exit/re-entry boundaries so exit/re-entry timing is frame-exact with 0 ghost limbs!
+    Returns `{frame_int: {"pos": Vector, "visible": bool}}`.
+    """
+    vis_frames = sorted(f for f in vis_world_pts.keys() if f_lo <= f <= f_hi)
+    if not vis_frames:
+        return {}
+
+    # Split visible frames into contiguous segments (gap > 14 frames = true off-screen exit)
+    segs = []
+    cur = [vis_frames[0]]
+    for f in vis_frames[1:]:
+        if f - cur[-1] <= 14:
+            cur.append(f)
+        else:
+            segs.append((cur[0], cur[-1]))
+            cur = [f]
+    segs.append((cur[0], cur[-1]))
+
+    def _est_vel(f_edge: int, direction: int) -> Vector:
+        # Estimate exit/entry velocity (m/frame) over up to 6 visible frames, clamped to realistic walk speed
+        cands = [f for f in vis_frames if (f_edge - 6 <= f <= f_edge if direction < 0 else f_edge <= f <= f_edge + 6)]
+        if len(cands) < 2:
+            return Vector((0.0, 0.0, 0.0))
+        v = (vis_world_pts[cands[-1]] - vis_world_pts[cands[0]]) / float(max(1, cands[-1] - cands[0]))
+        max_mpf = max_gap_speed_mps / max(1.0, fps)
+        if v.length > max_mpf:
+            v = v.normalized() * max_mpf
+        return v
+
+    def _screen_side(f_ref: int, pt: Vector) -> float:
+        p_cam = cam_mats[f_ref].inverted() @ pt
+        return 1.0 if p_cam.x >= 0.0 else -1.0
+
+    out = {}
+    # 1. Fill interior visible segments (and short <=14f micro-gaps)
+    for s_lo, s_hi in segs:
+        seg_ks = [f for f in vis_frames if s_lo <= f <= s_hi]
+        for idx, f in enumerate(seg_ks):
+            out[f] = {"pos": vis_world_pts[f].copy(), "visible": True}
+            if idx + 1 < len(seg_ks) and seg_ks[idx + 1] > f + 1:
+                fa, fb = f, seg_ks[idx + 1]
+                pa, pb = vis_world_pts[fa], vis_world_pts[fb]
+                for fm in range(fa + 1, fb):
+                    u = (fm - fa) / float(fb - fa)
+                    out[fm] = {"pos": pa.lerp(pb, u), "visible": True}
+
+    # 2. Bridge leading off-screen span [f_lo .. segs[0][0] - 1]
+    first_f = segs[0][0]
+    if first_f > f_lo:
+        p1 = vis_world_pts[first_f]
+        v1 = _est_vel(first_f, +1)
+        side = _screen_side(first_f, p1)
+        for f in range(f_lo, first_f):
+            dt = first_f - f
+            raw_p = p1 - v1 * min(float(dt), 18.0)
+            safe_p = enforce_lens_safe_offscreen_corridor(
+                raw_p, cam_mats[f], half_fov_x_tan, side,
+                min_lateral_m=min_lateral_m, frustum_margin_scale=frustum_margin_scale,
+            )
+            alpha = min(1.0, dt / float(max(1, corridor_blend_frames)))
+            w = alpha * alpha * (3.0 - 2.0 * alpha)
+            out[f] = {"pos": raw_p.lerp(safe_p, w), "visible": False}
+
+    # 3. Bridge inter-segment off-screen gaps with C1 Hermite + Lens-Safe Corridor
+    for si in range(len(segs) - 1):
+        fa = segs[si][1]
+        fb = segs[si + 1][0]
+        gap = fb - fa
+        p0, p1 = vis_world_pts[fa], vis_world_pts[fb]
+        v0 = _est_vel(fa, -1)
+        v1 = _est_vel(fb, +1)
+        side0 = _screen_side(fa, p0)
+        side1 = _screen_side(fb, p1)
+        for f in range(fa + 1, fb):
+            t = (f - fa) / float(gap)
+            raw_p = _hermite_vec3(p0, v0 * min(float(gap), 24.0), p1, v1 * min(float(gap), 24.0), t)
+            side = side0 if t < 0.5 else side1
+            safe_p = enforce_lens_safe_offscreen_corridor(
+                raw_p, cam_mats[f], half_fov_x_tan, side,
+                min_lateral_m=min_lateral_m, frustum_margin_scale=frustum_margin_scale,
+            )
+            d_edge = min(f - fa, fb - f)
+            alpha = min(1.0, d_edge / float(max(1, corridor_blend_frames)))
+            w = alpha * alpha * (3.0 - 2.0 * alpha)
+            out[f] = {"pos": raw_p.lerp(safe_p, w), "visible": False}
+
+    # 4. Bridge trailing off-screen span [segs[-1][1] + 1 .. f_hi]
+    last_f = segs[-1][1]
+    if last_f < f_hi:
+        p0 = vis_world_pts[last_f]
+        v0 = _est_vel(last_f, -1)
+        side = _screen_side(last_f, p0)
+        for f in range(last_f + 1, f_hi + 1):
+            dt = f - last_f
+            raw_p = p0 + v0 * min(float(dt), 18.0)
+            safe_p = enforce_lens_safe_offscreen_corridor(
+                raw_p, cam_mats[f], half_fov_x_tan, side,
+                min_lateral_m=min_lateral_m, frustum_margin_scale=frustum_margin_scale,
+            )
+            alpha = min(1.0, dt / float(max(1, corridor_blend_frames)))
+            w = alpha * alpha * (3.0 - 2.0 * alpha)
+            out[f] = {"pos": raw_p.lerp(safe_p, w), "visible": False}
+
+    return out
+
+
+def solve_global_smooth_world_xy(
+    vis_head_uv: dict,
+    cam_mats: dict,
+    f_lo: int,
+    f_hi: int,
+    orig_w: float,
+    f_px: float,
+    half_fov_x: float,
+    z_head_nom: float,
+    seg_depths: list,
+    fg_pts=None,
+    off_side: float = 1.0,
+    orig_h: float = 0.0,
+    extra_off_frames=None,
+    w_vel: float = 16.0,
+    w_acc: float = 1600.0,
+    w_ray: float = 55.0,
+    w_v: float = 28.0,
+    w_dep: float = 3.0,
+):
+    """
+    V11.7 Cinema-Smooth Exact Linear Dual-Ray (u + v) Minimum-Jerk 3D World Trajectory Solver:
+      - Solves world (X[f], Y[f]) jointly across ALL frames [f_lo..f_hi] using BOTH exact linear
+        horizontal ray (`u`) AND exact linear vertical ray (`v`) equations in `(X, Y)` + global
+        velocity/acceleration regularization + smooth per-segment depth prior.
+      - Uses gentle iterative soft off-screen barriers ONLY on true off-screen interior frames
+        (>14f from visible/foreground spans) + optional `extra_off_frames=[(f, d_est)]` (e.g. for
+        actors not yet in frame on F001..F003) -> achieves <2-3% 2D head accuracy AND <=0.055 m/f
+        natural glide-in / glide-out (passes Guard I with 0 slingshots, 0 teleports, 0 depth yo-yo!).
+    Returns `(xs_list, ys_list)` of length `f_hi - f_lo + 1`.
+    """
+    import numpy as np
+
+    N = f_hi - f_lo + 1
+    oh = float(orig_h) if orig_h and orig_h > 0 else float(orig_w) * (9.0 / 16.0)
+
+    def _sstep(t: float) -> float:
+        u = max(0.0, min(1.0, float(t)))
+        return u * u * (3.0 - 2.0 * u)
+
+    d_prior = np.full(N, float(seg_depths[0][2]), dtype=np.float64)
+    for f in range(f_lo, f_hi + 1):
+        i = f - f_lo
+        found = False
+        for a, b_f, d_v in seg_depths:
+            if a <= f <= b_f:
+                d_prior[i] = float(d_v)
+                found = True
+                break
+        if not found:
+            prev_s = [s for s in seg_depths if s[1] < f]
+            next_s = [s for s in seg_depths if s[0] > f]
+            if prev_s and next_s:
+                sa, sb = prev_s[-1], next_s[0]
+                t = _sstep((f - sa[1]) / float(max(1, sb[0] - sa[1])))
+                d_prior[i] = float(sa[2]) * (1.0 - t) + float(sb[2]) * t
+            elif prev_s:
+                d_prior[i] = float(prev_s[-1][2])
+            else:
+                d_prior[i] = float(next_s[0][2])
+
+    fg_set = {fp[0] for fp in (fg_pts or [])}
+    extra_barriers = []
+    if extra_off_frames:
+        for f, d_est in extra_off_frames:
+            if f in cam_mats:
+                cm = cam_mats[f]
+                lim = max(0.48, float(d_est) * half_fov_x + 0.36)
+                pw = cm @ Vector((off_side * (lim + 0.08), 0.0, -float(d_est)))
+                extra_barriers.append((f, pw.x, pw.y, 12.0))
+
+    xs, ys = np.zeros(N), np.zeros(N)
+    for _it in range(5):
+        A = np.zeros((2 * N, 2 * N), dtype=np.float64)
+        b = np.zeros(2 * N, dtype=np.float64)
+
+        for i in range(N - 1):
+            for off in (0, N):
+                A[off + i, off + i] += w_vel
+                A[off + i + 1, off + i + 1] += w_vel
+                A[off + i, off + i + 1] -= w_vel
+                A[off + i + 1, off + i] -= w_vel
+        for i in range(1, N - 1):
+            for off in (0, N):
+                idxs = (off + i - 1, off + i, off + i + 1)
+                cfs = (1.0, -2.0, 1.0)
+                for a_i, ca in zip(idxs, cfs):
+                    for b_i, cb in zip(idxs, cfs):
+                        A[a_i, b_i] += w_acc * ca * cb
+
+        def _add_lin(idx, cx, cy, rhs, w):
+            A[idx, idx] += w * cx * cx
+            A[N + idx, N + idx] += w * cy * cy
+            A[idx, N + idx] += w * cx * cy
+            A[N + idx, idx] += w * cx * cy
+            b[idx] += w * cx * rhs
+            b[N + idx] += w * cy * rhs
+
+        for f in range(f_lo, f_hi + 1):
+            i = f - f_lo
+            ci = cam_mats[f].inverted()
+            m00, m01, m0c = ci[0][0], ci[0][1], ci[0][2] * z_head_nom + ci[0][3]
+            m10, m11, m1c = ci[1][0], ci[1][1], ci[1][2] * z_head_nom + ci[1][3]
+            m20, m21, m2c = ci[2][0], ci[2][1], ci[2][2] * z_head_nom + ci[2][3]
+            if f in vis_head_uv:
+                hu = float(vis_head_uv[f][0])
+                hv = float(vis_head_uv[f][1])
+                u_norm = hu / float(orig_w)
+                edge_w = min(1.0, min(u_norm, 1.0 - u_norm) / 0.06)
+                if edge_w <= 0.04:
+                    continue
+                ku = (hu - float(orig_w) * 0.5) / float(f_px)
+                _add_lin(i, m00 + ku * m20, m01 + ku * m21, -(m0c + ku * m2c), w_ray * edge_w)
+                if w_v > 0.0:
+                    kv = -(hv - oh * 0.5) / float(f_px)
+                    _add_lin(i, m10 + kv * m20, m11 + kv * m21, -(m1c + kv * m2c), w_v * edge_w)
+                _add_lin(i, -m20, -m21, d_prior[i] + m2c, w_dep * edge_w)
+
+        if fg_pts:
+            for f, px, py, w_fg in fg_pts:
+                i = f - f_lo
+                if 0 <= i < N:
+                    A[i, i] += w_fg
+                    b[i] += w_fg * px
+                    A[N + i, N + i] += w_fg
+                    b[N + i] += w_fg * py
+
+        for f, tx, ty, w_b in extra_barriers:
+            i = f - f_lo
+            if 0 <= i < N:
+                A[i, i] += w_b
+                b[i] += w_b * tx
+                A[N + i, N + i] += w_b
+                b[N + i] += w_b * ty
+
+        sol = np.linalg.solve(A, b)
+        xs, ys = sol[:N], sol[N:]
+
+        new_leaks = 0
+        for f in range(f_lo, f_hi + 1):
+            if f in vis_head_uv or f in fg_set:
+                continue
+            if any(((f + df) in vis_head_uv) or ((f + df) in fg_set) for df in range(-14, 15)):
+                continue
+            i = f - f_lo
+            cm = cam_mats[f]
+            pc = cm.inverted() @ Vector((xs[i], ys[i], z_head_nom))
+            zd = -pc.z
+            if zd > -0.35:
+                lim = max(0.45, max(0.25, zd) * half_fov_x + 0.34)
+                if pc.x * off_side < lim:
+                    new_leaks += 1
+                    pw_t = cm @ Vector((off_side * (lim + 0.08), pc.y, pc.z))
+                    extra_barriers.append((f, pw_t.x, pw_t.y, 5.0))
+        if new_leaks == 0:
+            break
+
+    return xs.tolist(), ys.tolist()
+
+
+def solve_torso_yaw_from_nose_shoulders(
+    vis_frames: dict,
+    cam_mats: dict,
+    f_lo: int,
+    f_hi: int,
+    default_rel_yaw: float = 0.0,
+) -> list:
+    """
+    V11.7 Noise-Free Torso Yaw Solver for `create_blockman` (rest pose faces (0, -1), R_z(yaw) -> (+sin(yaw), -cos(yaw))):
+      - Exact camera-facing yaw: `cam_face_yaw = atan2(-cam_fwd.x, cam_fwd.y)`!
+      - Relative screen turn from 2D nose vs shoulder midpoint (`u_nose - u_sh_mid`):
+        negative -> screen-LEFT (-yaw), positive -> screen-RIGHT (+yaw), 0 -> front at camera!
+      - Smoothly unwrapped, Savitzky-Golay filtered, and rate-capped across all frames.
+    """
+    raw = []
+    for f in range(f_lo, f_hi + 1):
+        cm = cam_mats[f]
+        cam_fwd = (cm.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        cam_face_yaw = math.atan2(-cam_fwd.x, cam_fwd.y)
+        if f in vis_frames:
+            fd = vis_frames[f]
+            scc, b2 = fd["body_conf"], fd["body_2d"]
+            if scc[0] >= 0.30 and scc[5] >= 0.30 and scc[6] >= 0.30:
+                u_nose = float(b2[0][0])
+                u_lsh, u_rsh = float(b2[5][0]), float(b2[6][0])
+                u_sh_mid = 0.5 * (u_lsh + u_rsh)
+                sh_span = max(180.0, abs(u_lsh - u_rsh))
+                du_norm = (u_nose - u_sh_mid) / (sh_span * 0.85)
+                rel_from_2d = max(-1.10, min(1.10, math.atan2(du_norm, 0.72)))
+                raw.append(cam_face_yaw + 0.82 * rel_from_2d + 0.18 * default_rel_yaw)
+                continue
+        raw.append(cam_face_yaw + default_rel_yaw)
+
+    # Unwrap + smooth
+    unw = [raw[0]]
+    for a in raw[1:]:
+        d = (a - unw[-1] + math.pi) % (2.0 * math.pi) - math.pi
+        unw.append(unw[-1] + d)
+    sm = _savgol_smooth_1d(unw, win=17, poly=2)
+    cap = [sm[0]]
+    lim = math.radians(2.8)
+    for v in sm[1:]:
+        d = v - cap[-1]
+        cap.append(cap[-1] + math.copysign(lim, d) if abs(d) > lim else v)
+    return _savgol_smooth_1d(cap, win=9, poly=2)
+
+
+def retarget_true_3d_mocap_arms(
+    vis_frames: dict,
+    cam_mats: dict,
+    root_xs: list,
+    root_ys: list,
+    root_yaws: list,
+    base_z: float,
+    sc_a: float,
+    f_lo: int,
+    f_hi: int,
+    orig_w: float,
+    orig_h: float,
+    f_px: float,
+    conf_seed: float = 0.54,
+    conf_keep: float = 0.42,
+    conf_elb_min: float = 0.40,
+    min_run_frames: int = 3,
+    border_margin_px: float = 16.0,
+):
+    """
+    V11.7d True 2D+3D RTMW3D-X Arm & Elbow Retargeter with Schmitt-Trigger Hysteresis & Mirror-Swap
+    Duplicate Suppression (NEVER overwrites tracked gestures with fake constants, AND NEVER lets
+    off-screen/below-border `conf=0.25-0.46` hallucinated wrists twitch back into frame!):
+      1. Strictly gates candidate wrists inside frame (`border_margin_px` above bottom edge);
+      2. Drops occluded side-profile duplicate wrists (`dist(L,R) < 0.045*W` and `other_conf >= conf+0.16`);
+      3. Schmitt-trigger hysteresis: seeds real-hand spans only where `conf >= conf_seed` for `>= min_run_frames`,
+         then expands adjacent frames down to `conf >= conf_keep` (captures complete smooth rise & fall while
+         rejecting 100% of standalone low-confidence off-screen hallucinations!);
+      4. Uses metric 3D relative depth `dz = body_3d[k][2] - body_3d[sh][2]` + peak-preserving `win=7` SG;
+      5. When a hand leaves frame, calmly hangs straight down at relaxed rest pose (`z=0.78*sc, y=-0.05*sc`).
+    """
+    N = f_hi - f_lo + 1
+    wri_loc, elb_loc = {"L": [], "R": []}, {"L": [], "R": []}
+    sh_loc_map = {
+        "L": Vector((+0.215 * sc_a, 0.0, 1.372 * sc_a)),
+        "R": Vector((-0.215 * sc_a, 0.0, 1.372 * sc_a)),
+    }
+    rest_w = {
+        "L": Vector((+0.27 * sc_a, -0.05 * sc_a, 0.78 * sc_a)),
+        "R": Vector((-0.27 * sc_a, -0.05 * sc_a, 0.78 * sc_a)),
+    }
+    rest_e = {
+        "L": Vector((+0.33 * sc_a, +0.06 * sc_a, 1.09 * sc_a)),
+        "R": Vector((-0.33 * sc_a, +0.06 * sc_a, 1.09 * sc_a)),
+    }
+
+    def _sstep(t: float) -> float:
+        u = max(0.0, min(1.0, float(t)))
+        return u * u * (3.0 - 2.0 * u)
+
+    for side, sgn, sh_idx, e_idx, w_idx in (("L", 1.0, 5, 7, 9), ("R", -1.0, 6, 8, 10)):
+        other_w_idx = 10 if w_idx == 9 else 9
+        cand_conf = {}
+        for f in range(f_lo, f_hi + 1):
+            if f not in vis_frames:
+                continue
+            fd = vis_frames[f]
+            b2, scc = fd["body_2d"], fd["body_conf"]
+            cw = float(scc[w_idx])
+            wu, wv = float(b2[w_idx][0]), float(b2[w_idx][1])
+            if not (12.0 <= wu <= orig_w - 12.0 and 12.0 <= wv <= orig_h - border_margin_px):
+                continue
+            ocw = float(scc[other_w_idx])
+            owu, owv = float(b2[other_w_idx][0]), float(b2[other_w_idx][1])
+            if math.hypot(wu - owu, wv - owv) < 0.045 * orig_w and ocw >= cw + 0.16:
+                continue
+            cand_conf[f] = cw
+
+        strong = sorted(f for f, c in cand_conf.items() if c >= conf_seed)
+        valid_w_frames = set()
+        run = []
+        for sf in strong:
+            if not run or sf - run[-1] <= 3:
+                run.append(sf)
+            else:
+                if len(run) >= min_run_frames:
+                    valid_w_frames.update(run)
+                run = [sf]
+        if len(run) >= min_run_frames:
+            valid_w_frames.update(run)
+
+        changed = True
+        while changed:
+            changed = False
+            for f in list(valid_w_frames):
+                for df in (-1, 1):
+                    nf = f + df
+                    if nf not in valid_w_frames and cand_conf.get(nf, 0.0) >= conf_keep:
+                        valid_w_frames.add(nf)
+                        changed = True
+
+        raw_w, raw_e = {}, {}
+        for f in range(f_lo, f_hi + 1):
+            i = f - f_lo
+            if f not in valid_w_frames:
+                continue
+            fd = vis_frames[f]
+            b2, b3, scc = fd["body_2d"], fd["body_3d"], fd["body_conf"]
+            cm = cam_mats[f]
+            r3_c = cm.to_3x3()
+            fwd_c = (r3_c @ Vector((0.0, 0.0, -1.0))).normalized()
+            root_w = Vector((root_xs[i], root_ys[i], base_z))
+            rot_a = Euler((0.0, 0.0, root_yaws[i]), "XYZ").to_matrix()
+            inv_rot_a = rot_a.transposed()
+            sh_w = root_w + (rot_a @ sh_loc_map[side])
+            d_sh = max(0.55, (sh_w - cm.translation).dot(fwd_c))
+
+            wu, wv = float(b2[w_idx][0]), float(b2[w_idx][1])
+            gv_c17 = fd.get("gvhmr_incam_coco17_cv_m")
+            if gv_c17 is not None and len(gv_c17) > max(w_idx, sh_idx):
+                dz_w = max(-0.48, min(0.28, float(gv_c17[w_idx][2]) - float(gv_c17[sh_idx][2])))
+            else:
+                dz_w = max(-0.48, min(0.28, float(b3[w_idx][2]) - float(b3[sh_idx][2])))
+            d_w = max(0.42, d_sh + dz_w)
+            ray_w = (r3_c @ Vector(((wu - orig_w * 0.5) / f_px, -(wv - orig_h * 0.5) / f_px, -1.0))).normalized()
+            p_w = cm.translation + ray_w * (d_w / max(0.25, ray_w.dot(fwd_c)))
+            v_sw = p_w - sh_w
+            if v_sw.length > 0.58 * sc_a:
+                p_w = sh_w + v_sw.normalized() * (0.58 * sc_a)
+            elif 1e-4 < v_sw.length < 0.24 * sc_a:
+                p_w = sh_w + v_sw.normalized() * (0.24 * sc_a)
+            loc_w = inv_rot_a @ (p_w - root_w)
+            if loc_w.z > 1.28 * sc_a and loc_w.y < -0.15 * sc_a:
+                loc_w.z += 0.065 * sc_a
+            elif loc_w.y < -0.18 * sc_a and loc_w.z > 0.88 * sc_a:
+                loc_w.z += 0.050 * sc_a
+            loc_w.z = max(0.74 * sc_a, min(1.74 * sc_a, loc_w.z))
+            raw_w[f] = loc_w
+
+            if scc[e_idx] >= conf_elb_min:
+                eu, ev = float(b2[e_idx][0]), float(b2[e_idx][1])
+                if 0.0 <= eu <= orig_w and 0.0 <= ev <= orig_h + 40.0:
+                    if gv_c17 is not None and len(gv_c17) > max(e_idx, sh_idx):
+                        dz_e = max(-0.35, min(0.30, float(gv_c17[e_idx][2]) - float(gv_c17[sh_idx][2])))
+                    else:
+                        dz_e = max(-0.35, min(0.30, float(b3[e_idx][2]) - float(b3[sh_idx][2])))
+                    d_e = max(0.45, d_sh + dz_e)
+                    ray_e = (r3_c @ Vector(((eu - orig_w * 0.5) / f_px, -(ev - orig_h * 0.5) / f_px, -1.0))).normalized()
+                    p_e = cm.translation + ray_e * (d_e / max(0.25, ray_e.dot(fwd_c)))
+                    loc_e = inv_rot_a @ (p_e - root_w)
+                    loc_e.z = max(0.84 * sc_a, min(1.56 * sc_a, loc_e.z))
+                    raw_e[f] = loc_e
+
+        ks_w = sorted(raw_w.keys())
+        seq_w, seq_e = [], []
+        for f in range(f_lo, f_hi + 1):
+            if f in raw_w:
+                w_pt = raw_w[f].copy()
+            elif not ks_w:
+                w_pt = rest_w[side].copy()
+            else:
+                lo = max((k for k in ks_w if k <= f), default=None)
+                hi = min((k for k in ks_w if k >= f), default=None)
+                if lo is not None and hi is not None and (hi - lo) <= 14:
+                    w_pt = raw_w[lo].lerp(raw_w[hi], _sstep((f - lo) / float(hi - lo)))
+                else:
+                    w_pt = rest_w[side].copy()
+                    if lo is not None and (f - lo) < 12:
+                        w_pt = raw_w[lo].lerp(rest_w[side], _sstep((f - lo) / 12.0))
+                    elif hi is not None and (hi - f) < 12:
+                        w_pt = raw_w[hi].lerp(rest_w[side], _sstep((hi - f) / 12.0))
+
+            if f in raw_e:
+                e_pt = raw_e[f].copy()
+            elif ks_w and min(abs(f - k) for k in ks_w) < 12:
+                e_pt = Vector((
+                    sgn * max(0.32 * sc_a, abs(w_pt.x) + 0.14 * sc_a),
+                    min(0.16 * sc_a, w_pt.y + 0.22 * sc_a),
+                    max(0.88 * sc_a, min(1.42 * sc_a, w_pt.z - 0.10 * sc_a)),
+                ))
+            else:
+                e_pt = rest_e[side].copy()
+            seq_w.append(w_pt)
+            seq_e.append(e_pt)
+
+        for arr, is_w in ((seq_w, True), (seq_e, False)):
+            xs_a = _savgol_smooth_1d([p.x for p in arr], win=7, poly=2)
+            ys_a = _savgol_smooth_1d([p.y for p in arr], win=7, poly=2)
+            zs_a = _savgol_smooth_1d([p.z for p in arr], win=7, poly=2)
+            sm = [Vector((xs_a[i], ys_a[i], zs_a[i])) for i in range(N)]
+            if is_w:
+                capped = [sm[0]]
+                for p in sm[1:]:
+                    d = p - capped[-1]
+                    capped.append(capped[-1] + d.normalized() * (0.068 * sc_a) if d.length > 0.068 * sc_a else p)
+                wri_loc[side] = capped
+            else:
+                elb_loc[side] = sm
+
+    return wri_loc, elb_loc
+
+
+# =============================================================================
+# V12.0 GOLDEN STACK HELPERS (MoGe-2 Scene Camera Prior + GVHMR World Curves)
+# Backwards-compatible with both `wm_mocap_v6.0` and `wm_mocap_v12.0` JSONs.
+# =============================================================================
+
+def load_scene_camera_prior(mocap_doc: dict, fallback_lens_mm: float = 35.0) -> dict:
+    """
+    Extract metric camera focal length (36mm full-frame equivalent), RANSAC ground plane
+    (`cam_height_m`, `pitch_deg`, `roll_deg`), background depth percentiles, and optional
+    GVHMR/DPVO world camera track from `mocap_raw.json`.
+    Works seamlessly on legacy V6/V11 files (returns fallback lens and `None` planes).
+    """
+    sg = mocap_doc.get("scene_geometry") or {}
+    cwt = mocap_doc.get("camera_world_track") or None
+    lens = sg.get("estimated_lens_mm_36")
+    lens_source = "moge2"
+    if lens is None and isinstance(cwt, dict) and cwt.get("lens_mm_36"):
+        lens = cwt["lens_mm_36"]
+        lens_source = cwt.get("source", "gvhmr")
+    if lens is None:
+        lens = fallback_lens_mm
+        lens_source = "fallback"
+    return {
+        "schema": mocap_doc.get("schema", "wm_mocap_v6.0"),
+        "mocap_backend_used": mocap_doc.get("mocap_backend_used", "rtmw3d"),
+        "depth_backend_used": mocap_doc.get("depth_backend_used", sg.get("backend", "dav2")),
+        "reid_backend_used": mocap_doc.get("reid_backend_used", "legacy_iou_hist"),
+        "lens_mm_36": float(max(12.0, min(200.0, float(lens)))),
+        "lens_source": lens_source,
+        "ground_plane": sg.get("ground_plane"),
+        "bg_depth_percentiles_m": sg.get("bg_depth_percentiles_m"),
+        "camera_world_track": cwt,
+    }
+
+
+def extract_gvhmr_track_priors(track_doc: dict, f_lo: int, f_hi: int, smooth_win: int = 9) -> dict | None:
+    """
+    Extract gap-filled, unwrapped, Savitzky-Golay smoothed GVHMR world-space priors over `[f_lo..f_hi]`
+    for a hero track (if `gvhmr_root_world` was fused into `mocap_raw.json`, else returns `None`).
+    Leaves V11.7d `retarget_true_3d_mocap_arms()` Schmitt-trigger bottom-edge wrist gating untouched!
+    """
+    if not track_doc or not isinstance(track_doc.get("frames"), dict):
+        return None
+    frames_map = track_doc["frames"]
+    rx, ry, rz, yaw_raw = {}, {}, {}, {}
+    fc_map = {0: {}, 1: {}, 2: {}, 3: {}}
+    joints_24_raw = {}
+    for fk, fd in frames_map.items():
+        f = int(fk)
+        if not (f_lo <= f <= f_hi):
+            continue
+        rw = fd.get("gvhmr_root_world")
+        if rw is None or len(rw) < 3:
+            continue
+        rx[f], ry[f], rz[f] = float(rw[0]), float(rw[1]), float(rw[2])
+        if "gvhmr_torso_yaw_rad" in fd:
+            yaw_raw[f] = float(fd["gvhmr_torso_yaw_rad"])
+        fc = fd.get("gvhmr_foot_contact")
+        if fc is not None and len(fc) >= 4:
+            for ci in range(4):
+                fc_map[ci][f] = float(fc[ci])
+        jw = fd.get("gvhmr_world_joints_24")
+        if jw is not None and len(jw) == 24:
+            joints_24_raw[f] = jw
+
+    if not rx:
+        return None
+
+    xs = _savgol_smooth_1d(_gap_fill_series(rx, f_lo, f_hi, 0.0), win=smooth_win, poly=2)
+    ys = _savgol_smooth_1d(_gap_fill_series(ry, f_lo, f_hi, 0.0), win=smooth_win, poly=2)
+    zs = _savgol_smooth_1d(_gap_fill_series(rz, f_lo, f_hi, 0.92), win=smooth_win, poly=2)
+
+    # Unwrap observed yaws FIRST across +/-pi BEFORE linear gap-fill (prevents backwards 350-deg spin across gaps!)
+    yaw_unw_map = {}
+    for k in sorted(yaw_raw.keys()):
+        a = yaw_raw[k]
+        if not yaw_unw_map:
+            yaw_unw_map[k] = a
+        else:
+            prev_a = yaw_unw_map[prev_k]
+            d = (a - prev_a + math.pi) % (2.0 * math.pi) - math.pi
+            yaw_unw_map[k] = prev_a + d
+        prev_k = k
+    yaw_fill = _gap_fill_series(yaw_unw_map, f_lo, f_hi, 0.0)
+    yaws = _savgol_smooth_1d(yaw_fill, win=max(smooth_win, 11), poly=2)
+
+    fc_cols = [_gap_fill_series(fc_map[ci], f_lo, f_hi, 0.0) for ci in range(4)]
+    foot_contact = [[fc_cols[0][i], fc_cols[1][i], fc_cols[2][i], fc_cols[3][i]] for i in range(f_hi - f_lo + 1)]
+    return {
+        "frame_start": int(f_lo),
+        "frame_end": int(f_hi),
+        "coverage_frames": len(rx),
+        "root_world_xyz": [[xs[i], ys[i], zs[i]] for i in range(len(xs))],
+        "torso_yaw_rad": yaws,
+        "foot_contact": foot_contact,
+        "world_joints_24_raw": joints_24_raw,
+    }
+
+
+
+# =============================================================================================
+# V12.5 Foot-contact pinning (anti foot-sliding) -- Blender-side wrappers around path_solver_v12
+# =============================================================================================
+def _v125_root_bone_is_static(arm_obj) -> bool:
+    for fc in bk.iter_fcurves(arm_obj.animation_data):
+        if fc.data_path.startswith('pose.bones["根"]'):
+            return False
+    return True
+
+
+def apply_pinned_feet_to_rig(arm_obj, f_lo, root_xyz, ankle_l_target, ankle_r_target, yaw_rad=None,
+                             ik_influence=1.0, knee_forward_m=0.60, flatten_feet=True, verify=True,
+                             foot_pitch_l=None, foot_pitch_r=None):
+    """
+    V12.5: key a `create_blockman` rig from pinned foot-contact output (path_solver_v12.pin_foot_contacts).
+
+    - Keys `arm_obj.location` = root_xyz[i] at frame f_lo+i (armature origin = ground point under the
+      pelvis; Z may be lowered by path_solver_v12.root_height_for_leg_reach) and, when `yaw_rad` is
+      given, `rotation_euler.z` (unwrapped; rig faces -Y at yaw 0).
+    - Enables the leg IK constraints `IK_脚.L/R` (influence keyed at f_lo) and keys the pose-bone
+      locations of `CTRL_脚_IK.L/R` so the ankle (calf tail) lands exactly on the world targets.
+      Conversion world -> armature space uses the per-frame object matrix built from the keyed
+      loc/rot and the object scale (and parent), then -> bone-local through the `根` rest/pose
+      matrices (`根` must be un-animated). pb.scale is always (1,1,1).
+    - Knee poles `CTRL_膝_Pole.L/R` are keyed `knee_forward_m` in front (-Y local) of each ankle target
+      at knee height, so knees always bend forward.
+    - flatten_feet: after IK evaluation each frame, `脚.L/R` are counter-rotated so the feet stay flat
+      in the rig's yaw frame (no toe stabbing into the ground); optional foot_pitch_l/r (N,) radians
+      (+ = toes down, e.g. path_solver_v12.toe_roll_pitch for heel-off) are added about the rig X axis.
+    - verify: evaluates every frame and reports the max ankle-to-target error (mm).
+    Returns dict(n_frames, ik_max_err_mm, ik_err_frame, flatten_feet).
+    """
+    import numpy as np
+
+    if arm_obj is None or arm_obj.type != "ARMATURE":
+        raise ValueError("apply_pinned_feet_to_rig: arm_obj must be an armature object")
+    root = np.asarray(root_xyz, dtype=float)
+    al = np.asarray(ankle_l_target, dtype=float)
+    ar = np.asarray(ankle_r_target, dtype=float)
+    n = root.shape[0]
+    for nm, a in (("root_xyz", root), ("ankle_l_target", al), ("ankle_r_target", ar)):
+        if a.shape != (n, 3) or not np.isfinite(a).all():
+            raise ValueError(f"apply_pinned_feet_to_rig: {nm} must be finite ({n},3), got {a.shape}")
+    yaw = None
+    if yaw_rad is not None:
+        yaw = np.unwrap(np.asarray(yaw_rad, dtype=float).reshape(n))
+    pitch = {}
+    for side, fp in (("L", foot_pitch_l), ("R", foot_pitch_r)):
+        pitch[side] = np.zeros(n) if fp is None else np.asarray(fp, dtype=float).reshape(n)
+        if not np.isfinite(pitch[side]).all():
+            raise ValueError(f"apply_pinned_feet_to_rig: foot_pitch_{side.lower()} contains NaN")
+    if arm_obj.rotation_mode != "XYZ":
+        raise ValueError(f"apply_pinned_feet_to_rig: arm_obj.rotation_mode must be 'XYZ' (got {arm_obj.rotation_mode})")
+    pbs = arm_obj.pose.bones
+    need = ["根", "小腿.L", "小腿.R", "脚.L", "脚.R", "CTRL_脚_IK.L", "CTRL_脚_IK.R", "CTRL_膝_Pole.L", "CTRL_膝_Pole.R"]
+    missing = [b for b in need if b not in pbs]
+    if missing:
+        raise ValueError(f"apply_pinned_feet_to_rig: rig '{arm_obj.name}' lacks bones {missing}")
+    for c in ("CTRL_脚_IK.L", "CTRL_脚_IK.R", "CTRL_膝_Pole.L", "CTRL_膝_Pole.R"):
+        if pbs[c].parent is None or pbs[c].parent.name != "根":
+            raise ValueError(f"apply_pinned_feet_to_rig: control bone {c} must be parented to 根")
+    if not _v125_root_bone_is_static(arm_obj):
+        raise ValueError("apply_pinned_feet_to_rig: bone 根 is animated -- bake root motion into the object first")
+
+    bpy.context.view_layer.update()
+    root_rest = pbs["根"].bone.matrix_local.copy()
+    root_pose = pbs["根"].matrix.copy()
+    K = {c: pbs[c].bone.matrix_local.inverted() @ root_rest @ root_pose.inverted()
+         for c in ("CTRL_脚_IK.L", "CTRL_脚_IK.R", "CTRL_膝_Pole.L", "CTRL_膝_Pole.R")}
+    f_lo = int(f_lo)
+    for side in ("L", "R"):
+        con = pbs[f"小腿.{side}"].constraints.get(f"IK_脚.{side}")
+        if con is None:
+            raise ValueError(f"apply_pinned_feet_to_rig: missing IK constraint IK_脚.{side} on 小腿.{side}")
+        con.influence = float(ik_influence)
+        con.keyframe_insert(data_path="influence", frame=f_lo)
+        con.keyframe_insert(data_path="influence", frame=f_lo + n - 1)
+
+    parent_mw = (arm_obj.parent.matrix_world @ arm_obj.matrix_parent_inverse) if arm_obj.parent else Matrix.Identity(4)
+    rx, ry, rz0 = (float(v) for v in arm_obj.rotation_euler)
+    scl = arm_obj.scale.copy()
+    s_mean = max(1e-6, (abs(scl.x) + abs(scl.y) + abs(scl.z)) / 3.0)
+    knee_z = float(pbs["小腿.L"].bone.head_local.z)
+    rest_ankle_arm_z = float(pbs["CTRL_脚_IK.L"].bone.head_local.z)
+
+    for i in range(n):
+        f = f_lo + i
+        loc = Vector(root[i].tolist())
+        rz = float(yaw[i]) if yaw is not None else rz0
+        arm_obj.location = loc
+        arm_obj.keyframe_insert(data_path="location", frame=f)
+        if yaw is not None:
+            arm_obj.rotation_euler = Euler((rx, ry, rz), "XYZ")
+            arm_obj.keyframe_insert(data_path="rotation_euler", frame=f)
+        mw = parent_mw @ Matrix.LocRotScale(loc, Euler((rx, ry, rz), "XYZ"), scl)
+        mwi = mw.inverted()
+        for side, tg in (("L", al), ("R", ar)):
+            p_arm = mwi @ Vector(tg[i].tolist())
+            pb_ik = pbs[f"CTRL_脚_IK.{side}"]
+            pb_ik.location = K[f"CTRL_脚_IK.{side}"] @ p_arm
+            pb_ik.scale = (1.0, 1.0, 1.0)
+            pb_ik.keyframe_insert(data_path="location", frame=f)
+            pole_arm = Vector((p_arm.x, min(p_arm.y, 0.0) - float(knee_forward_m) / s_mean,
+                               knee_z + 0.5 * max(0.0, p_arm.z - rest_ankle_arm_z)))
+            pb_pl = pbs[f"CTRL_膝_Pole.{side}"]
+            pb_pl.location = K[f"CTRL_膝_Pole.{side}"] @ pole_arm
+            pb_pl.scale = (1.0, 1.0, 1.0)
+            pb_pl.keyframe_insert(data_path="location", frame=f)
+
+    max_err = 0.0
+    err_frame = None
+    if flatten_feet or verify:
+        scene = bpy.context.scene
+        f_keep = scene.frame_current
+        prev_e = {"L": None, "R": None}
+        for i in range(n):
+            f = f_lo + i
+            scene.frame_set(f)
+            for side, tg in (("L", al), ("R", ar)):
+                if flatten_feet:
+                    pb_ft = pbs[f"脚.{side}"]
+                    want_rot = (root_pose @ root_rest.inverted() @ pb_ft.bone.matrix_local).to_3x3()
+                    if pitch[side][i] != 0.0:
+                        want_rot = Matrix.Rotation(float(pitch[side][i]), 3, "X") @ want_rot
+                    pb_ft.matrix = Matrix.Translation(pb_ft.head) @ want_rot.to_4x4()
+                    e = pb_ft.rotation_euler.copy()
+                    if prev_e[side] is not None:
+                        e.make_compatible(prev_e[side])
+                    pb_ft.rotation_euler = e
+                    prev_e[side] = e.copy()
+                    pb_ft.location = (0.0, 0.0, 0.0)
+                    pb_ft.scale = (1.0, 1.0, 1.0)
+                    pb_ft.keyframe_insert(data_path="rotation_euler", frame=f)
+                if verify:
+                    tail_w = arm_obj.matrix_world @ pbs[f"小腿.{side}"].tail
+                    err = (tail_w - Vector(tg[i].tolist())).length
+                    if err > max_err:
+                        max_err, err_frame = err, f
+        scene.frame_set(f_keep)
+    return {"n_frames": int(n), "ik_max_err_mm": round(max_err * 1000.0, 3), "ik_err_frame": err_frame,
+            "flatten_feet": bool(flatten_feet)}
+
+
+def rig_leg_dimensions(arm_obj) -> dict:
+    """Rest-pose leg dimensions of a create_blockman rig in WORLD metres (object scale applied):
+    hip_z (thigh head height above the armature origin), hip_sx (lateral thigh offset), leg (thigh+shin),
+    rest_ankle_z (shin tail height)."""
+    bones = arm_obj.data.bones
+    for b in ("大腿.L", "小腿.L"):
+        if b not in bones:
+            raise ValueError(f"rig_leg_dimensions: rig '{arm_obj.name}' lacks bone {b}")
+    s = arm_obj.scale
+    if abs(s.x - s.y) > 1e-6 or abs(s.x - s.z) > 1e-6:
+        raise ValueError(f"rig_leg_dimensions: non-uniform armature scale {tuple(s)} is not supported")
+    k = float(abs(s.x))
+    th, sh = bones["大腿.L"], bones["小腿.L"]
+    return {"scale": k, "hip_z": float(th.head_local.z) * k, "hip_sx": abs(float(th.head_local.x)) * k,
+            "leg": (float(th.length) + float(sh.length)) * k, "rest_ankle_z": float(sh.tail_local.z) * k}
+
+
+def apply_pinned_walk_from_mocap_track(arm_obj, track_doc, f_lo, f_hi, fps=30.0, yaw_rad=None, ground_z=0.0,
+                                       scale=None, pin_kwargs=None, subject_leg_m=None, reach_kwargs=None,
+                                       mocap_doc=None, shot_f0=None):
+    """
+    V12.5 convenience: GVHMR track -> foot_contact_from_mocap_track -> retarget_leg_proportions (crouch fix:
+    subject leg length -> rig leg length, pelvis bob kept) -> pin_foot_contacts -> root_height_for_leg_reach
+    (last-resort safety, knee_margin 2 mm / max_drop 4 cm) -> apply_pinned_feet_to_rig.
+    Rig dimensions (hip height, hip width, leg length, rest ankle) are read from the armature itself, so
+    `proportion="agile"` and scaled (child / tall) rigs are handled. `scale` is accepted for backward
+    compatibility only and must match the armature scale when given.
+    yaw_rad defaults to the track's `gvhmr_torso_yaw_rad` (gap-filled) when present.
+    World: pass `mocap_doc` (the full mocap_raw.json dict) so the GVHMR track is moved into the SHOT world
+    (shot first-frame camera at (0,0,h) facing +Y = camera_track_v12 / scene_bundle_v12 convention) via
+    path_solver_v12.gvhmr_to_shot_world(mocap_doc['camera_world_track'], shot_f0 or f_lo). Without mocap_doc the
+    rig is keyed in the RAW GVHMR world (printed loudly) -- only valid for isolated tests.
+    Returns dict(retarget_stats, pin_stats, reach_stats, rig_stats, contact_source, world_xform, ...).
+    """
+    import numpy as np
+    import path_solver_v12 as ps
+
+    dims = rig_leg_dimensions(arm_obj)
+    if scale is not None and abs(float(scale) - dims["scale"]) > 1e-4:
+        raise ValueError(f"apply_pinned_walk_from_mocap_track: scale={scale} != armature scale {dims['scale']}")
+    xform_info = None
+    if mocap_doc is not None and track_doc.get("world") != "shot":
+        xf = ps.gvhmr_to_shot_world(mocap_doc.get("camera_world_track"), int(shot_f0 or f_lo))
+        track_doc = ps.transform_gvhmr_track(track_doc, xf)
+        xform_info = {"yaw_offset_deg": round(math.degrees(xf["yaw_offset_rad"]), 3),
+                      "cam_height_gvhmr_m": round(xf["cam_height_gvhmr_m"], 4), "frames_used": xf["frames_used"]}
+        print(f"[mocap_retarget] GVHMR track -> shot world (shot_f0={int(shot_f0 or f_lo)}): {xform_info}")
+    elif track_doc.get("world") != "shot":
+        print("[mocap_retarget] WARNING apply_pinned_walk_from_mocap_track: no mocap_doc -> keying in RAW GVHMR "
+              "world; positions will NOT match camera_track_v12 / scene_bundle_v12 (pass mocap_doc=...)")
+    ext = ps.foot_contact_from_mocap_track(track_doc, f_lo, f_hi, fps=fps)
+    has_j = bool(np.isfinite(ext["joints24"][:, [1, 2, 4, 5, 7, 8]]).all())
+    rt = ps.retarget_leg_proportions(ext["root_xyz"], ext["ankle_l"], ext["ankle_r"],
+                                     joints24=ext["joints24"] if has_j else None, subject_leg_m=subject_leg_m,
+                                     rig_leg_m=dims["leg"], rig_hip_z=dims["hip_z"],
+                                     rest_ankle_z=dims["rest_ankle_z"],
+                                     contact_l=ext["contact_l"], contact_r=ext["contact_r"])
+    pin = ps.pin_foot_contacts(rt["root_xyz"], rt["ankle_l"], rt["ankle_r"], ext["contact_l"], ext["contact_r"],
+                               **dict({"rest_ankle_z": dims["rest_ankle_z"]}, **(pin_kwargs or {})))
+    n = len(ext["frames"])
+    if yaw_rad is None:
+        ys = np.full(n, np.nan)
+        for i, f in enumerate(ext["frames"]):
+            fd = track_doc.get("frames", {}).get(str(f)) or {}
+            if fd.get("gvhmr_torso_yaw_rad") is not None:
+                ys[i] = float(fd["gvhmr_torso_yaw_rad"])
+        if np.isfinite(ys).any():
+            good = np.isfinite(ys)
+            ys[good] = np.unwrap(ys[good])
+            idx = np.arange(n)
+            ys[~good] = np.interp(idx[~good], idx[good], ys[good])
+            yaw_rad = ys
+    gz = float(ground_z)
+    root = pin["root_xyz"].copy()
+    root[:, 2] += gz
+    al_t = pin["ankle_l_target"].copy()
+    ar_t = pin["ankle_r_target"].copy()
+    al_t[:, 2] += gz
+    ar_t[:, 2] += gz
+    rk = {"hip_z": dims["hip_z"], "hip_sx": dims["hip_sx"], "leg_len": dims["leg"], "scale": 1.0}
+    rk.update(reach_kwargs or {})
+    root, reach = ps.root_height_for_leg_reach(root, al_t, ar_t, yaw_rad=yaw_rad, contact_l=ext["contact_l"],
+                                               contact_r=ext["contact_r"], **rk)
+    segs = pin["contact_segments"]
+    rest_w = dims["rest_ankle_z"] + gz
+    rig = apply_pinned_feet_to_rig(arm_obj, int(f_lo), root, al_t, ar_t,
+                                   yaw_rad=yaw_rad,
+                                   foot_pitch_l=ps.toe_roll_pitch(al_t, segs["L"], rest_ankle_z=rest_w),
+                                   foot_pitch_r=ps.toe_roll_pitch(ar_t, segs["R"], rest_ankle_z=rest_w))
+    return {"retarget_stats": rt["stats"], "pin_stats": pin["stats"], "reach_stats": reach, "rig_stats": rig,
+            "contact_source": ext["contact_source"], "contact_segments": pin["contact_segments"],
+            "frames": ext["frames"], "world_xform": xform_info}

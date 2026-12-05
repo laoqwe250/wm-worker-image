@@ -159,20 +159,33 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     cap = cv2.VideoCapture(args.comparison)
     raw_frames = []
+    raw_w, raw_h = 0, 0
+    work_size = None
     while True:
         ok, fr = cap.read()
         if not ok:
             break
+        if raw_w == 0:
+            raw_h, raw_w = fr.shape[:2]
+            # Memory-safe streaming downscale for 2K/3K/4K vstack_2h clips (prevents 50GB+ OOM while staying 2x sharper than 480px sheets!)
+            if raw_w > 960:
+                scale = 960.0 / float(raw_w)
+                nw = 960
+                nh = max(2, int(round(raw_h * scale / 2.0)) * 2)
+                work_size = (nw, nh)
+        if work_size is not None:
+            fr = cv2.resize(fr, work_size, interpolation=cv2.INTER_AREA)
         raw_frames.append(fr)
     cap.release()
 
     n = len(raw_frames)
     if n == 0:
         raise SystemExit(f"ERROR: Could not decode any frames from {args.comparison}")
-    raw_h, raw_w = raw_frames[0].shape[:2]
     orig_panels, wm_panels, layout_mode = split_and_trim_panels(raw_frames)
+    del raw_frames
     # Build clean unpadded vstack frames for crisp top/bottom sheets & metrics
     frames = [np.vstack([o, m]) for o, m in zip(orig_panels, wm_panels)]
+    del orig_panels, wm_panels
     h2, w = frames[0].shape[:2]
     h = h2 // 2
 
