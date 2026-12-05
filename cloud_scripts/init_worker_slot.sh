@@ -143,7 +143,7 @@ cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
    - 2. 完整关节球 + 纯旋转 IK，0 脱节、0 空集合；
    - 3. `>=1080p`、`W×2H` (`vstack_2h`) 原片在上白模在下对比视频、无损原音频拷贝、精准黑边；
    - 4. 站位/朝向/遮挡/动静分离与原片逐拍一致；
-   - 5. **色卡铁律**：**全部角色胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白 `ROLE_MARKER_WHITE`，身前交互道具明黄 `PROP_FRONT_YELLOW`，全部人物（含群演）用红/蓝/绿/黄/紫五色**；包内含 `<0.1mm` 实测 `meta/reconstruction_report.json`，输出 `PACK_AND_CHECK_OK` 与 `QA_COMPARE_OK` 并目视验收全部拼图与 3× 特写！
+   - 5. **色卡与渲染后必检重做铁律**：**全部角色胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白 `ROLE_MARKER_WHITE`，身前交互道具明黄 `PROP_FRONT_YELLOW`，全部人物（含群演）用红/蓝/绿/黄/紫五色**；包内含 `<0.1mm` 实测 `meta/reconstruction_report.json`，输出 `PACK_AND_CHECK_OK` 与 `QA_COMPARE_OK`；**每一条视频（全组别 G1–G4 零豁免！）渲染完必须由独立零上下文视觉裁判 `visual_critic_judge.py` 逐张核验 `final_verify_*.jpg` 与 `3×` 特写，发现任何问题自动打回重做直至 `VISUAL_CRITIC_PASS` 才允许上传交付！**
 RULES_EOF
 cp -f /root/.gemini/config/GEMINI.md /data/workspaces/AGENTS.md
 cp -f /root/.gemini/config/GEMINI.md /data/workspaces/CLAUDE.md

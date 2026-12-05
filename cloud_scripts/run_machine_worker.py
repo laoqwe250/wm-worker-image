@@ -307,8 +307,18 @@ def process_one_shot(
     last_err = ""
     repair_feedback = ""
     eff_critic_eng = (critic_engine or engine).strip().lower()
-    eff_critic_rounds = max(0, critic_rounds) if critic_rounds >= 0 else 2  # refined right after prep_shot tier check!
-    total_rounds = max(1, max_retries + 1 + eff_critic_rounds)
+    # V11.2 MANDATORY POST-RENDER VISUAL INSPECTION & AUTO-REWORK ON EVERY SINGLE CLIP (NO SKIPPING!)
+    # Every clip MUST pass zero-context visual inspection AFTER rendering; defects auto-trigger rework!
+    eff_critic_rounds = max(1, critic_rounds) if critic_rounds >= 1 else 2  # refined right after prep_shot tier check!
+    total_rounds = max(2, max_retries + 1 + eff_critic_rounds)
+
+    # Isolate per-shot TMPDIR so 4-6 concurrent clips on one GPU never collide on temp files!
+    shot_tmp = shot_ws / "_tmp"
+    shot_tmp.mkdir(parents=True, exist_ok=True)
+    worker_env = os.environ.copy()
+    worker_env["TMPDIR"] = str(shot_tmp)
+    worker_env["TEMP"] = str(shot_tmp)
+    worker_env["TMP"] = str(shot_tmp)
 
     for attempt in range(1, total_rounds + 1):
         try:
@@ -338,6 +348,7 @@ def process_one_shot(
                     check=True,
                     capture_output=True,
                     text=True,
+                    env=worker_env,
                 )
             else:
                 local_src = scratch_dir / f"input{source_video.suffix.lower()}"
@@ -345,11 +356,12 @@ def process_one_shot(
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
-            # V11.1 Tier-Smart Critic Routing (critic_rounds < 0): saves 35-50% Ultra 5h quota on G1/G2!
+            # V11.2 MANDATORY Post-Render Visual Inspection + Auto-Rework (NEVER 0! G1/G2=2 rework rounds, G3/G4=3!)
             if critic_rounds < 0:
-                eff_critic_rounds = {"G1": 0, "G2": 0, "G3": 1, "G4": 2}.get(tier_code, 0)
+                eff_critic_rounds = {"G1": 2, "G2": 2, "G3": 3, "G4": 3}.get(tier_code, 2)
             else:
-                eff_critic_rounds = critic_rounds
+                eff_critic_rounds = max(1, critic_rounds)
+            total_rounds = max(total_rounds, max_retries + 1 + eff_critic_rounds)
 
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair)
             if repair_feedback:
@@ -370,6 +382,7 @@ def process_one_shot(
                 encoding="utf-8",
                 errors="replace",
                 timeout=1800,
+                env=worker_env,
             )
             log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
 
@@ -384,34 +397,36 @@ def process_one_shot(
             )
             verified["tier"] = tier_prof.get("tier", tier_code)
 
-            # V11.1 TIER-SMART ZERO-CONTEXT ADVERSARIAL VISUAL CRITIC GATE (Auto: G1/G2=0, G3=1, G4=2!)
+            # V11.2 MANDATORY POST-RENDER ZERO-CONTEXT VISUAL INSPECTION + AUTO-REWORK GATE (100% OF ALL CLIPS!)
+            # NEVER delivers or uploads to R2 unless visual_critic_judge.py inspects final comparison sheets + 3x closeups and returns PASS!
             critic_script = skill_dir / "scripts" / "visual_critic_judge.py"
-            if eff_critic_rounds > 0 and critic_script.is_file():
-                qa_dir = scratch_dir / "post_export_qa_verify"
-                audit_json = scratch_dir / "audit_report.json"
-                verdict_out = scratch_dir / f"critic_verdict_r{attempt}.json"
-                c_cmd = [
-                    sys.executable, str(critic_script),
-                    "--qa-dir", str(qa_dir),
-                    "--engine", eff_critic_eng,
-                    "--min-score", "85",
-                    "--out-json", str(verdict_out),
-                ]
-                if audit_json.is_file():
-                    c_cmd += ["--audit-json", str(audit_json)]
-                if critic_model:
-                    c_cmd += ["--model", critic_model]
-                print(f"[{shot_id}] Running Zero-Context Hostile Visual Critic (tier={tier_code}, engine={eff_critic_eng})...", flush=True)
-                c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=450)
-                if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
-                    v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
-                    repair_feedback = v_txt
-                    last_err = f"Visual Critic REJECT (round {attempt}): {v_txt[:400]}"
-                    print(f"[{shot_id}] Critic REJECTED round {attempt} -> triggering autonomous self-repair!", flush=True)
-                    if attempt < min(total_rounds, max_retries + 1 + eff_critic_rounds):
-                        continue
-                    raise RuntimeError(last_err)
-                verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
+            if not critic_script.is_file():
+                raise RuntimeError(f"Mandatory post-render visual critic script missing: {critic_script}")
+            qa_dir = scratch_dir / "post_export_qa_verify"
+            audit_json = scratch_dir / "audit_report.json"
+            verdict_out = scratch_dir / f"critic_verdict_r{attempt}.json"
+            c_cmd = [
+                sys.executable, str(critic_script),
+                "--qa-dir", str(qa_dir),
+                "--engine", eff_critic_eng,
+                "--min-score", "85",
+                "--out-json", str(verdict_out),
+            ]
+            if audit_json.is_file():
+                c_cmd += ["--audit-json", str(audit_json)]
+            if critic_model:
+                c_cmd += ["--model", critic_model]
+            print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, round={attempt}, engine={eff_critic_eng})...", flush=True)
+            c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=450, env=worker_env)
+            if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
+                v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
+                repair_feedback = v_txt
+                last_err = f"Post-Render Visual Check REJECTED (round {attempt}): {v_txt[:400]}"
+                print(f"[{shot_id}] Post-Render Visual Check FOUND ISSUES on round {attempt} -> automatically reworking!", flush=True)
+                if attempt < min(total_rounds, max_retries + 1 + eff_critic_rounds):
+                    continue
+                raise RuntimeError(last_err)
+            verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
 
             if rclone_dest:
                 stream_upload_trio(delivery_dir, shot_id, rclone_dest, repair=repair)
@@ -419,7 +434,7 @@ def process_one_shot(
 
             verified["status"] = "SUCCESS"
             verified["engine"] = engine
-            verified["critic_engine"] = eff_critic_eng if eff_critic_rounds > 0 else "tier_auto_skip"
+            verified["critic_engine"] = eff_critic_eng
             verified["attempts"] = attempt
             verified["elapsed_sec"] = round(time.time() - t0, 2)
             print(f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}) in {verified['elapsed_sec']}s ({verified['zip_bytes']} bytes)", flush=True)
@@ -458,7 +473,7 @@ def main():
     ap.add_argument("--claude-model", default="", help="Model label for Claude Code CLI (or agy Claude pool when --dual-model-pool)")
     ap.add_argument("--codex-model", default="", help="Model label for OpenAI Codex CLI (e.g. gpt-5.3-codex / o3)")
     ap.add_argument("--rclone-dest", default="", help="Optional rclone remote path for instant 0-proxy upload")
-    ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.1 Visual Critic rounds (-1 = auto tier-smart: G1/G2=0, G3=1, G4=2; or explicit 0|1|2)")
+    ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.2 MANDATORY Post-Render Visual Inspection + auto-rework rounds (-1 = auto: G1/G2=2, G3/G4=3; NEVER skipped!)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic (e.g. Builder=agy, Critic=claude!)")
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")

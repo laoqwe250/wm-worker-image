@@ -30,8 +30,22 @@ from pathlib import Path
 import time
 import urllib.request
 
+from contextlib import nullcontext
 import cv2
 import numpy as np
+
+try:
+    from compose_videos import acquire_gpu_slot
+except Exception:
+    import sys as _sys
+    _sdir = str(Path(__file__).resolve().parent)
+    if _sdir not in _sys.path:
+        _sys.path.insert(0, _sdir)
+    try:
+        from compose_videos import acquire_gpu_slot
+    except Exception:
+        def acquire_gpu_slot(*_a, **_kw):
+            return nullcontext(0)
 
 
 MEDIAPIPE_HAND_MODEL_URL = (
@@ -615,7 +629,12 @@ def main():
                 cut_starts.add(int(tok))
 
     t_all = time.time()
-    raw_frames, meta = run_rtmw3d_pass(args.video, device=args.device, max_frames=args.max_frames)
+    # Share the cross-process GPU semaphore lock with Blender EEVEE so 4-6 concurrent clips never OOM VRAM!
+    gpu_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
+    with gpu_ctx as _gpu_slot:
+        if args.device == "cuda":
+            print(f"[mocap_extract] Acquired GPU slot #{_gpu_slot} for RTMW3D-X CUDA pass.", flush=True)
+        raw_frames, meta = run_rtmw3d_pass(args.video, device=args.device, max_frames=args.max_frames)
     w, h, n_frames = meta["width"], meta["height"], meta["frames"]
     ranked = link_tracks_across_video(raw_frames, cut_starts, w, h)
     print(f"[mocap_extract] Linked {len(ranked)} persistent tracks (>=4 frames).", flush=True)
@@ -636,11 +655,13 @@ def main():
             args.video, ranked, max_hand_tracks=args.max_hand_tracks, cache_dir=cache_dir, max_frames=args.max_frames
         )
 
-    # Metric depth pass (Depth-Anything-V2-Metric on CUDA)
-    person_depths, floor_depths = run_depth_anything_pass(
-        args.video, ranked, domain=args.depth_domain, size=args.depth_size,
-        stride=max(1, args.depth_stride), device=args.device, max_frames=args.max_frames
-    )
+    # Metric depth pass (Depth-Anything-V2-Metric on CUDA — also guarded by shared GPU lock!)
+    depth_ctx = acquire_gpu_slot() if (args.device == "cuda" and args.depth_domain != "none") else nullcontext(0)
+    with depth_ctx:
+        person_depths, floor_depths = run_depth_anything_pass(
+            args.video, ranked, domain=args.depth_domain, size=args.depth_size,
+            stride=max(1, args.depth_stride), device=args.device, max_frames=args.max_frames
+        )
 
     # Build smoothed per-track output (keep top 28 tracks so ALL close-up S1 & S2 crowd guests are preserved!)
     FACE_KEY_IDXS = (31, 50, 23, 39, 71, 77)  # chin, nose_bridge, r_jaw, l_jaw, r_mouth, l_mouth (COCO-WholeBody 23..90)

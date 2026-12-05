@@ -31,8 +31,13 @@ MAX_GPU_SLOTS = int(os.environ.get("BLENDER_GPU_SLOTS", "3"))
 
 @contextmanager
 def acquire_gpu_slot(max_slots=MAX_GPU_SLOTS, timeout_sec=600):
-    """Cross-platform counting semaphore via non-blocking file locks so max N Blender renders run at once."""
-    lock_dir = os.path.join(tempfile.gettempdir(), "white_model_gpu_locks")
+    """Cross-platform counting semaphore via non-blocking file locks so max N GPU jobs (Blender/Mocap) run at once.
+    Uses a canonical shared lock directory independent of per-shot TMPDIR isolation!"""
+    lock_dir = os.environ.get("WM_GPU_LOCK_DIR") or (
+        "/tmp/white_model_gpu_locks"
+        if os.name == "posix"
+        else os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "white_model_gpu_locks")
+    )
     os.makedirs(lock_dir, exist_ok=True)
     start = time.time()
     is_posix = os.name == "posix"
