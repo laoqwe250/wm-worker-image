@@ -212,11 +212,16 @@ def verify_delivery_trio(delivery_dir: Path, shot_id: str, skill_dir: Path, repa
     if sha_line != expected_line:
         raise RuntimeError(f"SHA256 format mismatch in {sha_path}: got {sha_line!r}, expected {expected_line!r}")
 
-    # If normal package, also run standalone check_package verification
+    # If normal package, also run standalone check_package verification (explicitly vstack_2h!)
     if not repair:
         checker = skill_dir / "scripts" / "build_and_check_package.py"
         res = subprocess.run(
-            [sys.executable, str(checker), "--check-only-zip", str(zip_path), "--check-only-comp", str(comp_path)],
+            [
+                sys.executable, str(checker),
+                "--check-only-zip", str(zip_path),
+                "--check-only-comp", str(comp_path),
+                "--comparison-mode", "vstack_2h",
+            ],
             capture_output=True,
             text=True,
         )
@@ -536,7 +541,7 @@ def main():
     ap.add_argument("--claude-model", default="", help="Model label for Claude Code CLI (or agy Claude pool when --dual-model-pool)")
     ap.add_argument("--codex-model", default="", help="Model label for OpenAI Codex CLI (e.g. gpt-5.3-codex / o3)")
     ap.add_argument("--rclone-dest", default="", help="Optional rclone remote path for instant 0-proxy upload")
-    ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.2 MANDATORY Post-Render Visual Inspection + auto-rework rounds (-1 = auto: G1/G2=2, G3/G4=3; NEVER skipped!)")
+    ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.4 MANDATORY Post-Render Visual Inspection + hard-capped rework rounds (-1 = 2 rework rounds / max 3 renders total, then auto-quarantine; NEVER skipped!)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic (e.g. Builder=agy, Critic=claude!)")
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")
@@ -610,7 +615,7 @@ def main():
         "succeeded": ok_cnt,
         "quarantined_needs_human": q_cnt,
         "failed": fail_cnt,
-        "wall_clock_sec": round(time.time() - t0_all if "t0_all" in locals() else time.time() - t_start, 2),
+        "wall_clock_sec": round(time.time() - t_start, 2),
         "results": results,
     }
 

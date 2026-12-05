@@ -40,6 +40,7 @@ def build_hostile_critic_prompt(
     closeups_3x: str,
     qa_report_path: str,
     audit_report_path: str = "",
+    min_score: int = 85,
 ) -> str:
     sheet_lines = "\n".join(f"  - `{p}`" for p in sheets)
     cu_line = f"  - `{closeups_3x}`（3倍局部动作/手部/腿部放大对比图）\n" if closeups_3x else ""
@@ -52,7 +53,7 @@ def build_hostile_critic_prompt(
         f"{cu_line}"
         f"  - `{qa_report_path}`（像素与 CV 追踪对齐量化报告）\n"
         f"{aud_line}\n"
-        "请严格按以下 **6 大维度（V11.2 终审口径，每项 0–100 分；任一项 <85 分或出现任一严重缺陷必须判 REJECT 并打回重做！）** 逐帧严审：\n"
+        f"请严格按以下 **6 大维度（V11.4 终审口径，每项 0–100 分；任一项 <{int(min_score)} 分或出现任一严重缺陷必须判 REJECT 并打回重做！）** 逐帧严审：\n"
         "1. `scene_density`（彩色精细 3D 场景与柔光体积感）：背景是否为**彩色、多层次、有建筑/地貌细节的 3D 场景**？若出现黑白色、死灰空壳、光秃平墙、背景与原片风格严重不符或明显穿帮，必须判 REJECT！角色默认采用**平滑哑光球手人偶（`hand_style='ball'`）**，球手是 V11 正规标准绝非缺陷（严禁因没有五指而误判扣分！）。\n"
         "2. `depth_order_no_occlusion`（前后景绝对深度顺序与人体解剖体态）：角色是否被前景家具/墙体误挡或同伴错位遮挡？**重点严查卧姿/趴卧/坐姿与下半身**：严禁直立人偶整体侧歪 50° 假装躺床（僵尸木板感）、严禁双腿悬空穿床或脚掌莫名戳进画面角落！\n"
         "3. `action_kinematics_non_treadmill`（动作还原、零抽搐零跳变）：检查 `qa_report.json` 与全片拼图——动作节奏、转头方向、走跑幅度是否同步原片？**一票否决**：镜头是否存在肉眼可见抽搐/来回抖动？角色头部或身体是否有单帧闪跳/前后泵动？任意入画角色是否僵死不动或原地踩跑步机？\n"
@@ -214,7 +215,7 @@ def main():
         work_dir = qa_dir
         meta_rep = str(qa_rep)
 
-    prompt = build_hostile_critic_prompt(sheets, cu, meta_rep, args.audit_json)
+    prompt = build_hostile_critic_prompt(sheets, cu, meta_rep, args.audit_json, min_score=args.min_score)
     if args.prev_verdict_json and Path(args.prev_verdict_json).is_file():
         prev_txt = Path(args.prev_verdict_json).read_text(encoding="utf-8")[:1600]
         prompt = (

@@ -456,11 +456,12 @@ def main():
     scripts_dir = Path(__file__).resolve().parent.as_posix()
     bg_lit = tuple(atmo["bg_rgb_linear"])
     ren_w, ren_h = compute_render_resolution_1080p(even_w, even_h)
+    ao_style = "outdoor_soft_ao" if str(atmo["recommended_style"]).startswith("outdoor") else "indoor_soft_ao"
     init_expr = (
         f"import sys, bpy; sys.path.insert(0, '{scripts_dir}'); import blender_kit as bk; "
-        f"bk.setup_workbench_scene(width={ren_w}, height={ren_h}, fps={src_info['fps']}, "
+        f"bk.setup_soft_ao_scene(width={ren_w}, height={ren_h}, fps={src_info['fps']}, "
         f"fps_base={src_info['fps_base']}, frame_start=1, frame_end={src_info['frames']}, "
-        f"style={atmo['recommended_style']!r}, bg_color={bg_lit!r}); "
+        f"style={ao_style!r}, bg_color={bg_lit!r}, samples=8); "
         f"bpy.ops.wm.save_as_mainfile(filepath='{blend_out.as_posix()}')"
     )
     subprocess.run(

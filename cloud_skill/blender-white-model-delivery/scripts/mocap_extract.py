@@ -60,8 +60,8 @@ def parse_args():
     ap.add_argument("--cuts", default="", help="Comma-separated 1-based shot start frames (e.g. '1,125,250')")
     ap.add_argument("--depth-domain", choices=("indoor", "outdoor", "none"), default="indoor",
                     help="Depth-Anything-V2 metric checkpoint domain (default: indoor)")
-    ap.add_argument("--depth-size", choices=("Small", "Base", "Large"), default="Large",
-                    help="Depth-Anything-V2 model size (Large recommended on RTX 4090)")
+    ap.add_argument("--depth-size", choices=("Small", "Base", "Large"), default="Small",
+                    help="Depth-Anything-V2 model size (Small is pre-baked in V11.4 Docker, 4x faster & <400MB VRAM!)")
     ap.add_argument("--depth-stride", type=int, default=2,
                     help="Compute metric depth every N frames and linearly interpolate between (default 2 -> ~10s on 4090)")
     ap.add_argument("--max-hand-tracks", type=int, default=4,

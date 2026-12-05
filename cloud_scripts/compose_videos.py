@@ -329,7 +329,7 @@ def detect_letterbox_box(ffmpeg_exe: str, video_path: str, w: int, h: int) -> di
     res = subprocess.run(
         [
             ffmpeg_exe, "-hide_banner", "-i", video_path,
-            "-vf", "fps=1,cropdetect=limit=16:round=2:reset=0",
+            "-vf", "fps=4,cropdetect=limit=16:round=2:reset=0:skip=0",
             "-f", "null", "-",
         ],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -377,9 +377,9 @@ def main():
     p.add_argument("--skip-render", action="store_true", help="Reuse existing PNG sequence in --frames-dir")
     p.add_argument(
         "--comparison-mode",
-        choices=["canvas_1080p", "canvas_1080p_hstack", "vstack_2h"],
-        default="canvas_1080p",
-        help="canvas_1080p (default): top/bottom aspect-preserved inside 1920x1080 canvas; canvas_1080p_hstack: side-by-side inside 1920x1080; vstack_2h: legacy Wx2H",
+        choices=["vstack_2h", "canvas_1080p", "canvas_1080p_hstack"],
+        default="vstack_2h",
+        help="vstack_2h (V11 default): Original TOP + White-Model BOTTOM at full Wx2H; canvas_1080p: 1920x1080 letterboxed; canvas_1080p_hstack: side-by-side 1920x1080",
     )
     args = p.parse_args()
 

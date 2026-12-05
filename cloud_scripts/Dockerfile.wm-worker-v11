@@ -22,7 +22,7 @@ RUN find /opt/wm_cluster/cloud_scripts -name "*.sh" -exec sed -i 's/\r$//' {} + 
 # 2. Pre-install Blender 5.3.0, EGL, FFmpeg, Noto CJK, Node 22, rclone, agy/claude/codex CLIs
 RUN bash /opt/wm_cluster/cloud_scripts/bootstrap_base_image.sh
 
-# 3. Pre-install GPU CUDA Mocap Stack (RTMW3D-X ONNX + YOLOX + MediaPipe + onnxruntime-gpu, NO CPU shadowing!)
+# 3. Pre-install GPU CUDA Mocap Stack (RTMW3D-X + YOLOX + Depth-Anything-V2-Small + MediaPipe + onnxruntime-gpu, 0 runtime downloads!)
 RUN python3 -m pip install --no-cache-dir --upgrade --break-system-packages \
       rtmlib mediapipe transformers accelerate huggingface_hub scipy opencv-python-headless pillow numpy zstandard pproxy \
     && (python3 -m pip uninstall -y --break-system-packages onnxruntime || true) \
@@ -33,7 +33,9 @@ RUN python3 -m pip install --no-cache-dir --upgrade --break-system-packages \
     && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/yolo11n-pose.onnx \
        "https://huggingface.co/MikeLud/ObjectDetectionYOLO11-ONNX/resolve/main/yolo11n-pose.onnx" \
     && curl -fSL --retry 3 -o /opt/wm_cluster/cloud_skill/blender-white-model-delivery/scripts/_models/hand_landmarker.task \
-       "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+       "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
+    && python3 -c "from rtmlib import Wholebody3d; import numpy as np; wb = Wholebody3d(backend='onnxruntime', device='cpu'); wb(np.zeros((256, 256, 3), dtype=np.uint8)); print('PREBAKED_RTMW3D_AND_YOLOX_OK')" \
+    && python3 -c "from transformers import AutoImageProcessor, AutoModelForDepthEstimation; [(AutoImageProcessor.from_pretrained(m), AutoModelForDepthEstimation.from_pretrained(m)) for m in ('depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf', 'depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf')]; print('PREBAKED_DEPTH_SMALL_OK')"
 
 # 4. Pre-install ALL 7 lean V11 white-model + anti-downgrade skills into agy/claude/codex global paths
 RUN mkdir -p /root/.gemini/config/skills /root/.claude /root/.codex /data/workspaces \

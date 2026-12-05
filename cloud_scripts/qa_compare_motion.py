@@ -98,39 +98,53 @@ def make_zoom_crop(bgr: np.ndarray, cx_u: float, cy_v: float, crop_frac: float =
 
 def split_and_trim_panels(frames: list[np.ndarray]) -> tuple[list[np.ndarray], list[np.ndarray], str]:
     """
-    Auto-detect comparison.mp4 layout (`canvas_1080p` top/bottom padded, `canvas_1080p_hstack` left/right padded,
-    or legacy `vstack_2h`) and crop black letterbox/pillarbox margins so active Original & White-Model panels
-    are crisp full-bleed frames for HSV/YOLO/MAD/contact-sheet inspection!
+    Auto-detect comparison.mp4 layout (`vstack_2h` Wx2H, `canvas_1080p` top/bottom padded, or
+    `canvas_1080p_hstack` left/right padded) and crop black letterbox/pillarbox margins SYMMETRICALLY
+    across both halves so Original & White-Model stay 0px-registered even on CinemaScope letterboxed films!
     """
     h_tot, w_tot = frames[0].shape[:2]
-    # Sample 6 frames to detect persistent black border bands
-    s_idx = [int(round(i * (len(frames) - 1) / 5.0)) for i in range(min(6, len(frames)))]
+    # Sample up to 6 frames to detect persistent black border bands
+    s_idx = [int(round(i * (len(frames) - 1) / max(1, min(6, len(frames)) - 1))) for i in range(min(6, len(frames)))]
     acc = np.max(np.stack([frames[i] for i in s_idx], axis=0), axis=0)
     gray_max = np.max(acc, axis=2)
 
-    # Check if top/bottom split (default vstack_2h or canvas_1080p vstack) vs left/right split (hstack)
-    # In 1920x1080 canvas_1080p vstack: left/right 480px columns are pure black; top/bottom halves have active 960x540!
-    # In 1920x1080 canvas_1080p_hstack: top/bottom 270px rows are pure black; left/right halves have active 960x540!
     col_active = np.where(np.max(gray_max, axis=0) > 6)[0]
     row_active = np.where(np.max(gray_max, axis=1) > 6)[0]
-    x0 = int(col_active[0]) if len(col_active) else 0
-    x1 = int(col_active[-1]) + 1 if len(col_active) else w_tot
-    y0 = int(row_active[0]) if len(row_active) else 0
-    y1 = int(row_active[-1]) + 1 if len(row_active) else h_tot
+    ox0 = int(col_active[0]) if len(col_active) else 0
+    ox1 = int(col_active[-1]) + 1 if len(col_active) else w_tot
+    oy0 = int(row_active[0]) if len(row_active) else 0
+    oy1 = int(row_active[-1]) + 1 if len(row_active) else h_tot
 
-    active_w = x1 - x0
-    active_h = y1 - y0
+    active_w = ox1 - ox0
+    active_h = oy1 - oy0
     if active_w > active_h * 2.2:
-        # Side-by-side (left=orig, right=wm)
-        mid_x = x0 + active_w // 2
-        origs = [fr[y0:y1, x0:mid_x] for fr in frames]
-        wms = [fr[y0:y1, mid_x:x1] for fr in frames]
-        return origs, wms, f"hstack_trimmed({mid_x - x0}x{active_h})"
-    # Top/Bottom stacked (top=orig, bottom=wm)
-    mid_y = y0 + active_h // 2
-    origs = [fr[y0:mid_y, x0:x1] for fr in frames]
-    wms = [fr[mid_y:y1, x0:x1] for fr in frames]
-    return origs, wms, f"vstack_trimmed({active_w}x{mid_y - y0})"
+        # Side-by-side (left=orig, right=wm): split at exact horizontal midpoint first, then symmetric inner trim
+        half_w = w_tot // 2
+        comb = np.maximum(gray_max[:, :half_w], gray_max[:, half_w : half_w * 2])
+        ca = np.where(np.max(comb, axis=0) > 6)[0]
+        ra = np.where(np.max(comb, axis=1) > 6)[0]
+        x0 = int(ca[0]) if len(ca) else 0
+        x1 = int(ca[-1]) + 1 if len(ca) else half_w
+        y0 = int(ra[0]) if len(ra) else 0
+        y1 = int(ra[-1]) + 1 if len(ra) else h_tot
+        origs = [fr[y0:y1, x0:x1] for fr in frames]
+        wms = [fr[y0:y1, half_w + x0 : half_w + x1] for fr in frames]
+        return origs, wms, f"hstack_trimmed({x1 - x0}x{y1 - y0})"
+
+    # Top/Bottom stacked (top=orig, bottom=wm):
+    # CRITICAL: Split at exact vertical midpoint `h_tot // 2` FIRST so CinemaScope letterbox bars on BOTH halves
+    # are trimmed with the EXACT same (x0, y0, x1, y1) inside each panel (eliminating 264px vertical misalignment!).
+    half_h = h_tot // 2
+    comb = np.maximum(gray_max[:half_h, :], gray_max[half_h : half_h * 2, :])
+    ca = np.where(np.max(comb, axis=0) > 6)[0]
+    ra = np.where(np.max(comb, axis=1) > 6)[0]
+    x0 = int(ca[0]) if len(ca) else 0
+    x1 = int(ca[-1]) + 1 if len(ca) else w_tot
+    y0 = int(ra[0]) if len(ra) else 0
+    y1 = int(ra[-1]) + 1 if len(ra) else half_h
+    origs = [fr[y0:y1, x0:x1] for fr in frames]
+    wms = [fr[half_h + y0 : half_h + y1, x0:x1] for fr in frames]
+    return origs, wms, f"vstack_trimmed({x1 - x0}x{y1 - y0})"
 
 
 def main():

@@ -245,14 +245,20 @@ chmod 600 "$ENV_FILE"
 cat > /usr/local/bin/wm-keyring-up <<EOF
 # Ensure headless D-Bus + unlocked gnome-keyring-daemon are alive so OAuth tokens
 # persist via standard Freedesktop Secret Service across container ID changes.
+# V11.4: Serialized with flock + atomic env-file write so 6 concurrent agy-worker
+# processes launching simultaneously NEVER race or corrupt /tmp/wm_dbus_${SLOT}.env!
 KEYRING_DIR="\${HOME:-/root}/.local/share/keyrings"
 mkdir -p "\$KEYRING_DIR"
 chmod 700 "\$KEYRING_DIR"
-if [[ ! -f "\$KEYRING_DIR/default" ]]; then
-  printf 'login' > "\$KEYRING_DIR/default"
-fi
-if [[ ! -f "\$KEYRING_DIR/login.keyring" ]]; then
-  cat > "\$KEYRING_DIR/login.keyring" <<'KR'
+DBUS_ENV_FILE="/tmp/wm_dbus_${SLOT}.env"
+LOCK_FILE="/tmp/wm_keyring_${SLOT}.lock"
+(
+  flock -w 15 200 || true
+  if [[ ! -f "\$KEYRING_DIR/default" ]]; then
+    printf 'login' > "\$KEYRING_DIR/default"
+  fi
+  if [[ ! -f "\$KEYRING_DIR/login.keyring" ]]; then
+    cat > "\$KEYRING_DIR/login.keyring" <<'KR'
 [keyring]
 display-name=login
 ctime=1700000000
@@ -260,25 +266,30 @@ mtime=0
 lock-on-idle=false
 lock-after=false
 KR
-  chmod 600 "\$KEYRING_DIR/login.keyring" || true
-fi
-
-DBUS_ENV_FILE="/tmp/wm_dbus_${SLOT}.env"
-if [[ -f "\$DBUS_ENV_FILE" ]]; then
-  source "\$DBUS_ENV_FILE"
-fi
-if [[ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]] || ! kill -0 "\${DBUS_SESSION_BUS_PID:-0}" 2>/dev/null; then
-  if command -v dbus-launch >/dev/null 2>&1; then
-    dbus-launch --sh-syntax > "\$DBUS_ENV_FILE"
-    source "\$DBUS_ENV_FILE"
+    chmod 600 "\$KEYRING_DIR/login.keyring" || true
   fi
-fi
-if command -v gnome-keyring-daemon >/dev/null 2>&1 && ! pgrep -x gnome-keyring-d >/dev/null 2>&1; then
-  eval "\$(printf '' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"
-  export GNOME_KEYRING_CONTROL
+  if [[ -f "\$DBUS_ENV_FILE" ]]; then
+    source "\$DBUS_ENV_FILE" || true
+  fi
+  if [[ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ]] || ! kill -0 "\${DBUS_SESSION_BUS_PID:-0}" 2>/dev/null; then
+    if command -v dbus-launch >/dev/null 2>&1; then
+      TMP_ENV="\${DBUS_ENV_FILE}.tmp.\$\$"
+      dbus-launch --sh-syntax > "\$TMP_ENV"
+      mv -f "\$TMP_ENV" "\$DBUS_ENV_FILE"
+      source "\$DBUS_ENV_FILE"
+    fi
+  fi
+  if command -v gnome-keyring-daemon >/dev/null 2>&1 && ! pgrep -x gnome-keyring-d >/dev/null 2>&1; then
+    eval "\$(printf '' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null || true)"
+  fi
+) 200>"\$LOCK_FILE"
+if [[ -f "\$DBUS_ENV_FILE" ]]; then
+  source "\$DBUS_ENV_FILE" || true
 fi
 EOF
 chmod +x /usr/local/bin/wm-keyring-up
+# Pre-warm D-Bus + gnome-keyring once before parallel worker pool starts!
+source /usr/local/bin/wm-keyring-up || true
 
 cat > /usr/local/bin/agy-worker <<EOF
 #!/usr/bin/env bash

@@ -354,7 +354,7 @@ def setup_soft_ao_scene(
         if hasattr(ee, "gtao_distance"):
             ee.gtao_distance = float(ao_distance)
 
-    is_outdoor = (style == "outdoor_soft_ao")
+    is_outdoor = str(style or "").lower().startswith("outdoor")
     def_bg = (0.86, 0.88, 0.91) if is_outdoor else (0.18, 0.19, 0.21)
     final_bg = tuple(float(c) for c in (bg_color[:3] if bg_color is not None else def_bg))
 

@@ -264,12 +264,12 @@ def build_chinese_tea_bedroom(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0
 def build_colonial_banquet_courtyard(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, floor_z=0.0) -> dict:
     """Warm champagne European colonial banquet courtyard with classical columns, arches, walnut French doors & palms."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
-    # Checkered warm terrazzo courtyard floor
-    B.box("TERRAZZO_TILE", (0.0, 3.0, floor_z - 0.05), (16.0, 14.0, 0.10))
+    # Checkered warm terrazzo courtyard floor (recessed -6mm/-1mm so character shoes at Z=0 NEVER clip!)
+    B.box("TERRAZZO_TILE", (0.0, 3.0, floor_z - 0.056), (16.0, 14.0, 0.10))
     for ix in range(-5, 6):
         for iy in range(-2, 7):
             if (ix + iy) % 2 == 0:
-                B.box("TERRAZZO_INLAY", (ix * 1.4, iy * 1.4, floor_z + 0.004), (1.34, 1.34, 0.008))
+                B.box("TERRAZZO_INLAY", (ix * 1.4, iy * 1.4, floor_z - 0.0035), (1.34, 1.34, 0.005))
     # Rear champagne colonnade facade + cornice + pediment frieze
     B.box("CHAMPAGNE_PLASTER", (0.0, 7.6, floor_z + 2.7), (16.0, 0.35, 5.4))
     B.box("STONE_TRIM", (0.0, 7.38, floor_z + 4.45), (16.2, 0.45, 0.32))
@@ -305,10 +305,10 @@ def build_colonial_hotel_corridor(zone_tag="S2", origin=(0.0, 0.0, 0.0), yaw_deg
     """22m-deep perspective colonial hotel colonnade corridor with sandstone piers, left palms, balustrade & globes."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
     half_w = 2.65
-    # Receding terrazzo walkway + bordered inlay
-    B.box("TERRAZZO_TILE", (0.0, length_y * 0.45, floor_z - 0.05), (half_w * 2.4, length_y + 6.0, 0.10))
-    B.box("TERRAZZO_INLAY", (-half_w + 0.35, length_y * 0.45, floor_z + 0.005), (0.28, length_y + 4.0, 0.01))
-    B.box("TERRAZZO_INLAY", (half_w - 0.35, length_y * 0.45, floor_z + 0.005), (0.28, length_y + 4.0, 0.01))
+    # Receding terrazzo walkway + bordered inlay (top at -1mm -> zero foot BVH clip!)
+    B.box("TERRAZZO_TILE", (0.0, length_y * 0.45, floor_z - 0.056), (half_w * 2.4, length_y + 6.0, 0.10))
+    B.box("TERRAZZO_INLAY", (-half_w + 0.35, length_y * 0.45, floor_z - 0.0035), (0.28, length_y + 4.0, 0.005))
+    B.box("TERRAZZO_INLAY", (half_w - 0.35, length_y * 0.45, floor_z - 0.0035), (0.28, length_y + 4.0, 0.005))
     # Right solid rusticated wall with warm glowing bay windows; Left open colonnade piers + wrought-iron balustrade
     B.box("CHAMPAGNE_PLASTER", (half_w + 0.30, length_y * 0.45, floor_z + 2.35), (0.35, length_y + 6.0, 4.7))
     B.box("CEILING_CREAM", (0.0, length_y * 0.45, floor_z + 4.45), (half_w * 2.5, length_y + 6.0, 0.18))
@@ -388,8 +388,8 @@ def build_retro_hk_office(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, fl
 def build_modern_living_room(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, floor_z=0.0) -> dict:
     """Contemporary colored living room with oak floor, slate accent wall, L-sofa, coffee table, filled bookshelf & curtains."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
-    B.box("FLOOR_OAK", (0.0, 1.5, floor_z - 0.05), (9.5, 8.5, 0.10))
-    B.box("RUG_TEAL", (0.0, 1.4, floor_z + 0.008), (3.6, 2.6, 0.016))
+    B.box("FLOOR_OAK", (0.0, 1.5, floor_z - 0.056), (9.5, 8.5, 0.10))
+    B.box("RUG_TEAL", (0.0, 1.4, floor_z - 0.0035), (3.6, 2.6, 0.005))
     B.box("ACCENT_SLATE_BLUE", (0.0, 5.2, floor_z + 1.80), (9.5, 0.18, 3.6))
     B.box("OFFICE_CREAM", (-4.6, 1.5, floor_z + 1.80), (0.18, 8.5, 3.6))
     B.box("OFFICE_CREAM", (4.6, 1.5, floor_z + 1.80), (0.18, 8.5, 3.6))
@@ -437,12 +437,12 @@ def build_modern_living_room(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0,
 def build_coastal_highway(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, floor_z=0.0, length_y=56.0) -> dict:
     """Daylight coastal highway with double yellow lines, steel guardrail, golden beach, turquoise ocean, cliffs & pines."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
-    # Asphalt road + double yellow center line + white edge stripes
-    B.box("ASPHALT_DAY", (0.0, length_y * 0.35, floor_z - 0.05), (9.5, length_y, 0.10))
-    B.box("ROAD_YELLOW_LINE", (-0.12, length_y * 0.35, floor_z + 0.006), (0.12, length_y, 0.012))
-    B.box("ROAD_YELLOW_LINE", (0.12, length_y * 0.35, floor_z + 0.006), (0.12, length_y, 0.012))
-    B.box("ROAD_WHITE_LINE", (-4.1, length_y * 0.35, floor_z + 0.006), (0.14, length_y, 0.012))
-    B.box("ROAD_WHITE_LINE", (4.1, length_y * 0.35, floor_z + 0.006), (0.14, length_y, 0.012))
+    # Asphalt road + double yellow center line + white edge stripes (top at -1mm -> zero foot BVH clip!)
+    B.box("ASPHALT_DAY", (0.0, length_y * 0.35, floor_z - 0.056), (9.5, length_y, 0.10))
+    B.box("ROAD_YELLOW_LINE", (-0.12, length_y * 0.35, floor_z - 0.0035), (0.12, length_y, 0.005))
+    B.box("ROAD_YELLOW_LINE", (0.12, length_y * 0.35, floor_z - 0.0035), (0.12, length_y, 0.005))
+    B.box("ROAD_WHITE_LINE", (-4.1, length_y * 0.35, floor_z - 0.0035), (0.14, length_y, 0.005))
+    B.box("ROAD_WHITE_LINE", (4.1, length_y * 0.35, floor_z - 0.0035), (0.14, length_y, 0.005))
     # Right side steel guardrail + golden beach + wide turquoise ocean + sunlit sky dome wall
     B.box("STEEL_GUARDRAIL", (4.85, length_y * 0.35, floor_z + 0.68), (0.10, length_y, 0.24))
     for i in range(int(length_y / 3.0)):
@@ -469,11 +469,11 @@ def build_coastal_highway(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, fl
 def build_night_city_road(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.0, floor_z=0.0, length_y=52.0) -> dict:
     """Indigo night urban road with double yellow lines, steel guardrails, warm glowing streetlamps & stepped skyline."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
-    B.box("ASPHALT_NIGHT", (0.0, length_y * 0.35, floor_z - 0.05), (11.0, length_y, 0.10))
-    B.box("ROAD_YELLOW_LINE", (-0.12, length_y * 0.35, floor_z + 0.006), (0.12, length_y, 0.012))
-    B.box("ROAD_YELLOW_LINE", (0.12, length_y * 0.35, floor_z + 0.006), (0.12, length_y, 0.012))
+    B.box("ASPHALT_NIGHT", (0.0, length_y * 0.35, floor_z - 0.056), (11.0, length_y, 0.10))
+    B.box("ROAD_YELLOW_LINE", (-0.12, length_y * 0.35, floor_z - 0.0035), (0.12, length_y, 0.005))
+    B.box("ROAD_YELLOW_LINE", (0.12, length_y * 0.35, floor_z - 0.0035), (0.12, length_y, 0.005))
     for sx in (-4.8, 4.8):
-        B.box("ROAD_WHITE_LINE", (sx * 0.88, length_y * 0.35, floor_z + 0.006), (0.14, length_y, 0.012))
+        B.box("ROAD_WHITE_LINE", (sx * 0.88, length_y * 0.35, floor_z - 0.0035), (0.14, length_y, 0.005))
         B.box("STEEL_GUARDRAIL", (sx * 1.08, length_y * 0.35, floor_z + 0.62), (0.10, length_y, 0.22))
     # Deep indigo night sky walls
     B.box("SKY_NIGHT_INDIGO", (0.0, length_y * 0.88, floor_z + 18.0), (90.0, 0.4, 40.0), emission=0.18)
@@ -503,10 +503,10 @@ def build_shopping_mall_atrium(zone_tag="S1", origin=(0.0, 0.0, 0.0), yaw_deg=0.
     """Sunlit multi-story mall atrium with glazed skylight trusses, colorful storefronts, upper balconies & planter benches."""
     B = _ColoredBatcher(zone_tag, origin=origin, yaw_deg=yaw_deg)
     half_w = 5.6
-    # Light warm concourse floor + geometric tile stripes
-    B.box("MALL_TILE_LIGHT", (0.0, length_y * 0.42, floor_z - 0.05), (half_w * 2.4, length_y + 6.0, 0.10))
+    # Light warm concourse floor + geometric tile stripes (top at -1mm -> zero foot BVH clip!)
+    B.box("MALL_TILE_LIGHT", (0.0, length_y * 0.42, floor_z - 0.056), (half_w * 2.4, length_y + 6.0, 0.10))
     for i in range(int(length_y / 3.2)):
-        B.box("MALL_TILE_ACCENT", (0.0, -2.0 + i * 3.2, floor_z + 0.005), (half_w * 1.9, 0.42, 0.01))
+        B.box("MALL_TILE_ACCENT", (0.0, -2.0 + i * 3.2, floor_z - 0.0035), (half_w * 1.9, 0.42, 0.005))
     # Glazed skylight ceiling + silver structural trusses
     B.box("GLASS_SKYLIGHT", (0.0, length_y * 0.42, floor_z + 8.6), (half_w * 2.3, length_y + 6.0, 0.14), emission=0.32)
     for i in range(int(length_y / 4.0) + 1):

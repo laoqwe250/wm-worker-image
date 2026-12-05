@@ -96,7 +96,7 @@ def get_blender_version_string(blender_exe):
     return m.group(1) if m else "5.3.0"
 
 
-def check_package(zip_path, external_comparison_path, comparison_mode="canvas_1080p"):
+def check_package(zip_path, external_comparison_path, comparison_mode="vstack_2h"):
     errors = []
     warnings = []
 
@@ -306,7 +306,7 @@ def build_package(
     output_dir,
     pkg_id,
     repair=False,
-    comparison_mode="canvas_1080p",
+    comparison_mode="vstack_2h",
     verify_reconstruct=True,
     skip_redline_audit=False,
     verified_audit_json="",
@@ -522,7 +522,7 @@ def main():
     p.add_argument("--output-dir", help="Output directory for the 3-file delivery trio")
     p.add_argument("--id", help="Permanent base package ID, e.g. the_greatest_showman-1")
     p.add_argument("--repair", action="store_true", help="Output {id}-repair.zip + {id}-repair.zip.sha256")
-    p.add_argument("--comparison-mode", choices=["canvas_1080p", "canvas_1080p_hstack", "vstack_2h"], default="canvas_1080p")
+    p.add_argument("--comparison-mode", choices=["vstack_2h", "canvas_1080p", "canvas_1080p_hstack"], default="vstack_2h")
     p.add_argument("--check-only-zip", help="Only run check_package on an existing ZIP")
     p.add_argument("--check-only-comp", help="External comparison.mp4 path when using --check-only-zip")
     p.add_argument("--skip-redline-audit", action="store_true", help="Skip 3D BVH/color red-line audit during packaging")

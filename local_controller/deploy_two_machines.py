@@ -1,0 +1,327 @@
+"""
+deploy_two_machines.py
+One-Click Unattended Provisioner for Machine 1 & Machine 2 from your Windows 2060 PC.
+
+What it does automatically over SSH (supports both AutoDL password SSH and RunPod SSH keys):
+  1. Packs `cloud_skill/` + `cloud_scripts/` into an in-memory tar.gz with Unix LF (`\n`) line endings.
+  2. Uploads to `/opt/wm_cluster` on both cloud RTX 4090 Ubuntu machines in parallel.
+  3. Runs `bootstrap_base_image.sh` (installs Blender 5.3.0 Linux x64, FFmpeg, rclone, pproxy, `agy`,
+     and verifies NVIDIA EGL hardware rendering).
+  4. Runs `init_worker_slot.sh` (`slot_01` + Static ISP #1 on Machine 1; `slot_02` + Static ISP #2 on Machine 2),
+     mounting persistent `/workspace` or `/root/autodl-fs` keyrings & `.gemini` config.
+  5. Checks whether each machine's `agy-worker` is already authenticated or prints the exact command
+     to complete the one-time Remote SSH OAuth sign-in.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
+import json
+from pathlib import Path
+import shlex
+import sys
+import tarfile
+import paramiko
+
+
+TEXT_EXTS = {".sh", ".py", ".md", ".json", ".txt", ".yaml", ".yml"}
+
+
+def build_lf_bundle(project_root: Path) -> bytes:
+    """Create a clean tar.gz converting CRLF -> LF on text/script files so Ubuntu bash never fails."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for folder in ("cloud_skill", "cloud_scripts"):
+            src_dir = project_root / folder
+            for fp in sorted(src_dir.rglob("*")):
+                if "__pycache__" in fp.parts or fp.suffix == ".pyc":
+                    continue
+                rel = fp.relative_to(project_root).as_posix()
+                ti = tarfile.TarInfo(name=rel)
+                if fp.is_dir():
+                    ti.type = tarfile.DIRTYPE
+                    ti.mode = 0o755
+                    tf.addfile(ti)
+                else:
+                    raw = fp.read_bytes()
+                    if fp.suffix.lower() in TEXT_EXTS:
+                        raw = raw.replace(b"\r\n", b"\n")
+                    ti.size = len(raw)
+                    ti.mode = 0o755 if fp.suffix in (".sh", ".py") else 0o644
+                    tf.addfile(ti, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def connect_ssh(m: dict) -> paramiko.SSHClient:
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    kwargs = {
+        "hostname": m["ssh_host"],
+        "port": int(m.get("ssh_port", 22)),
+        "username": m.get("ssh_user", "root"),
+        "timeout": 20,
+    }
+    key_path = m.get("ssh_key_path", "").strip()
+    pwd = m.get("ssh_password", "").strip()
+    if key_path:
+        kwargs["key_filename"] = str(Path(key_path).expanduser())
+    if pwd:
+        kwargs["password"] = pwd
+    kwargs["banner_timeout"] = 30
+    kwargs["auth_timeout"] = 25
+    for attempt in range(1, 5):
+        try:
+            client.connect(**kwargs)
+            tr = client.get_transport()
+            if tr is not None:
+                tr.set_keepalive(30)
+            return client
+        except Exception:
+            if attempt == 4:
+                raise
+            import time
+            time.sleep(2.0)
+    return client
+
+
+def run_remote(client: paramiko.SSHClient, cmd: str, prefix: str) -> tuple[int, str]:
+    stdin, stdout, stderr = client.exec_command(cmd, get_pty=False)
+    stdin.close()
+    out_lines = []
+    for line in iter(stdout.readline, ""):
+        s = line.rstrip("\r\n")
+        print(f"[{prefix}] {s}", flush=True)
+        out_lines.append(s)
+    err = stderr.read().decode("utf-8", errors="replace").strip()
+    if err:
+        for el in err.splitlines():
+            print(f"[{prefix}][stderr] {el}", flush=True)
+        out_lines.append(err)
+    rc = stdout.channel.recv_exit_status()
+    return rc, "\n".join(out_lines)
+
+
+def provision_one_machine(
+    m: dict,
+    bundle_bytes: bytes,
+    project_root: Path,
+    skip_bootstrap: bool,
+    seal_image: bool,
+    backup_slots_only: bool,
+) -> dict:
+    name = m["name"]
+    slot = m["slot"]
+    if not m.get("ssh_host"):
+        return {"name": name, "status": "SKIPPED", "reason": "ssh_host is empty in cluster_config.json"}
+
+    local_slot_dir = project_root / "persisted_slots"
+    local_slot_dir.mkdir(parents=True, exist_ok=True)
+    local_slot_tar = local_slot_dir / f"{slot}.tar.gz"
+    persist_root = (m.get("persist_root") or "/workspace/wm_cluster").strip().rstrip("/")
+
+    client = connect_ssh(m)
+    try:
+        if backup_slots_only:
+            remote_tar = f"/tmp/{slot}_backup.tar.gz"
+            rc, _ = run_remote(
+                client,
+                f"tar -czf {remote_tar} -C {persist_root}/slots {slot} && ls -lh {remote_tar}",
+                name,
+            )
+            if rc != 0:
+                raise RuntimeError(f"Failed to pack remote slot {persist_root}/slots/{slot}")
+            sftp = client.open_sftp()
+            sftp.get(remote_tar, str(local_slot_tar))
+            sftp.close()
+            run_remote(client, f"rm -f {remote_tar}", name)
+            return {"name": name, "slot": slot, "status": "SLOT_BACKED_UP", "local_backup": str(local_slot_tar)}
+
+        sftp = client.open_sftp()
+        try:
+            sftp.mkdir("/opt/wm_cluster")
+        except IOError:
+            pass
+        with sftp.file("/tmp/wm_cluster_bundle.tar.gz", "wb") as rf:
+            rf.write(bundle_bytes)
+
+        # If we have a local opaque Linux slot backup (created on wm-slot-XX), restore it automatically
+        # so pods without a $7/mo Network Volume still boot pre-authenticated across any datacenter!
+        has_slot_backup = local_slot_tar.is_file() and local_slot_tar.stat().st_size > 0
+        if has_slot_backup:
+            sftp.put(str(local_slot_tar), f"/tmp/{slot}_restore.tar.gz")
+
+        # Sync cloud object storage rclone.conf (0-proxy-traffic R2/S3/OSS direct pull+push!) if configured
+        rclone_conf_local = project_root / "rclone.conf"
+        has_rclone_conf = rclone_conf_local.is_file() and rclone_conf_local.stat().st_size > 0
+        if has_rclone_conf:
+            raw_rc = rclone_conf_local.read_bytes().replace(b"\r\n", b"\n")
+            with sftp.file("/tmp/wm_rclone.conf", "wb") as rf_rc:
+                rf_rc.write(raw_rc)
+        sftp.close()
+
+        rc, _ = run_remote(
+            client,
+            "mkdir -p /opt/wm_cluster && tar -xzf /tmp/wm_cluster_bundle.tar.gz -C /opt/wm_cluster && rm -f /tmp/wm_cluster_bundle.tar.gz",
+            name,
+        )
+        if rc != 0:
+            raise RuntimeError("Failed to unpack /opt/wm_cluster bundle")
+
+        if has_rclone_conf:
+            run_remote(
+                client,
+                "mkdir -p /root/.config/rclone && mv -f /tmp/wm_rclone.conf /root/.config/rclone/rclone.conf && chmod 600 /root/.config/rclone/rclone.conf",
+                name,
+            )
+
+        if has_slot_backup:
+            run_remote(
+                client,
+                f"mkdir -p {persist_root}/slots && "
+                f"[ ! -d {persist_root}/slots/{slot}/dot_gemini ] && tar -xzf /tmp/{slot}_restore.tar.gz -C {persist_root}/slots || true; "
+                f"rm -f /tmp/{slot}_restore.tar.gz",
+                name,
+            )
+
+        if seal_image:
+            rc, _ = run_remote(client, "bash /opt/wm_cluster/cloud_scripts/bootstrap_base_image.sh --seal-image", name)
+            if rc != 0:
+                raise RuntimeError("--seal-image failed")
+            return {"name": name, "status": "SEALED"}
+
+        # Determine if install proxy is needed during bootstrap (e.g. AutoDL mainland China)
+        install_proxy = m.get("transit_proxy", "").strip() or m.get("static_isp_proxy", "").strip()
+        if not skip_bootstrap:
+            proxy_arg = f"--proxy {shlex.quote(install_proxy)}" if m.get("transit_proxy", "").strip() else ""
+            rc, _ = run_remote(
+                client,
+                f"bash /opt/wm_cluster/cloud_scripts/bootstrap_base_image.sh {proxy_arg}",
+                name,
+            )
+            if rc != 0:
+                raise RuntimeError("bootstrap_base_image.sh exited with non-zero code")
+
+        # Initialize slot + persistent storage + static IP wrapper
+        slot_cmd_parts = [
+            "bash", "/opt/wm_cluster/cloud_scripts/init_worker_slot.sh",
+            "--slot", shlex.quote(m["slot"]),
+        ]
+        if m.get("persist_root", "").strip():
+            slot_cmd_parts += ["--persist-root", shlex.quote(m["persist_root"].strip())]
+        if m.get("static_isp_proxy", "").strip():
+            slot_cmd_parts += ["--static-proxy", shlex.quote(m["static_isp_proxy"].strip())]
+        if m.get("transit_proxy", "").strip():
+            slot_cmd_parts += ["--transit-proxy", shlex.quote(m["transit_proxy"].strip())]
+        if m.get("gemini_api_key", "").strip():
+            slot_cmd_parts += ["--api-key", shlex.quote(m["gemini_api_key"].strip())]
+        if m.get("anthropic_api_key", "").strip():
+            slot_cmd_parts += ["--anthropic-api-key", shlex.quote(m["anthropic_api_key"].strip())]
+        if m.get("anthropic_base_url", "").strip():
+            slot_cmd_parts += ["--anthropic-base-url", shlex.quote(m["anthropic_base_url"].strip())]
+        if m.get("openai_api_key", "").strip():
+            slot_cmd_parts += ["--openai-api-key", shlex.quote(m["openai_api_key"].strip())]
+        if m.get("openai_base_url", "").strip():
+            slot_cmd_parts += ["--openai-base-url", shlex.quote(m["openai_base_url"].strip())]
+
+        rc, slot_out = run_remote(client, " ".join(slot_cmd_parts), name)
+        if rc != 0:
+            raise RuntimeError("init_worker_slot.sh failed")
+
+        # Check headless auth readiness across ALL 3 engines (agy + claude + codex)
+        _, agy_out = run_remote(
+            client,
+            '/usr/local/bin/agy-worker -p "Reply with exactly READY" --output-format json 2>&1 || true',
+            name,
+        )
+        agy_ready = '"status":"SUCCESS"' in agy_out.replace(" ", "") or "READY" in agy_out
+
+        _, claude_out = run_remote(
+            client,
+            'timeout 25 /usr/local/bin/claude-worker -p "Reply READY" --output-format json 2>&1 || true',
+            name,
+        )
+        claude_ready = '"is_error":false' in claude_out.replace(" ", "") or (
+            "READY" in claude_out and "Invalid API key" not in claude_out and "Please run /login" not in claude_out
+        )
+
+        _, codex_out = run_remote(
+            client,
+            'test -s /root/.codex/auth.json -o -n "${OPENAI_API_KEY:-}" && echo CODEX_CRED_PRESENT || echo CODEX_NEEDS_LOGIN',
+            name,
+        )
+        codex_ready = "CODEX_CRED_PRESENT" in codex_out or bool(m.get("openai_api_key", "").strip())
+
+        any_ready = agy_ready or claude_ready or codex_ready
+        return {
+            "name": name,
+            "slot": m["slot"],
+            "ssh": f"ssh -p {m.get('ssh_port', 22)} {m.get('ssh_user', 'root')}@{m['ssh_host']}",
+            "status": "READY" if any_ready else "NEEDS_ONE_TIME_OAUTH",
+            "auth_ready": any_ready,
+            "engines_ready": {
+                "agy": agy_ready,
+                "claude": claude_ready,
+                "codex": codex_ready,
+            },
+        }
+    finally:
+        client.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Deploy & configure both cloud RTX 4090 machines in parallel")
+    ap.add_argument("--config", default=str(Path(__file__).resolve().parent.parent / "cluster_config.json"))
+    ap.add_argument("--only", default="", help="Optional: deploy only machine_01 or machine_02")
+    ap.add_argument("--skip-bootstrap", action="store_true", help="Skip base software install (when booting from saved custom image)")
+    ap.add_argument("--seal-image", action="store_true", help="Purge auth tokens before saving template image")
+    ap.add_argument("--backup-slots", action="store_true", help="Pull Linux encrypted slot_XX auth folder before terminating non-Network-Volume pods")
+    args = ap.parse_args()
+
+    project_root = Path(__file__).resolve().parent.parent
+    cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    machines = [m for m in cfg["machines"] if (not args.only or m["name"] == args.only) and m.get("ssh_host", "").strip()]
+    eff_skip_bootstrap = bool(args.skip_bootstrap or cfg.get("prebaked_image", False))
+
+    bundle = b"" if args.backup_slots else build_lf_bundle(project_root)
+    print(f"Provisioning {len(machines)} live machine(s) (skip_bootstrap={eff_skip_bootstrap})...")
+
+    results = []
+    with ThreadPoolExecutor(max_workers=max(1, min(len(machines), 24))) as pool:
+        futs = {
+            pool.submit(
+                provision_one_machine,
+                m,
+                bundle,
+                project_root,
+                eff_skip_bootstrap,
+                args.seal_image,
+                args.backup_slots,
+            ): m["name"]
+            for m in machines
+        }
+        for fut in as_completed(futs):
+            mname = futs[fut]
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                results.append({"name": mname, "status": "ERROR", "error": str(exc)})
+
+    print("\n=== DEPLOYMENT SUMMARY ===")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+    for r in results:
+        if r.get("status") in ("SKIPPED", "ERROR", "SLOT_BACKED_UP") or not r.get("slot") or not r.get("ssh"):
+            continue
+        eng_map = r.get("engines_ready") or {}
+        missing = [k for k in ("agy", "claude", "codex") if not eng_map.get(k)]
+        if missing:
+            print(
+                f"\n[LOGIN TIPS] {r['name']} ({r['slot']}) — SSH: {r['ssh']}\n"
+                f"  - agy (Google AI Ultra):    agy-worker                       (open URL in AdsPower {r['slot']})\n"
+                f"  - Claude Code (Max/Pro):    claude-worker                    (or set anthropic_api_key in cluster_config.json)\n"
+                f"  - OpenAI Codex (Plus/Pro):  codex-worker login --device-auth (or set openai_api_key in cluster_config.json)\n"
+                f"  After signing in, run `--backup-slots` so all 3 logins persist in persisted_slots/{r['slot']}.tar.gz!"
+            )
+
+
+if __name__ == "__main__":
+    main()
