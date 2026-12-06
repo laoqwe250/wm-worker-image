@@ -391,7 +391,9 @@ if __name__ == "__main__":
 # 2) Strict full-frame audits (step=1, invoked inside Blender):
 #    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'audit_alignment_2d.py'} -- --mocap {v125_dir / 'mocap_raw.json'} --out-json {scratch_dir / 'alignment_report.json'} --out-overlay {scratch_dir / 'alignment_overlay.jpg'} --step 1 --strict
 #    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'audit_blend_redlines.py'} -- --step 1 --strict --tier {tier_code} --json-out {scratch_dir / 'audit_report.json'}
-# 3) Single 1080p render + scene.json + V1.1 zip + pixel QA:
+# 3) Cloud V12.10 default (--auto-pack): STOP after step 2 outputs AUDIT_REDLINES_OK (error_count==0)!
+#    run_machine_worker.py runs compose/export/pack/qa automatically with 0 LLM tokens & frees the account slot.
+#    Only run these manually in local mode or when --no-auto-pack is passed:
 #    python3 {skill_scripts_dir / 'compose_videos.py'} --blend {blend_out} --source {orig_mp4} --package-root {staging_dir} --comparison-mode vstack_2h
 #    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'export_scene_json.py'} -- --package-root {staging_dir} --id {shot_id} --source-width {width} --source-height {height}
 #    python3 {skill_scripts_dir / 'build_and_check_package.py'} --staging {staging_dir} --output-dir {delivery_dir} --id {shot_id} --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}

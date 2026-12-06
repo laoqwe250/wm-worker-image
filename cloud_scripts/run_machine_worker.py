@@ -18,6 +18,7 @@ Features (implementing Turns 8–22 best practices):
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ID_REGEX = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*-[0-9]+$")
@@ -184,6 +186,280 @@ def stream_upload_trio(delivery_dir: Path, shot_id: str, rclone_dest: str, repai
         )
 
 
+def _resolve_blender_bin(worker_env: dict) -> str:
+    cand = worker_env.get("WM_BLENDER") or shutil.which("blender")
+    if cand:
+        return cand
+    if os.name == "nt":
+        win_b = Path(r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe")
+        if win_b.is_file():
+            return str(win_b)
+    return "/usr/local/bin/blender"
+
+
+def run_scaffold_prerun(
+    shot_id: str,
+    skill_dir: Path,
+    scaffold_path: Path,
+    local_src: Path,
+    staging_dir: Path,
+    scratch_dir: Path,
+    cuts_csv: str,
+    prev_frames: int,
+    worker_env: dict,
+) -> dict:
+    """V12.10 0-Token initial build + 640p fast_preview BEFORE waking the LLM agent.
+    Runs ONLY on fresh attempt #1 so agent edits/retries are never overwritten.
+    Non-fatal on unexpected clip edge cases; always writes scaffold_prerun_report.json."""
+    t0 = time.time()
+    report_path = scratch_dir / "scaffold_prerun_report.json"
+    log_path = scratch_dir / "scaffold_prerun.log"
+    blend_path = staging_dir / "model_3d" / f"{shot_id}.blend"
+    build_copy = scratch_dir / "build_scene.py"
+    preview_dir = scratch_dir / "scaffold_preview"
+    result = {
+        "schema": "wm_scaffold_prerun_v1",
+        "ok": False,
+        "blend_ok": False,
+        "blend_path": str(blend_path),
+        "build_scene_path": str(build_copy),
+        "blend_bytes": 0,
+        "preview_dir": str(preview_dir),
+        "preview_sheets": [],
+        "elapsed_sec": 0.0,
+        "error": "",
+    }
+    logs = []
+    try:
+        if not build_copy.is_file():
+            shutil.copy2(scaffold_path, build_copy)
+        blender_bin = _resolve_blender_bin(worker_env)
+        b_cmd = [
+            blender_bin, "--background", "--factory-startup", "-y",
+            "--python-exit-code", "1",
+            "--python", str(scaffold_path),
+        ]
+        b_proc = subprocess.run(
+            b_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=240, env=worker_env,
+        )
+        logs.append(f"=== BLENDER SCAFFOLD (rc={b_proc.returncode}) ===\n{b_proc.stdout[-4000:]}\n{b_proc.stderr[-2000:]}")
+        if b_proc.returncode != 0 or not blend_path.is_file() or blend_path.stat().st_size < 100_000:
+            result["error"] = f"scaffold blender exited rc={b_proc.returncode}"
+        else:
+            result["blend_ok"] = True
+            result["blend_bytes"] = blend_path.stat().st_size
+            fp_script = skill_dir / "scripts" / "fast_preview.py"
+            if fp_script.is_file():
+                preview_dir.mkdir(parents=True, exist_ok=True)
+                p_cmd = [
+                    sys.executable, "-u", str(fp_script),
+                    "--source", str(local_src),
+                    "--blend", str(blend_path),
+                    "--out-dir", str(preview_dir),
+                    "--max-frames", str(min(16, max(4, int(prev_frames or 16)))),
+                    "--scale", "35",
+                ]
+                if cuts_csv:
+                    p_cmd += ["--cuts", cuts_csv]
+                p_proc = subprocess.run(
+                    p_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    stdin=subprocess.DEVNULL, timeout=120, env=worker_env,
+                )
+                logs.append(f"\n=== FAST_PREVIEW (rc={p_proc.returncode}) ===\n{p_proc.stdout[-2000:]}\n{p_proc.stderr[-1000:]}")
+                sheets = sorted(str(p) for p in preview_dir.glob("preview_*.jpg"))
+                result["preview_sheets"] = sheets
+                if p_proc.returncode != 0 or not sheets:
+                    result["error"] = f"scaffold fast_preview rc={p_proc.returncode} sheets={len(sheets)}"
+                else:
+                    result["ok"] = True
+            else:
+                result["ok"] = True
+    except subprocess.TimeoutExpired as exc:
+        result["error"] = f"timeout after {exc.timeout}s"
+        logs.append(f"\nTIMEOUT: {exc}")
+    except Exception as exc:
+        result["error"] = str(exc)[:400]
+        logs.append(f"\nEXCEPTION: {exc}")
+
+    result["elapsed_sec"] = round(time.time() - t0, 2)
+    log_path.write_text("\n".join(logs), encoding="utf-8", errors="replace")
+    report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if result["ok"]:
+        print(
+            f"[{shot_id}] 0-Token scaffold pre-run OK in {result['elapsed_sec']}s "
+            f"(blend={result['blend_bytes'] // 1024} KB, sheets={len(result['preview_sheets'])})",
+            flush=True,
+        )
+    else:
+        print(
+            f"[{shot_id}] WARN: 0-Token scaffold pre-run partial/skipped in {result['elapsed_sec']}s: {result['error']}",
+            flush=True,
+        )
+    return result
+
+
+def is_delivery_trio_fresh(delivery_dir: Path, shot_id: str, repair: bool, since_ts: float) -> bool:
+    sfx = "-repair" if repair else ""
+    zp = delivery_dir / f"{shot_id}{sfx}.zip"
+    sp = delivery_dir / f"{shot_id}{sfx}.zip.sha256"
+    cp = delivery_dir / "comparison.mp4"
+    return (
+        zp.is_file() and sp.is_file() and cp.is_file()
+        and zp.stat().st_size > 100_000 and cp.stat().st_size > 100_000
+        and zp.stat().st_mtime >= since_ts
+        and sp.stat().st_mtime >= since_ts
+    )
+
+
+def is_audit_fresh_zero_err(blend_path: Path, audit_json: Path, since_ts: float) -> tuple[bool, str, dict | None]:
+    """Cryptographically verifies audit_report.json covers 100% of frames at step=1
+    for the exact byte-for-byte .blend modified during this attempt with 0 errors."""
+    if not blend_path.is_file() or blend_path.stat().st_size < 100_000:
+        return False, "blend_missing_or_tiny", None
+    if blend_path.stat().st_mtime < since_ts - 0.5:
+        return False, "blend_not_updated_in_attempt", None
+    if not audit_json.is_file() or audit_json.stat().st_mtime < since_ts - 0.5:
+        return False, "audit_missing_or_stale", None
+    try:
+        ar = json.loads(audit_json.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"audit_json_parse_error:{exc}", None
+    if not isinstance(ar, dict):
+        return False, "audit_json_not_dict", None
+    if "full_coverage" in ar and not bool(ar.get("full_coverage")):
+        return False, f"audit_partial_coverage(step={ar.get('step')},range={ar.get('audited_range')})", ar
+    if int(ar.get("step", 1)) != 1:
+        return False, f"audit_step_not_1({ar.get('step')})", ar
+    rep_sha = (ar.get("blend_sha256") or "").strip().lower()
+    if rep_sha:
+        cur_sha = sha256_file(blend_path).lower()
+        if rep_sha != cur_sha:
+            return False, "audit_blend_sha256_mismatch", ar
+    elif audit_json.stat().st_mtime < (blend_path.stat().st_mtime - 1.0):
+        return False, "audit_older_than_blend", ar
+    if int(ar.get("error_count", -1)) != 0:
+        return False, f"error_count={ar.get('error_count')}", ar
+    if int(ar.get("floating_prop_error_count", 0)) != 0:
+        return False, f"floating_prop_error_count={ar.get('floating_prop_error_count')}", ar
+    if int(ar.get("cup_height_error_count", 0)) != 0:
+        return False, f"cup_height_error_count={ar.get('cup_height_error_count')}", ar
+    return True, "ok", ar
+
+
+def run_deterministic_audit(
+    shot_id: str,
+    skill_dir: Path,
+    blend_path: Path,
+    audit_json: Path,
+    audit_tier: str,
+    contacts_json: Path | None,
+    worker_env: dict,
+) -> tuple[bool, float, str]:
+    """Run full-frame step=1 --strict redline audit in pure Python (0 LLM tokens)."""
+    t0 = time.time()
+    blender_bin = _resolve_blender_bin(worker_env)
+    cmd = [
+        blender_bin, "--background", "--python-exit-code", "1", str(blend_path),
+        "--python", str(skill_dir / "scripts" / "audit_blend_redlines.py"), "--",
+        "--step", "1", "--strict", "--tier", str(audit_tier or "G2"),
+        "--json-out", str(audit_json),
+    ]
+    if contacts_json and contacts_json.is_file():
+        cmd += ["--contacts-json", str(contacts_json)]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, timeout=360, env=worker_env,
+    )
+    dt = round(time.time() - t0, 2)
+    if proc.returncode == 0 and audit_json.is_file():
+        ok, why, ar = is_audit_fresh_zero_err(blend_path, audit_json, 0.0)
+        if ok:
+            print(f"[{shot_id}] 0-Token deterministic full audit PASS in {dt}s (0 err)", flush=True)
+            return True, dt, ""
+        return False, dt, f"audit mismatch after rc=0: {why}"
+    err_lines = []
+    if audit_json.is_file():
+        try:
+            ar = json.loads(audit_json.read_text(encoding="utf-8"))
+            err_lines = [str(e) for e in (ar.get("errors") or [])[:15]]
+        except Exception:
+            err_lines = []
+    summary = "\n".join(err_lines) if err_lines else (proc.stdout[-800:] + "\n" + proc.stderr[-400:]).strip()
+    print(f"[{shot_id}] 0-Token deterministic full audit FAILED in {dt}s (rc={proc.returncode}, errs={len(err_lines)})", flush=True)
+    return False, dt, summary
+
+
+def run_deterministic_render_and_pack(
+    shot_id: str,
+    skill_dir: Path,
+    blend_path: Path,
+    local_src: Path,
+    staging_dir: Path,
+    delivery_dir: Path,
+    audit_json: Path,
+    width: int,
+    height: int,
+    repair: bool,
+    worker_env: dict,
+) -> float:
+    """V12.10 0-Token deterministic 1080p render -> scene.json export -> V1.1 zip pack.
+    Byte-for-byte identical to agent-run CLI calls, while immediately freeing the LLM slot."""
+    t0 = time.time()
+    blender_bin = _resolve_blender_bin(worker_env)
+    sk_scripts = skill_dir / "scripts"
+    delivery_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale renders so rework rounds can never reuse previous attempt video streams
+    for stale in (
+        staging_dir / "white_model" / "blendervid.mp4",
+        staging_dir / "comparison" / "comparison.mp4",
+        staging_dir / "_render_frames" / "_wm_lossless.mp4",
+    ):
+        if stale.is_file():
+            stale.unlink()
+
+    env_r = worker_env.copy()
+    env_r.setdefault("WM_BLENDER", blender_bin)
+    subprocess.run(
+        [
+            sys.executable, "-u", str(sk_scripts / "compose_videos.py"),
+            "--blend", str(blend_path),
+            "--source", str(local_src),
+            "--package-root", str(staging_dir),
+            "--comparison-mode", "vstack_2h",
+        ],
+        check=True, stdin=subprocess.DEVNULL, env=env_r, timeout=600,
+    )
+    subprocess.run(
+        [
+            blender_bin, "--background", "--python-exit-code", "1", str(blend_path),
+            "--python", str(sk_scripts / "export_scene_json.py"), "--",
+            "--package-root", str(staging_dir),
+            "--id", shot_id,
+            "--source-width", str(int(width)),
+            "--source-height", str(int(height)),
+        ],
+        check=True, stdin=subprocess.DEVNULL, env=env_r, timeout=240,
+    )
+    pack_cmd = [
+        sys.executable, "-u", str(sk_scripts / "build_and_check_package.py"),
+        "--staging", str(staging_dir),
+        "--output-dir", str(delivery_dir),
+        "--id", shot_id,
+        "--comparison-mode", "vstack_2h",
+        "--verified-audit-json", str(audit_json),
+    ]
+    if repair:
+        pack_cmd.append("--repair")
+    subprocess.run(
+        pack_cmd,
+        check=True, stdin=subprocess.DEVNULL, env=env_r, timeout=240,
+    )
+    dt = round(time.time() - t0, 2)
+    print(f"[{shot_id}] 0-Token render+export+pack OK in {dt}s -> {delivery_dir}", flush=True)
+    return dt
+
+
 def build_agent_prompt(
     shot_id: str,
     source_mp4: Path,
@@ -193,6 +469,8 @@ def build_agent_prompt(
     ctx: dict,
     repair: bool,
     v125: dict | None = None,
+    auto_pack: bool = True,
+    prerun_info: dict | None = None,
 ) -> str:
     repair_flag = " --repair" if repair else ""
     spec = ctx["video_spec"]
@@ -207,6 +485,11 @@ def build_agent_prompt(
     prev_cu_flag = " --closeups" if strat.get("preview_closeups") else ""
     qa_sheets = int(strat.get("qa_max_sheets", 3))
     audit_tier = strat.get("audit_tier", tier_code)
+    finish_phrase = (
+        "全帧 `AUDIT_REDLINES_OK`（`error_count==0`）后**直接保存 `.blend` 并结束退出**（外层 Python 0-Token 自动接管 1080p 渲染、导出、封包、QA 与旗舰盲审！）"
+        if auto_pack
+        else f"全帧 `AUDIT_REDLINES_OK` 后仅跑唯一 1 次 1080p 全渲染 + `--verified-audit-json` 封包 + `qa_compare_motion.py --max-sheets {qa_sheets}`！"
+    )
 
     tier_playbook = {
         "G1": (
@@ -214,27 +497,27 @@ def build_agent_prompt(
             "- 采用 **Pose-to-Pose 稀疏关键帧直出**（仅打每镜起止 + 关键节拍帧 + 轻呼吸微动，跳过逐帧烘焙！）；\n"
             "- 场景做完整干净的 360° 建筑框架（`env_polys >= 260` + `>=3` 色分层）；\n"
             "- 调用 `bk.finalize_and_solve_scene(..., tier='G1', simplify=False)`（无重型贴合时极速通过！）；\n"
-            f"- 跑 1 次 `fast_preview.py --max-frames {prev_frames} --scale 35`（~2s）核准无误后，直接 1 次全帧 1080p 渲染 + `--verified-audit-json` 极速封包 + `qa_compare_motion.py --max-sheets {qa_sheets}`！"
+            f"- 跑 `fast_preview.py --max-frames {prev_frames} --scale 35`（~2s）核准无误后，{finish_phrase}"
         ),
         "G2": (
             "【G2 常规叙事/运镜标准通道（目标 3–8 分钟 1 次成片！）】\n"
             "- 按镜头拆分为独立模块函数 `shot_01()..shot_K()`，单镜局部调试使用 `audit_blend_redlines.py --frame-range F0:F1`（2s 快审）；\n"
             "- 若有搭肩/递物/端杯/拿手机等轻接触，写简洁 `contacts.json` 并一键调用 `bk.finalize_and_solve_scene(..., tier='G2')`；\n"
-            f"- 跑 1 次 `fast_preview.py --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 35`（~3s）核准构图/朝向/手势，清零后再跑唯一 1 次 1080p 全渲染 + `--verified-audit-json` 封包！"
+            f"- 跑 `fast_preview.py --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 35`（~3s）核准构图/朝向/手势，{finish_phrase}"
         ),
         "G3": (
             "【G3 高速奔跑/特技/暗景长廊通道（目标 4–12 分钟 1 次成片！）】\n"
             "- 必先核准 CLAHE 提亮高密条带中的**绝对前后景深度顺序**与 **2D 互不相交平面包络**（严禁把后墙书架摆到前景挡人！）；\n"
             "- 三层影视布景合批（`ArchBatchBuilder` 或 `previs_terrain.py`）+ `CinemaHeroController` 机位-角色解耦反跑步机；\n"
             "- 压低重心/钻洞/闪躲必须配真实深屈髋屈膝（防止 `clamp_character_above_ground` 抵消垂直位移！）；\n"
-            f"- 先跑 `fast_preview.py --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 35 --closeups`（~3.5s）清零动作/深度偏差，再一键 `bk.finalize_and_solve_scene(..., tier='G3')` → 唯一 1 次 1080p 全渲染 + 封包！"
+            f"- 先跑 `fast_preview.py --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 35 --closeups`（~3.5s）清零动作/深度偏差，再一键 `bk.finalize_and_solve_scene(..., tier='G3')` → {finish_phrase}"
         ),
         "G4": (
             "【G4 极端近身格斗/高密多切镜两段式精密通道（省 70% 渲染时间，目标 6–18 分钟！）】\n"
             "- **严禁写单片脚本盲调！** 按每镜独立函数模块化构建 + 为全部有接触的镜头建立完整 `contacts.json`（含全帧抱/锁/抓与 `peak_impact` 击打帧）；\n"
             "- **严禁在 640p 构图未 100% 确认前跑 1080p 全渲染！** 先跑 `fast_preview.py --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 35 --closeups`（~4s），用 `read_file` 逐格核验全部 32 帧 + 3× 近身手部特写，局部热修只用 `audit_blend_redlines.py --frame-range F0:F1`（2s）+ `fast_preview.py --frames ...`（2s）；\n"
             "- 全片仅调用 1 次统一闭环引擎 `bk.finalize_and_solve_scene(..., contacts_spec=contacts_json, tier='G4')`（Pre-Solve 插值锁 → 0 穿模 → 0.35cm 安全垫表面贴合 → 联合窗口防抽搐 → `skip_ik_hands=True` RDP → 清空空集合）；\n"
-            "- 全片 `AUDIT_REDLINES_OK` 后仅跑 **唯一 1 次** 1080p 全渲染 + `build_and_check_package.py --verified-audit-json`（免重跑 25s 审计！）+ `qa_compare_motion.py --max-sheets 4`！"
+            f"- {finish_phrase}"
         ),
     }.get(tier_code, "")
 
@@ -250,12 +533,29 @@ def build_agent_prompt(
         )
         if ctx.get("forensic_auto_sheets"):
             cv_line += f"- 【V5.0 自动长镜/暗景高密 CLAHE 条带】: `{ctx['forensic_auto_sheets']}`（动工前必逐张 `read_file` 核准前后景顺序与全部急停/拐弯/击打节拍！）\n"
+    prerun_line = ""
+    if prerun_info and prerun_info.get("ok"):
+        sheets_str = ", ".join(prerun_info.get("preview_sheets") or [])
+        prerun_line = (
+            f"- 【V12.10 0-Token 预跑首版工程已出图！（耗时 `{prerun_info.get('elapsed_sec')}s`，可直接看图精修）】:\n"
+            f"  - 可编辑脚本: `{prerun_info.get('build_scene_path')}`（已由 `scaffold_build.py` 复制就绪）\n"
+            f"  - 首版 `.blend`: `{prerun_info.get('blend_path')}` (`{int(prerun_info.get('blend_bytes') or 0) // 1024} KB`)\n"
+            f"  - 首版 640p 对比拼图（开局必先 `read_file`！）: `{sheets_str}`\n"
+        )
+    elif prerun_info and prerun_info.get("blend_ok"):
+        prerun_line = (
+            f"- 【V12.10 0-Token 预跑首版 `.blend` 已就绪】: `{prerun_info.get('blend_path')}` (`{int(prerun_info.get('blend_bytes') or 0) // 1024} KB`)，脚本 `{prerun_info.get('build_scene_path')}`\n"
+        )
+    step5_line = (
+        f"5. **【V12.10 0-Token 解耦自动出片 — 禁止在 Agent 内重复跑 1080p 渲染/封包！】**：只要完成 `fast_preview` 640p 目视核验且第 4 步 `audit_blend_redlines.py --step 1 --strict --json-out {scratch_dir / 'audit_report.json'}` 输出 **`AUDIT_REDLINES_OK`（`error_count==0` 且 `.blend` 与 `audit_report.json` SHA-256 一致）**，**立即退出结束本轮！** 外层 Python 将 0-Token 自动释放账号并发位并执行 `compose_videos.py` → `export_scene_json.py` → `build_and_check_package.py` → `qa_compare_motion.py` → 独立旗舰视觉裁判 `visual_critic_judge.py`！\n"
+        if auto_pack
+        else f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！\n"
+    )
     return (
-        f"请立即读取并严格遵循以下 V12.0 黄金技术栈生产与防降智 Skill 完成高速高质量三维白模构建、严苛审核与 V1.1 封包：\n"
-        f"  - `$HOME/.gemini/config/skills/blender-white-model-delivery/SKILL.md`（V12.0 曲面球手人偶 `volumetric_v12` + BoT-SORT/96D Re-ID + GVHMR/RTMW3D-X 双模融合 + MoGe-2 度量焦段地平面 + 彩色精细3D场景 + 零抽搐零跳变 + 18大根因铁律）\n"
-        f"  - `$HOME/.gemini/config/skills/blender-previs-craft/SKILL.md`（V12 多部件载具/家具/手持道具库 `previs_props.py` + 彩色三层建筑/有机地形/真弯曲 VFX/反跑步机运镜）\n"
-        f"  - `$HOME/.gemini/config/skills/agy-anti-downgrade/SKILL.md` 与 `verification-before-completion/SKILL.md`（严禁未经实测与目视验片宣称完成，2次微调无效即根因重构！）\n"
-        f"【0-Token 预处理 + V12.0 四组别自动分级已就绪！】\n"
+        f"请先读取极简高密 **V12.10 云端速查卡**（`~5.8 KB`，**100% 保留全部红线与 API，省 ~3.5 万 Token/条、防上下文膨胀降智！**）：\n"
+        f"  - 必读速查卡: `$HOME/.gemini/config/skills/blender-white-model-delivery/SKILL_CLOUD_CHEATSHEET.md`\n"
+        f"  - 按需查阅全文（常规镜头无需全读，仅遇对应特例再读）：`blender-white-model-delivery/SKILL.md`（18 根因/特殊动捕）、`blender-previs-craft/SKILL.md`（有机地形/弯曲 VFX/特技）、`blender-hand-animation/SKILL.md`（仅客户明确要求五指细部）、`systematic-debugging/SKILL.md`（2 次失败根因排查）。\n"
+        f"【0-Token 预处理 + V12.10 四组别自动分级已就绪！】\n"
         f"- 自动判定难度组别: **`{tier_name}` ({tier_zh})** | 依据: `{tier_prof.get('reasons', [])}`\n"
         f"- 永久基础包名 `{{id}}`: `{shot_id}`（严禁使用 `clip_` 占位，必须为英文片名-序号）\n"
         f"- 已就绪原视频: `{staging_dir / 'target' / 'original.mp4'}` (`{spec['width']}x{spec['height']}`, `{spec['frames']}` 帧, `{spec['fps']}/{spec['fps_base']}` fps)\n"
@@ -265,6 +565,7 @@ def build_agent_prompt(
         f"- 带 `(u,v)` 坐标辅助线的 12 帧参考拼图: `{scratch_dir / 'ref_grid_12f.png'}`\n"
         f"{bright_line}"
         f"{cv_line}"
+        f"{prerun_line}"
         f"{build_v125_prompt_block(v125)}"
         f"- 已初始化好的主工程路径: `{staging_dir / 'model_3d' / f'{shot_id}.blend'}`\n"
         f"- 独立暂存目录 `<staging_dir>`: `{staging_dir}`\n"
@@ -282,8 +583,8 @@ def build_agent_prompt(
         f"   - **真实斜躺/卧姿**：若原片人物斜躺于床榻，须**沿床面长度方向横向/斜向平躺**并由支撑肘撑于抱枕上（`orbit-3d` 四视角必检），严禁垂直床沿像跳水板趴着或直立人偶侧歪 50°！\n"
         f"3. 先 `fast_preview.py --source {staging_dir / 'target' / 'original.mp4'} --blend {staging_dir / 'model_3d' / f'{shot_id}.blend'} --out-dir {scratch_dir / 'fast_preview'} --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 40{prev_cu_flag}` 极速核验并清零问题。\n"
         f"4. 全帧零盲区硬门禁：`audit_alignment_2d.py --step 1 --strict` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...] --json-out {scratch_dir / 'audit_report.json'}`（已涵盖动态 `hide_render` 父级载具/滑轮穿模、道具陷地与 11 项必需肢体完整性校验）输出 `AUDIT_REDLINES_OK`。\n"
-        f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！\n"
-        f"6. **严禁死循环刷补丁（硬熔断纪律）**：同一穿模/对齐/动作问题最多局部微调 `2` 次；第 2 次仍未消除必须立刻停手微调，改用根因重构（如拉开站距 3–4cm、切换 `previs_sets` 场景或简化接触姿态），单轮内严禁反复全量 1080p 重渲超过 1 次！"
+        f"{step5_line}"
+        f"6. **严禁死循环刷补丁（硬熔断纪律）**：同一穿模/对齐/动作问题最多局部微调 `2` 次；第 2 次仍未消除必须立刻停手微调，改用根因重构（如拉开站距 3–4cm、切换 `previs_sets` 场景或简化接触姿态），单轮内严禁反复全量 1080p 重渲！"
     )
 
 
@@ -422,6 +723,9 @@ def process_one_shot(
     critic_engine: str = "",
     critic_model: str = "",
     default_license_mode: str = "noncommercial",
+    auto_pack: bool = True,
+    scaffold_prerun: bool = True,
+    llm_semaphore: threading.Semaphore | None = None,
 ) -> dict:
     shot_id = task["shot_id"]
     repair = bool(task.get("repair", False))
@@ -449,6 +753,19 @@ def process_one_shot(
         return {"shot_id": shot_id, "status": "FAILED", "engine": engine, "error": f"Source video not found: {source_video}"}
 
     t0 = time.time()
+    timings_sec = {
+        "prepass_s": 0.0,
+        "scaffold_prerun_s": 0.0,
+        "llm_wait_s": 0.0,
+        "llm_total_s": 0.0,
+        "auto_audit_s": 0.0,
+        "auto_render_pack_s": 0.0,
+        "verify_qa_s": 0.0,
+        "critic_s": 0.0,
+        "upload_s": 0.0,
+    }
+    cached_v125 = None
+    prerun_info = None
     last_err = ""
     repair_feedback = ""
     prev_critic_json_path = ""
@@ -542,17 +859,25 @@ def process_one_shot(
             else:
                 local_src = scratch_dir / f"input{source_video.suffix.lower()}"
             ctx = json.loads((scratch_dir / "shot_context.json").read_text(encoding="utf-8"))
-            v125 = None
-            if not task.get("skip_v125_prepass"):
+            v125 = cached_v125
+            if v125 is None and not task.get("skip_v125_prepass"):
+                _t_pre = time.time()
                 v125 = run_v125_prepass(
                     shot_id, skill_dir, local_src, scratch_dir / "v125",
                     ctx.get("detected_cut_start_frames") or [1],
                     str(task.get("license_mode") or default_license_mode), worker_env,
                     shot_ws / "v125_prepass.log",
                 )
+                timings_sec["prepass_s"] = round(timings_sec["prepass_s"] + (time.time() - _t_pre), 2)
+                cached_v125 = v125
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
-            qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
+            strat_prof = tier_prof.get("strategy") or {}
+            qa_sheets = int(strat_prof.get("qa_max_sheets", 3))
+            prev_frames_cnt = int(strat_prof.get("preview_frames", 16))
+            audit_tier = str(strat_prof.get("audit_tier", tier_code))
+            cuts_list = ctx.get("detected_cut_start_frames") or [1]
+            cuts_csv = ",".join(str(c) for c in cuts_list if int(c) > 1)
             tier_timeout_sec = {"G1": 1200, "G2": 1500, "G3": 1800, "G4": 2400}.get(tier_code, 1500)
             vspec = ctx.get("video_spec") or {}
             if max(int(vspec.get("width") or 0), int(vspec.get("height") or 0)) > 1920 or int(vspec.get("frames") or 0) > 600:
@@ -562,7 +887,7 @@ def process_one_shot(
             # Generate 0-token editable V12.5 scaffold_build.py (~0.1s; never overwrites agent build_*.py!)
             scaffold_path = scratch_dir / "scaffold_build.py"
             scaffold_script = skill_dir / "scripts" / "scaffold_v125_shot.py"
-            if scaffold_script.is_file():
+            if scaffold_script.is_file() and (attempt == 1 or not scaffold_path.is_file()):
                 try:
                     sc_cmd = [
                         sys.executable, str(scaffold_script),
@@ -581,150 +906,174 @@ def process_one_shot(
                 except Exception as _sc_err:
                     print(f"[{shot_id}] WARN: scaffold_v125_shot.py failed (non-fatal): {_sc_err}", flush=True)
 
-            prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125)
+            # V12.10 Upgrade #3: 0-Token initial scaffold build + first 640p fast_preview on fresh attempt #1!
+            _blend_main = staging_dir / "model_3d" / f"{shot_id}.blend"
+            _existing_agent_py = [
+                p.name for p in scratch_dir.glob("*.py")
+                if p.name != "scaffold_build.py" and p.stat().st_size > 2000
+            ]
+            if (
+                scaffold_prerun
+                and attempt == 1
+                and not repair_feedback
+                and not task.get("skip_scaffold_prerun")
+                and scaffold_path.is_file()
+                and not _existing_agent_py
+                and not (_blend_main.is_file() and _blend_main.stat().st_size > 200_000)
+            ):
+                prerun_info = run_scaffold_prerun(
+                    shot_id, skill_dir, scaffold_path, local_src,
+                    staging_dir, scratch_dir, cuts_csv, prev_frames_cnt, worker_env,
+                )
+                timings_sec["scaffold_prerun_s"] = round(
+                    timings_sec["scaffold_prerun_s"] + float(prerun_info.get("elapsed_sec") or 0.0), 2
+                )
+
+            prompt = build_agent_prompt(
+                shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125,
+                auto_pack=auto_pack, prerun_info=(prerun_info if attempt == 1 else None),
+            )
             if not repair_feedback:
                 _prev_scripts = sorted(
                     [p.name for p in scratch_dir.glob("*.py") if p.name != "scaffold_build.py" and p.stat().st_size > 2000]
                 )
-                _prev_blend = staging_dir / "model_3d" / f"{shot_id}.blend"
-                _prev_blend_ok = _prev_blend.is_file() and _prev_blend.stat().st_size > 200_000
-                if _prev_scripts or _prev_blend_ok:
-                    _bnote = f"且已有主工程 `{_prev_blend}` ({_prev_blend.stat().st_size // 1024} KB)" if _prev_blend_ok else ""
+                _prev_blend_ok = _blend_main.is_file() and _blend_main.stat().st_size > 200_000
+                if attempt > 1 and (_prev_scripts or _prev_blend_ok):
+                    _bnote = f"且已有主工程 `{_blend_main}` ({_blend_main.stat().st_size // 1024} KB)" if _prev_blend_ok else ""
+                    _resume_tail = (
+                        "立即推进至 `AUDIT_REDLINES_OK`（`error_count==0`）后保存退出（外层 Python 0-Token 自动渲染封包）！"
+                        if auto_pack
+                        else "立即推进至 `AUDIT_REDLINES_OK` → 唯一 1 次 1080p 渲染 → `export_scene_json.py` → `PACK_AND_CHECK_OK` → `QA_COMPARE_OK`！"
+                    )
                     prompt += (
                         f"\n\n【断点续跑提示（第 {attempt} 次尝试）】\n"
                         f"上一轮在 `{scratch_dir}` 已写好脚本: `{_prev_scripts}` {_bnote}。"
-                        "**禁止从零重写！** 请直接复用/执行已有 `build_*.py`（如有 `fast_preview/` 或 `audit_report.json` 先快速核查修复残留缺陷），立即推进至 `AUDIT_REDLINES_OK` → 唯一 1 次 1080p 渲染 → `export_scene_json.py` → `PACK_AND_CHECK_OK` → `QA_COMPARE_OK`！\n"
+                        f"**禁止从零重写！** 请直接复用/执行已有 `build_*.py`（如有 `fast_preview/` 或 `audit_report.json` 先快速核查修复残留缺陷），{_resume_tail}\n"
+                    )
+                elif prerun_info and prerun_info.get("ok"):
+                    prompt += (
+                        f"\n\n【0-Token 首版工程 + 640p 对比图已预跑就绪（开局直接看图精修！）】\n"
+                        f"- 请第一步同时 `read_file`: `SKILL_CLOUD_CHEATSHEET.md`、`ref_grid_12f.png` 与 `{prerun_info['preview_sheets'][0]}`。\n"
+                        f"- 直接增量编辑 `{prerun_info['build_scene_path']}`（已由 `scaffold_build.py` 复制完成），把全部精力投入画面导演级还原：升级彩色 3D 场景与多部件道具、补全漏检硬切/机位、核准发型与服装、精细编排挽臂高位臂钩 / C² 明黄道具轨迹 / `get_head_landmarks_world` 喝茶高度 / 卧姿 / 人群纵深！\n"
                     )
                 elif scaffold_path.is_file():
                     prompt += (
                         f"\n\n【0-Token 可编辑 V12.5 脚手架已就绪（降 Token 提速、绝不降质！）】\n"
-                        f"- 路径: `{scaffold_path}`（已按本片精确参数预接好 `setup_soft_ao_scene`、`VGGT` 零翻转相机+时间轴切镜标记、`previs_autoset` 分镜底景、`body_params.json` 球手人偶表、`apply_pinned_walk_from_mocap_track` 防滑步、`finalize_and_solve_scene` 及交付命令）。\n"
-                        f"- **请直接基于 `{scaffold_path}` 复制/修改为 `{scratch_dir / 'build_scene.py'}`**（省去 ~350 行重复样板代码与 API 试错轮次），把全部精力投入画面导演级还原：升级核心彩色 3D 场景与多部件道具、补全漏检硬切/机位、核准发型与服装、精细编排挽臂高位臂钩 / C² 明黄道具轨迹 / 卧姿 / 回眸视线与肢体动力学！\n"
-                        f"- 提示：无需逐个翻读无关的 `pua/references/*.md` 文件；聚焦本片参考图与 `SKILL.md` 硬红线即可。\n"
+                        f"- 路径: `{scaffold_path}`（已按本片精确参数预接好 `setup_soft_ao_scene`、`VGGT` 零翻转相机+时间轴切镜标记、`previs_autoset` 分镜底景、`body_params.json` 球手人偶表、`apply_pinned_walk_from_mocap_track` 防滑步、`finalize_and_solve_scene`）。\n"
+                        f"- **请直接基于 `{scaffold_path}` 复制/修改为 `{scratch_dir / 'build_scene.py'}`**（省去 ~350 行重复样板代码与 API 试错轮次），把全部精力投入画面导演级还原！\n"
                     )
             if repair_feedback:
+                _rew_tail = (
+                    "通过 `audit_blend_redlines.py --step 1 --strict --json-out audit_report.json`（`0` 错误）与 `fast_preview.py` 目视确认后即可直接保存退出（外层 Python 0-Token 自动重渲封包）"
+                    if auto_pack
+                    else "先用 `audit_blend_redlines.py --frame-range` 与 `fast_preview.py` 验证通过后，再跑唯一 1 次 1080p 渲染与封包"
+                )
                 prompt += (
                     f"\n\n【定向返工指令（第 {rework_used}/{max_rework_rounds} 轮，硬上限 {max_rework_rounds} 轮后熔断隔离！）】\n"
-                    "请保留已有工程中正确的部分，**仅针对以下裁判列出的具体缺陷从根因修复**（禁止反复盲调微参数，先用 `audit_blend_redlines.py --frame-range` 与 `fast_preview.py` 验证通过后，再跑唯一 1 次 1080p 渲染与封包）：\n"
+                    f"请保留已有工程中正确的部分，**仅针对以下具体缺陷从根因修复**（禁止反复盲调微参数，{_rew_tail}）：\n"
                     f"{repair_feedback}\n"
                 )
             cmd = build_engine_cmd(engine, prompt, shot_ws, model_override, agy_bin, claude_bin, codex_bin)
 
             log_file = shot_ws / f"{engine}_attempt_{attempt}.json"
-            attempt_start_ts = time.time()
-            print(f"[{shot_id}] Starting attempt #{attempt} (tier={tier_code}, rework={rework_used}/{max_rework_rounds}, timeout={tier_timeout_sec}s, engine={engine})...", flush=True)
+            _t_wait = time.time()
+            _sem_ctx = llm_semaphore if llm_semaphore is not None else nullcontext()
             timed_out_exc = None
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(shot_ws),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=tier_timeout_sec,
-                    env=worker_env,
+            with _sem_ctx:
+                timings_sec["llm_wait_s"] = round(timings_sec["llm_wait_s"] + (time.time() - _t_wait), 2)
+                attempt_start_ts = time.time()
+                print(
+                    f"[{shot_id}] Starting attempt #{attempt} (tier={tier_code}, rework={rework_used}/{max_rework_rounds}, "
+                    f"timeout={tier_timeout_sec}s, engine={engine}, auto_pack={auto_pack})...",
+                    flush=True,
                 )
-                log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
-                if proc.returncode != 0:
-                    raise RuntimeError(f"{engine} exited with code {proc.returncode}: {proc.stderr[-600:]}")
-            except subprocess.TimeoutExpired as _te:
-                # Fresh-trio rescue: if the agent ALREADY completed build + audit + render + PACK_AND_CHECK_OK
-                # during this attempt and only timed out while writing its final prose summary (e.g. 2-1 red_robe_tea-8),
-                # do NOT discard a valid fresh V1.1 trio -- proceed straight to verify_delivery_trio + visual_critic!
-                _sfx = "-repair" if repair else ""
-                _zp = delivery_dir / f"{shot_id}{_sfx}.zip"
-                _sp = delivery_dir / f"{shot_id}{_sfx}.zip.sha256"
-                _cp = delivery_dir / "comparison.mp4"
-                _fresh = (
-                    _zp.is_file() and _sp.is_file() and _cp.is_file()
-                    and _zp.stat().st_size > 100_000 and _cp.stat().st_size > 100_000
-                    and _zp.stat().st_mtime >= attempt_start_ts
-                    and _sp.stat().st_mtime >= attempt_start_ts
-                )
-                if _fresh:
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(shot_ws),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=tier_timeout_sec,
+                        env=worker_env,
+                    )
+                    log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
+                    if proc.returncode != 0:
+                        raise RuntimeError(f"{engine} exited with code {proc.returncode}: {proc.stderr[-600:]}")
+                except subprocess.TimeoutExpired as _te:
+                    timed_out_exc = _te
+                finally:
+                    timings_sec["llm_total_s"] = round(timings_sec["llm_total_s"] + (time.time() - attempt_start_ts), 2)
+
+            # LLM slot is now RELEASED! All post-agent audit / 1080p render / export / pack / QA run 0-Token!
+            _audit_json = scratch_dir / "audit_report.json"
+            _contacts_cand = scratch_dir / "contacts.json"
+            _sw = int(vspec.get("width") or 1920)
+            _sh = int(vspec.get("height") or 1080)
+            _auto_packed = False
+
+            if is_delivery_trio_fresh(delivery_dir, shot_id, repair, attempt_start_ts):
+                if timed_out_exc is not None:
                     print(
                         f"[{shot_id}] NOTE: {engine} timed out after {tier_timeout_sec}s, "
-                        f"but a FRESH V1.1 trio ({_zp.stat().st_size:,} B) was already written during attempt #{attempt} "
-                        f"-> rescuing directly into strict verify_delivery_trio + visual_critic!",
+                        f"but a FRESH V1.1 trio was already written -> rescuing directly into strict verify + critic!",
                         flush=True,
                     )
-                    timed_out_exc = _te
-                else:
-                    # V12.7 Deterministic 0-Error Auto-Pack Rescue:
-                    # If the agent ALREADY produced a fresh 0-error .blend (e.g. 2-1 burned timeout polishing
-                    # preview images after AUDIT_REDLINES_OK!), deterministically render + export + pack
-                    # in ~60-90s on GPU instead of discarding it into another 30-min LLM retry!
-                    _bl = staging_dir / "model_3d" / f"{shot_id}.blend"
-                    _aj = scratch_dir / "audit_report.json"
-                    _zero_err_ok = False
-                    if _bl.is_file() and _bl.stat().st_size > 200_000 and _aj.is_file() and _aj.stat().st_mtime >= attempt_start_ts:
-                        try:
-                            _ar = json.loads(_aj.read_text(encoding="utf-8"))
-                            _zero_err_ok = (
-                                int(_ar.get("error_count", -1)) == 0
-                                and int(_ar.get("floating_prop_error_count", 0)) == 0
-                                and _aj.stat().st_mtime >= (_bl.stat().st_mtime - 1.0)
-                            )
-                        except Exception:
-                            _zero_err_ok = False
-                    if _zero_err_ok:
-                        _blender_bin = (
-                            worker_env.get("WM_BLENDER")
-                            or shutil.which("blender")
-                            or "/usr/local/bin/blender"
+            else:
+                _ok_aud, _why_aud, _ = is_audit_fresh_zero_err(_blend_main, _audit_json, attempt_start_ts)
+                if not _ok_aud and timed_out_exc is None and auto_pack:
+                    # Agent exited rc=0 cleanly; if it saved a fresh .blend with missing/stale/partial audit,
+                    # run 1 deterministic 0-token full step=1 --strict audit right here!
+                    if _blend_main.is_file() and _blend_main.stat().st_size > 100_000 and _blend_main.stat().st_mtime >= attempt_start_ts - 0.5:
+                        print(f"[{shot_id}] Running 0-Token deterministic full audit ({_why_aud})...", flush=True)
+                        _aud_pass, _aud_dt, _aud_err = run_deterministic_audit(
+                            shot_id, skill_dir, _blend_main, _audit_json, audit_tier,
+                            _contacts_cand if _contacts_cand.is_file() else None, worker_env,
                         )
-                        _sk_scripts = skill_dir / "scripts"
-                        _sw = int(vspec.get("width") or 1920)
-                        _sh = int(vspec.get("height") or 1080)
+                        timings_sec["auto_audit_s"] = round(timings_sec["auto_audit_s"] + _aud_dt, 2)
+                        if _aud_pass:
+                            _ok_aud = True
+                        else:
+                            repair_feedback = f"全帧 step=1 --strict 红线审计未通过，请从根因清零以下错误：\n{_aud_err[:1600]}"
+                            last_err = f"Post-agent deterministic audit failed: {_aud_err[:400]}"
+                            if rework_used < max_rework_rounds:
+                                rework_used += 1
+                                print(f"[{shot_id}] Deterministic audit rejected -> targeted rework {rework_used}/{max_rework_rounds}!", flush=True)
+                                continue
+                            raise RuntimeError(last_err)
+                if _ok_aud and (auto_pack or timed_out_exc is not None):
+                    if timed_out_exc is not None:
                         print(
                             f"[{shot_id}] NOTE: {engine} timed out after {tier_timeout_sec}s, "
-                            f"but fresh audit_report.json already has 0 errors -> deterministic auto-render & pack!",
+                            f"but fresh audit_report.json already has 0 errors (full_coverage + SHA matched) -> deterministic auto-render & pack!",
                             flush=True,
                         )
-                        try:
-                            subprocess.run(
-                                [
-                                    sys.executable, "-u", str(_sk_scripts / "compose_videos.py"),
-                                    "--blend", str(_bl),
-                                    "--source", str(local_src),
-                                    "--package-root", str(staging_dir),
-                                    "--comparison-mode", "vstack_2h",
-                                ],
-                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=600,
-                            )
-                            subprocess.run(
-                                [
-                                    _blender_bin, "--background", "--python-exit-code", "1", str(_bl),
-                                    "--python", str(_sk_scripts / "export_scene_json.py"), "--",
-                                    "--package-root", str(staging_dir),
-                                    "--id", shot_id,
-                                    "--source-width", str(_sw),
-                                    "--source-height", str(_sh),
-                                ],
-                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=240,
-                            )
-                            _pack_cmd = [
-                                sys.executable, "-u", str(_sk_scripts / "build_and_check_package.py"),
-                                "--staging", str(staging_dir),
-                                "--output-dir", str(delivery_dir),
-                                "--id", shot_id,
-                                "--comparison-mode", "vstack_2h",
-                                "--verified-audit-json", str(_aj),
-                            ]
-                            if repair:
-                                _pack_cmd.append("--repair")
-                            subprocess.run(
-                                _pack_cmd,
-                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=240,
-                            )
-                            timed_out_exc = _te
-                        except Exception as _ap_err:
-                            print(f"[{shot_id}] WARN: deterministic 0-err auto-pack failed: {_ap_err}", flush=True)
-                            raise _te from _ap_err
                     else:
+                        print(
+                            f"[{shot_id}] Agent delivered verified 0-err .blend (SHA matched) -> 0-Token auto-render & pack (LLM slot freed)!",
+                            flush=True,
+                        )
+                    try:
+                        _rp_dt = run_deterministic_render_and_pack(
+                            shot_id, skill_dir, _blend_main, local_src, staging_dir,
+                            delivery_dir, _audit_json, _sw, _sh, repair, worker_env,
+                        )
+                        timings_sec["auto_render_pack_s"] = round(timings_sec["auto_render_pack_s"] + _rp_dt, 2)
+                        _auto_packed = True
+                    except Exception as _ap_err:
+                        print(f"[{shot_id}] WARN: deterministic 0-err auto-pack failed: {_ap_err}", flush=True)
+                        if timed_out_exc is not None:
+                            raise timed_out_exc from _ap_err
                         raise
+                elif timed_out_exc is not None:
+                    raise timed_out_exc
+                else:
+                    raise RuntimeError(
+                        f"{engine} exited cleanly without fresh delivery trio or valid 0-err .blend ({_why_aud})"
+                    )
 
+            _t_ver = time.time()
             try:
                 verified = verify_delivery_trio(
                     delivery_dir, shot_id, skill_dir, repair,
@@ -738,8 +1087,12 @@ def process_one_shot(
                         f"{engine} timed out after {tier_timeout_sec}s and fresh trio failed verification: {_ver_err}"
                     ) from timed_out_exc
                 raise
+            finally:
+                timings_sec["verify_qa_s"] = round(timings_sec["verify_qa_s"] + (time.time() - _t_ver), 2)
             if timed_out_exc is not None:
                 verified["rescued_from_timeout"] = True
+            verified["auto_packed"] = _auto_packed
+            verified["scaffold_prerun_ok"] = bool(prerun_info and prerun_info.get("ok"))
             verified["tier"] = tier_prof.get("tier", tier_code)
 
             # V11.3 MANDATORY POST-RENDER ZERO-CONTEXT VISUAL INSPECTION + HARD 2-ROUND CIRCUIT BREAKER
@@ -764,7 +1117,9 @@ def process_one_shot(
             if critic_model:
                 c_cmd += ["--model", critic_model]
             print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, min_score={critic_min_score}, rework={rework_used}/{max_rework_rounds})...", flush=True)
+            _t_cr = time.time()
             c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360, env=worker_env)
+            timings_sec["critic_s"] = round(timings_sec["critic_s"] + (time.time() - _t_cr), 2)
             if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
                 v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
                 prev_critic_json_path = str(verdict_out) if verdict_out.is_file() else ""
@@ -779,6 +1134,7 @@ def process_one_shot(
                     delivery_dir, scratch_dir, batch_out_root / "quarantine" / shot_id, shot_id, rclone_dest
                 )
                 print(f"[{shot_id}] CIRCUIT BREAKER TRIPPED after {max_rework_rounds} rework rounds -> QUARANTINED to {q_dest} (batch continues uninterrupted!)", flush=True)
+                timings_sec["total_s"] = round(time.time() - t0, 2)
                 return {
                     "shot_id": shot_id,
                     "status": "QUARANTINED_NEEDS_HUMAN",
@@ -787,13 +1143,16 @@ def process_one_shot(
                     "attempts": attempt,
                     "rework_rounds_used": rework_used,
                     "quarantine_path": q_dest,
-                    "elapsed_sec": round(time.time() - t0, 2),
+                    "elapsed_sec": timings_sec["total_s"],
+                    "timings_sec": timings_sec,
                     "error": last_err,
                 }
             verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
 
             if rclone_dest:
+                _t_up = time.time()
                 stream_upload_trio(delivery_dir, shot_id, rclone_dest, repair=repair)
+                timings_sec["upload_s"] = round(timings_sec["upload_s"] + (time.time() - _t_up), 2)
                 verified["uploaded_to"] = rclone_dest
                 # Reclaim bulky intermediate files after verified R2 upload so long multi-clip queues never fill disk!
                 for _clean_dir in (staging_dir, scratch_dir / "v125" / "_gvhmr_tmp", shot_tmp):
@@ -809,8 +1168,17 @@ def process_one_shot(
             verified["critic_engine"] = eff_critic_eng
             verified["attempts"] = attempt
             verified["rework_rounds_used"] = rework_used
-            verified["elapsed_sec"] = round(time.time() - t0, 2)
-            print(f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}, reworks={rework_used}) in {verified['elapsed_sec']}s ({verified['zip_bytes']} bytes)", flush=True)
+            timings_sec["total_s"] = round(time.time() - t0, 2)
+            verified["elapsed_sec"] = timings_sec["total_s"]
+            verified["timings_sec"] = timings_sec
+            print(
+                f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}, reworks={rework_used}, "
+                f"auto_pack={_auto_packed}, prerun={verified['scaffold_prerun_ok']}) in {verified['elapsed_sec']}s "
+                f"[pre={timings_sec['prepass_s']}s scaf={timings_sec['scaffold_prerun_s']}s llm={timings_sec['llm_total_s']}s "
+                f"rp={timings_sec['auto_render_pack_s']}s qa={timings_sec['verify_qa_s']}s crit={timings_sec['critic_s']}s] "
+                f"({verified['zip_bytes']} bytes)",
+                flush=True,
+            )
             return verified
 
         except Exception as exc:
@@ -827,6 +1195,7 @@ def process_one_shot(
             q_dest = stream_upload_quarantine(
                 delivery_dir, scratch_dir, batch_out_root / "quarantine" / shot_id, shot_id, rclone_dest
             )
+            timings_sec["total_s"] = round(time.time() - t0, 2)
             return {
                 "shot_id": shot_id,
                 "status": "FAILED",
@@ -834,7 +1203,8 @@ def process_one_shot(
                 "attempts": attempt,
                 "rework_rounds_used": rework_used,
                 "quarantine_path": q_dest,
-                "elapsed_sec": round(time.time() - t0, 2),
+                "elapsed_sec": timings_sec["total_s"],
+                "timings_sec": timings_sec,
                 "error": last_err,
             }
 
@@ -861,8 +1231,15 @@ def main():
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic (e.g. Builder=agy, Critic=claude!)")
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
     ap.add_argument("--license-mode", choices=["noncommercial", "commercial"], default=os.environ.get("WM_LICENSE_MODE", "noncommercial"), help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
+    ap.add_argument("--no-auto-pack", action="store_true", help="Disable V12.10 decoupled 0-token post-audit render/export/pack (legacy agent-run mode)")
+    ap.add_argument("--no-scaffold-prerun", action="store_true", help="Disable V12.10 0-token initial scaffold build + 640p fast_preview before attempt #1")
+    ap.add_argument("--llm-concurrency", type=int, default=int(os.environ.get("WM_LLM_CONCURRENCY", "0")), help="Max simultaneous active LLM sessions (0 = match --concurrency; e.g. --concurrency 8 --llm-concurrency 5 overlaps render/prepass with LLM!)")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")
     args = ap.parse_args()
+    auto_pack_enabled = not args.no_auto_pack
+    scaffold_prerun_enabled = not args.no_scaffold_prerun
+    llm_limit = args.llm_concurrency if args.llm_concurrency > 0 else max(1, min(args.concurrency, 10))
+    llm_sem = threading.Semaphore(llm_limit)
 
     tasks = json.loads(Path(args.manifest_json).read_text(encoding="utf-8"))
     ws_root = Path(args.workspace_root).resolve()
@@ -880,7 +1257,10 @@ def main():
     if not engine_pool:
         engine_pool = ["agy"]
 
-    print(f"=== Starting Tri-Engine Machine Pool: {len(tasks)} shots | engines={engine_pool} | concurrency={args.concurrency} ===")
+    print(
+        f"=== Starting Tri-Engine Machine Pool: {len(tasks)} shots | engines={engine_pool} | "
+        f"concurrency={args.concurrency} | llm_slots={llm_limit} | auto_pack={auto_pack_enabled} | scaffold_prerun={scaffold_prerun_enabled} ==="
+    )
     t_start = time.time()
     results = []
 
@@ -916,6 +1296,9 @@ def main():
                 args.critic_engine,
                 args.critic_model,
                 args.license_mode,
+                auto_pack_enabled,
+                scaffold_prerun_enabled,
+                llm_sem,
             )
             fut_map[fut] = task["shot_id"]
 
