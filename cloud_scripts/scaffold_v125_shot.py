@@ -105,6 +105,18 @@ def generate_scaffold(
     vspec = ctx.get("video_spec") or {}
     width = int(vspec.get("width") or 1920)
     height = int(vspec.get("height") or 1080)
+    # V1.1 delivery redline requires white-model render resolution >= 1920 on long edge
+    # preserving exact source aspect ratio (even ints), while export_scene_json receives native source WxH!
+    even_w = max(2, width - (width % 2))
+    even_h = max(2, height - (height % 2))
+    if max(even_w, even_h) >= 1920:
+        render_w, render_h = even_w, even_h
+    elif even_w >= even_h:
+        render_w = 1920
+        render_h = max(2, int(round(1920.0 * even_h / float(even_w))) & ~1)
+    else:
+        render_h = 1920
+        render_w = max(2, int(round(1920.0 * even_w / float(even_h))) & ~1)
     fps = float(vspec.get("fps") or 24.0)
     fps_base = float(vspec.get("fps_base") or 1.0)
     n_frames = int(vspec.get("frames") or 120)
@@ -208,8 +220,10 @@ import previs_sets as ps
 # ---- Shot Constants (verified from shot_context.json) -------------------------------------------
 SHOT_ID = {shot_id!r}
 TIER = {tier_code!r}
-WIDTH = {width}
-HEIGHT = {height}
+SOURCE_WIDTH = {width}
+SOURCE_HEIGHT = {height}
+WIDTH = {render_w}   # >= 1080p long-edge render resolution matching source aspect ratio
+HEIGHT = {render_h}
 FPS = {fps}
 FPS_BASE = {fps_base}
 N_FRAMES = {n_frames}
@@ -369,13 +383,21 @@ def main():
     actors, arm_objs = build_actors(mocap_doc)
     choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc)
 
-    contacts_spec = _load_json(CONTACTS_JSON)
-    bk.finalize_and_solve_scene(
-        arm_objs,
-        cut_frames=CUTS,
-        contacts_spec=contacts_spec,
-        tier=TIER,
-    )
+    import os as _os
+    if _os.environ.get("WM_SCAFFOLD_SKIP_SOLVE") == "1":
+        # V12.11: 0-Token initial 640p preview skips heavy BVH solve (94-240s -> ~5-8s!).
+        # Full finalize_and_solve_scene() STILL runs unconditionally whenever build_scene.py is executed normally.
+        bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=CUTS)
+        bk.purge_empty_collections()
+        print("SCAFFOLD_SKIP_SOLVE_PREVIEW_ONLY=1", flush=True)
+    else:
+        contacts_spec = _load_json(CONTACTS_JSON)
+        bk.finalize_and_solve_scene(
+            arm_objs,
+            cut_frames=CUTS,
+            contacts_spec=contacts_spec,
+            tier=TIER,
+        )
 
     BLEND_OUT.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND_OUT))

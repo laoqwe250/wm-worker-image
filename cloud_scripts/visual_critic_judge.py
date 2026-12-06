@@ -186,7 +186,8 @@ def run_cli_critic(
         if model_override:
             cmd += ["--model", model_override]
 
-    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=420)
+    _inner_tmo = max(180, int(os.environ.get("WM_CRITIC_INNER_TIMEOUT", "660")))
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_inner_tmo)
     verdict = extract_json_verdict(proc.stdout + "\n" + proc.stderr)
     verdict["_critic_engine"] = eng
     verdict["_exit_code"] = proc.returncode

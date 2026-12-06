@@ -126,6 +126,10 @@ def run_slice_on_machine(
     r2_direct: bool = False,
     no_pull_media: bool = False,
     license_mode: str = "noncommercial",
+    model_override: str = "",
+    critic_model: str = "",
+    concurrency_override: int = 0,
+    llm_concurrency: int = 0,
 ) -> list[dict]:
     name = m["name"]
     if not slice_shots:
@@ -180,16 +184,21 @@ def run_slice_on_machine(
 
         # Run worker pool on cloud GPU machine (supports agy / claude / codex / mixed!)
         eff_engine = (engine_override or m.get("engine") or cfg.get("default_engine") or "agy").strip()
+        eff_conc = int(concurrency_override) if int(concurrency_override or 0) > 0 else int(cfg.get("concurrency_per_machine", 5))
         worker_cmd = [
             "python3", "/opt/wm_cluster/cloud_scripts/run_machine_worker.py",
             "--manifest-json", f"{remote_in_dir}/manifest.json",
             "--batch-out-root", remote_out_dir,
-            "--concurrency", str(cfg.get("concurrency_per_machine", 5)),
+            "--concurrency", str(eff_conc),
             "--engine", shlex.quote(eff_engine),
             "--report-out", f"{remote_out_dir}/worker_report.json",
         ]
+        if int(llm_concurrency or 0) > 0:
+            worker_cmd += ["--llm-concurrency", str(int(llm_concurrency))]
         if engines_override.strip():
             worker_cmd += ["--engines", shlex.quote(engines_override.strip())]
+        if model_override.strip():
+            worker_cmd += ["--model", shlex.quote(model_override.strip())]
         if claude_model.strip():
             worker_cmd += ["--claude-model", shlex.quote(claude_model.strip())]
         if codex_model.strip():
@@ -198,6 +207,8 @@ def run_slice_on_machine(
         worker_cmd += ["--license-mode", shlex.quote(license_mode)]
         if critic_engine.strip():
             worker_cmd += ["--critic-engine", shlex.quote(critic_engine.strip())]
+        if critic_model.strip():
+            worker_cmd += ["--critic-model", shlex.quote(critic_model.strip())]
         if cfg.get("dual_model_pool"):
             worker_cmd.append("--dual-model-pool")
         if cfg.get("rclone_dest", "").strip():
@@ -284,10 +295,14 @@ def main():
     ap.add_argument("--no-pull-media", action="store_true", help="Skip downloading media back to local PC when streaming directly to R2/S3 (essential for 100+ pods!)")
     ap.add_argument("--engine", default="", choices=["", "agy", "claude", "codex", "mixed"], help="Override agent engine across machines")
     ap.add_argument("--engines", default="", help="Custom comma-separated engine pool, e.g. 'agy,claude,codex'")
+    ap.add_argument("--model", default="", help="Optional explicit primary model override (e.g. gemini-4-neon for fast <=30m batches, or gemini-4-neon-xhigh for deep G4)")
     ap.add_argument("--claude-model", default="", help="Optional Claude model override")
     ap.add_argument("--codex-model", default="", help="Optional Codex model override")
     ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.4 MANDATORY Post-Render Visual Inspection + hard-capped rework rounds (-1 = max 2 reworks / 3 renders total, then auto-quarantine; NEVER skipped!)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic")
+    ap.add_argument("--critic-model", default="", help="Optional visual critic model override (e.g. gemini-4-neon to avoid 6-min xhigh timeouts)")
+    ap.add_argument("--concurrency", type=int, default=0, help="Override per-machine concurrent shot workers (0 = use cluster_config.json)")
+    ap.add_argument("--llm-concurrency", type=int, default=0, help="Max simultaneous active LLM sessions per machine (0 = match --concurrency)")
     ap.add_argument("--license-mode", default="noncommercial", choices=["noncommercial", "commercial"], help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--auto-down", action="store_true", help="Automatically backup slots & Terminate ALL RunPod GPU pods to $0.00/hr the instant batch finishes uploading to R2!")
     ap.add_argument("--pull-r2-mode", default="none", choices=["none", "comparisons", "full", "quarantine"], help="After batch (and --auto-down), automatically pull finished deliveries from Cloudflare R2 via 16-stream rclone & verify SHA-256!")
@@ -363,6 +378,7 @@ def main():
                     m, slices[i], cfg, out_dir, args.pull_full_trio,
                     args.engine, args.engines, args.claude_model, args.codex_model,
                     args.critic_rounds, args.critic_engine, r2_direct, no_pull, args.license_mode,
+                    args.model, args.critic_model, args.concurrency, args.llm_concurrency,
                 ): m["name"]
                 for i, m in enumerate(active_machines)
             }

@@ -239,9 +239,11 @@ def run_scaffold_prerun(
             "--python-exit-code", "1",
             "--python", str(scaffold_path),
         ]
+        prerun_env = worker_env.copy()
+        prerun_env["WM_SCAFFOLD_SKIP_SOLVE"] = "1"
         b_proc = subprocess.run(
             b_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL, timeout=240, env=worker_env,
+            stdin=subprocess.DEVNULL, timeout=120, env=prerun_env,
         )
         logs.append(f"=== BLENDER SCAFFOLD (rc={b_proc.returncode}) ===\n{b_proc.stdout[-4000:]}\n{b_proc.stderr[-2000:]}")
         if b_proc.returncode != 0 or not blend_path.is_file() or blend_path.stat().st_size < 100_000:
@@ -572,7 +574,7 @@ def build_agent_prompt(
         f"- 最终三件套目录 `<delivery_dir>`: `{delivery_dir}`\n\n"
         f"{tier_playbook}\n\n"
         f"V12.0 硬性红线与交付命令（全组别统一底线）：\n"
-        f"0. **极速增量开发（严禁重写样板！）**：若 `_scratch/scaffold_build.py` 已存在，直接 `cp scaffold_build.py build_scene.py`，**只增量修改 `build_set_*` 与 `choreograph_hero_interactions()`**（不降画质，节省 40%–50% 输出 Token 与 ~10 分钟等待！）。\n"
+        f"0. **极速增量开发 + 脚本精简硬上限（防 100 KB 巨型脚本拖慢 20 分钟！）**：直接增量编辑 `_scratch/build_scene.py`（已由 `scaffold_build.py` 复制好），**用 `previs_sets`/`previs_props` 与紧凑关键帧字典表将脚本控制在 `≤ 35 KB`（~800 行以内）——严禁从零手写 `80–120 KB`（2,500+ 行）巨型单体脚本！** 严禁反复跑 `pre_audit1..6` 拖延循环：最多跑 **1 次** `pre_audit` 后必须直接调 `bk.finalize_and_solve_scene()`（若双人躯干/腿部重叠，先拉开 `10–25 cm` XY 站距再求解！）。\n"
         f"1. **默认 V12 曲面哑光球手人偶与高对比色卡**：`create_blockman(..., silhouette='volumetric_v12', with_hands=True, hand_style='ball', use_arm_ik=True)`（26 骨骼流畅腰胸收腰 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 球手），胸贴眼片纯白、身前道具明黄（`PROP_FRONT_YELLOW`）、全员五色；**多人场景中持明黄杯/碗/道具的主角避开 `ROLE_YELLOW`（优先蓝/红/绿/紫，确保手与黄道具高对比分离！）**、**彩色精细 3D 背景（严禁黑白灰盒！）**、0 空集合。\n"
         f"2. **V12.8 黄金动捕 + 零空气缝抓握 + 掌窝承托 + 真挽臂 + 反晃动**：直接复用上方 V12.5 预处理产出的 `mocap_raw.json`（仅当预处理动捕失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`，商用任务改传 `--mocap-backend rtmw3d`）。\n"
         f"   - **Guard K1+K2 硬红线（严禁 >6.0mm 空气缝与静止悬空！）**：运动手持物距最近球手表面必须 **`≤ 6.0 mm`**；**静止/慢速手持物**也必须要么在手中（`≤ 6.0 mm`）、要么底面落于桌/地面（`≤ 2.5 cm`），严禁半空悬浮！\n"
@@ -1116,10 +1118,44 @@ def process_one_shot(
                 c_cmd += ["--prev-verdict-json", prev_critic_json_path]
             if critic_model:
                 c_cmd += ["--model", critic_model]
-            print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, min_score={critic_min_score}, rework={rework_used}/{max_rework_rounds})...", flush=True)
+            _critic_outer_tmo = max(240, int(os.environ.get("WM_CRITIC_TIMEOUT", "720")))
+            print(f"[{shot_id}] Running MANDATORY Post-Render Visual Inspection (tier={tier_code}, min_score={critic_min_score}, rework={rework_used}/{max_rework_rounds}, timeout={_critic_outer_tmo}s)...", flush=True)
             _t_cr = time.time()
-            c_res = subprocess.run(c_cmd, cwd=str(shot_ws), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=360, env=worker_env)
+            c_res = None
+            _critic_timed_out = False
+            for _cr_try in (1, 2):
+                try:
+                    c_res = subprocess.run(
+                        c_cmd, cwd=str(shot_ws), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                        timeout=_critic_outer_tmo, env=worker_env,
+                    )
+                    _critic_timed_out = False
+                    break
+                except subprocess.TimeoutExpired:
+                    _critic_timed_out = True
+                    print(
+                        f"[{shot_id}] WARN: visual_critic_judge timed out after {_critic_outer_tmo}s (try {_cr_try}/2) "
+                        f"— preserving verified 0-err V1.1 trio (never rebuilding from scratch!)",
+                        flush=True,
+                    )
             timings_sec["critic_s"] = round(timings_sec["critic_s"] + (time.time() - _t_cr), 2)
+            if _critic_timed_out or c_res is None:
+                # V12.11: NEVER discard/crash a valid 0-err SHA-verified V1.1 trio just because the critic stalled!
+                q_dest = stream_upload_quarantine(
+                    delivery_dir, scratch_dir, batch_out_root / "quarantine" / shot_id, shot_id, rclone_dest
+                )
+                timings_sec["total_s"] = round(time.time() - t0, 2)
+                verified["status"] = "NEEDS_HUMAN_REVIEW_CRITIC_TIMEOUT"
+                verified["engine"] = engine
+                verified["critic_engine"] = eff_critic_eng
+                verified["attempts"] = attempt
+                verified["rework_rounds_used"] = rework_used
+                verified["quarantine_path"] = q_dest
+                verified["elapsed_sec"] = timings_sec["total_s"]
+                verified["timings_sec"] = timings_sec
+                verified["error"] = f"visual_critic_judge timed out twice after {_critic_outer_tmo}s (0-err trio preserved!)"
+                return verified
             if c_res.returncode != 0 or "VISUAL_CRITIC_PASS" not in c_res.stdout:
                 v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
                 prev_critic_json_path = str(verdict_out) if verdict_out.is_file() else ""

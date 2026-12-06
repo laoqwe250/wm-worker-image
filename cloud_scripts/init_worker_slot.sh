@@ -145,7 +145,7 @@ cat > /root/.gemini/config/GEMINI.md <<'RULES_EOF'
 1. **防降智、低 Token 与证据优先铁律（零无关膨胀）**：
    - **默认必读极简速查卡（~5.8 KB，完整保留全部红线与 V12.9 API，省 ~3.5 万 Token/条！）**：`/root/.gemini/config/skills/blender-white-model-delivery/SKILL_CLOUD_CHEATSHEET.md`；
    - **按需查阅完整文档（常规镜头无需全读，遇对应特例再读）**：`blender-white-model-delivery/SKILL.md`（18 根因/动捕细则）、`blender-previs-craft/SKILL.md`（有机地形/弯曲 VFX/特技）、`blender-hand-animation/SKILL.md`（仅客户指定五指手）、`systematic-debugging/SKILL.md`（2 次失败根因排查）；
-   - **0-Token 解耦交接**：云端调度器默认开启 `--scaffold-prerun`（开局直接看 `_scratch/scaffold_preview/preview_*.jpg` 增量改 `build_scene.py`）与 `--auto-pack`（完成 `fast_preview` 640p 目视核验且 `audit_blend_redlines.py --step 1 --strict --json-out _scratch/audit_report.json` 返回 `0` 错后**立即保存退出**，由外层 Python 0-Token 自动执行 1080p 渲染、导出、封包、QA 并送交旗舰视觉裁判！）；
+   - **0-Token 解耦交接 & 脚本精简硬纪律**：调度器默认 `--scaffold-prerun`（跳过重求解 `~8s` 出 `_scratch/scaffold_preview/preview_*.jpg`）与 `--auto-pack`（0 错 `.blend` + 匹配 SHA `audit_report.json` 保存后**立即退出**，Python 自动渲染封包送裁判）；**`build_scene.py` 严格控制在 `≤35 KB`（~800 行以内，用预设与紧凑字典表，严禁手写 `100 KB` 巨型脚本拖慢 20 分钟！）**，最多 1 次 `pre_audit` 即调 `finalize_and_solve_scene()`（躯干/腿重叠先拉开 `10–25 cm` XY 站距！）；
    - **严禁未经刚跑通的命令行实证 + `read_file` 目视检查对比图与 3× 特写就宣称“已完成/已修复”！**
    - **同一几何/动作缺陷连续 2 次参数微调无效必须立即熔断**，退回根因重构几何/轨迹；严禁 `except: pass` 静默吞错；一镜一干净进程，开局定档不中途硬切。
 

@@ -225,7 +225,8 @@ def provision_one_machine(
                     f"--exclude='*/antigravity/scratch/*' --exclude='*/antigravity/cache/*' "
                     f"--exclude='*/antigravity-cli/brain/*' --exclude='*/antigravity-cli/conversations/*' "
                     f"--exclude='*/antigravity-cli/scratch/*' --exclude='*/antigravity-cli/cache/*' "
-                    f"--exclude='*/antigravity-cli/log/*' "
+                    f"--exclude='*/antigravity-cli/log/*' --exclude='*/antigravity-cli/logs/*' "
+                    f"--exclude='*/__pycache__/*' --exclude='*.pyc' --exclude='*/dot_claude/projects/*' "
                     f"--exclude='*.mp4' --exclude='*.mkv' --exclude='*.zip' "
                     f"-czf {remote_tar} -C {persist_root}/slots {slot} && ls -lh {remote_tar}"
                 ),

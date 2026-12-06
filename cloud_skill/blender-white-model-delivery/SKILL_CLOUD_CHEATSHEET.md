@@ -1,10 +1,10 @@
 # Blender 白模云端速查卡（V12.10｜零降质全红线）
 
-> 云端默认先读本卡（省 ~3.5 万 Token/条、防膨胀降智），**保留全部红线与 V12.9 API**；特例按文末索引查全文。
+> 默认先读本卡（省 ~3.5 万 Token、防降智），**保留全红线与 V12.9 API**；特例见文末索引。
 
-## 1. 0-Token 解耦流水线（勿在 Agent 内重复渲染封包）
-1. **先看预跑图**：调度器已 0-Token 跑完 `v125_prepass.py` + `scaffold_build.py`（已存 `_scratch/build_scene.py`）+ 首版 640p `_scratch/scaffold_preview/preview_*.jpg`。开局先 `read_file` `ref_grid_12f.png`（暗景加看提亮/CLAHE）+ `scaffold_preview/preview_1.jpg`，查 `v125_prepass.json` `summary.warnings`。
-2. **增量改 `build_scene.py`**（禁重写样板）：升级彩色 3D 布景与道具、补切镜/机位、校站位/朝向/发型服装、精编挽臂/拿杯/卧姿/群演。
+## 1. 0-Token 解耦流水线（勿在 Agent 内渲染封包）
+1. **看预跑图**：已 0-Token 跑完 `v125_prepass.py` + `scaffold_build.py`（存 `_scratch/build_scene.py`）+ 640p `_scratch/scaffold_preview/preview_*.jpg`。先 `read_file` `ref_grid_12f.png`（暗景加看 CLAHE）+ `preview_1.jpg`，查 `summary.warnings`。
+2. **增量改 `build_scene.py`（硬上限 `≤35KB`/800行！）**：禁手写 `100KB` 巨型脚本，用 `previs_sets`/`previs_props`/字典表；禁 `pre_audit1..6` 循环（最多 1 次预检即调 `finalize_and_solve_scene`；躯干/腿重叠先拉开 XY 站距 `10–25cm`）。
 3. **640p 快检（~3s）**：
    - `fast_preview.py --source <orig> --blend <bl> --out-dir <_scratch/fast_preview> --cuts "<c>" --max-frames <N> --scale 35 [--closeups] [--orbit-3d --orbit-frame F]`（卧姿必 `--orbit-3d`）
    - 局部审：`audit_blend_redlines.py --step 1 --strict --tier <T> --frame-range F0:F1`

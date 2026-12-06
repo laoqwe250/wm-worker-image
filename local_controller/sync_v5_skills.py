@@ -95,6 +95,17 @@ def main():
             )
             auth_note = "" if has_any_auth else " [WARN: no cached OAuth creds — sign in with one_click_oauth_bind.py]"
 
+            # V12.11: Auto-slim transient CLI caches/transcripts on every repack so --down backups
+            # NEVER bloat slot_XX.tar.gz back to 300+ MB (preserves all OAuth tokens, keyring & settings!).
+            _cli_dir = tmp_p / slot_name / "dot_gemini" / "antigravity-cli"
+            for _junk in ("brain", "conversations", "scratch", "cache", "log", "logs", "telemetry", "tmp"):
+                _jp = _cli_dir / _junk
+                if _jp.is_dir():
+                    shutil.rmtree(_jp, ignore_errors=True)
+                elif _jp.is_file():
+                    _jp.unlink(missing_ok=True)
+            _slot_skills_note = ""
+
             slot_skills = tmp_p / slot_name / "dot_gemini" / "config" / "skills"
             slot_skills.mkdir(parents=True, exist_ok=True)
             for sn in SKILL_NAMES:

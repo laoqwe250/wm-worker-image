@@ -2681,10 +2681,18 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
             ]
 
     env_aabbs = {o.name: _aabb(o) for o in env_objs}
-    env_bvhs = {o.name: _bvh(o) for o in env_objs}
+    env_items = [(o, o.name, env_aabbs[o.name]) for o in env_objs]
+    env_bvhs = {}  # V12.11: lazy-build static ENV BVH only on actual AABB hit (avoids 200+ unused prop BVHs!)
+
+    def _get_env_bvh(eo):
+        b = env_bvhs.get(eo.name)
+        if b is None:
+            b = _bvh(eo)
+            env_bvhs[eo.name] = b
+        return b
 
     def _build_near_obs(pref, side, other_aabbs, other_bvhs, ignore_other_arms=False):
-        """Pre-filter obstacles within ±0.24m of the arm's bounding box (3-8 meshes vs 120+ -> 50x speedup!)."""
+        """Pre-filter obstacles within ±0.24m of the arm's bounding box (3-8 meshes vs 200+ -> 50x speedup!)."""
         mine = arm_part_objs[(pref, side)]
         mine_set = set(mine)
         abs_m = [_aabb(o) for o in mine]
@@ -2693,10 +2701,11 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
             min(a[2] for a in abs_m) - 0.24, max(a[3] for a in abs_m) + 0.24,
             min(a[4] for a in abs_m) - 0.24, max(a[5] for a in abs_m) + 0.24,
         )
+        ax0, ax1, ay0, ay1, az0, az1 = arm_ab
         near = []
-        for eo in env_objs:
-            if _hit_ab(arm_ab, env_aabbs[eo.name]):
-                near.append(("ENV", eo.name, eo, env_aabbs[eo.name], env_bvhs[eo.name]))
+        for eo, enm, eab in env_items:
+            if not (ax1 < eab[0] or eab[1] < ax0 or ay1 < eab[2] or eab[3] < ay0 or az1 < eab[4] or eab[5] < az0):
+                near.append(("ENV", enm, eo, eab, _get_env_bvh(eo)))
         for oo in char_objs:
             if oo in mine_set:
                 continue
@@ -2801,17 +2810,21 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
                     continue
                 pab1 = pref_ab[c1]
                 arm1 = arm_by_pref[c1]
-                near_env = [eo for eo in env_objs if _hit_ab(pab1, env_aabbs[eo.name])]
+                px0, px1, py0, py1, pz0, pz1 = pab1
+                near_env = [
+                    (eo, eab) for eo, _, eab in env_items
+                    if not (px1 < eab[0] or eab[1] < px0 or py1 < eab[2] or eab[3] < py0 or pz1 < eab[4] or eab[5] < pz0)
+                ]
                 if near_env:
                     for o1, p1, a1_arm, s1 in char_by_pref[c1]:
                         if not a1_arm or s1 not in side_set or _is_arm_frame_locked(arm1, s1, f):
                             continue
                         ab1 = caabbs[o1.name]
-                        for eo in near_env:
-                            if _hit_ab(ab1, env_aabbs[eo.name]):
+                        for eo, eab in near_env:
+                            if _hit_ab(ab1, eab):
                                 if o1.name not in cbvhs:
                                     cbvhs[o1.name] = _bvh(o1)
-                                if cbvhs[o1.name].overlap(env_bvhs[eo.name]):
+                                if cbvhs[o1.name].overlap(_get_env_bvh(eo)):
                                     arm_need.setdefault((c1, s1), []).append((o1, eo))
                 # 2. Same-character self-clip check (active unlocked arms only!)
                 items1 = char_by_pref[c1]
