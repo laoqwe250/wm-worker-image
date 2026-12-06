@@ -313,12 +313,26 @@ def build_actors(mocap_doc):
 
 def choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc):
     """DIRECTOR CHOREOGRAPHY HOOK -- put exact acting here!
-    - Match 2D (u, v, h_frac) blocking, depth order, and head gazes (`头.rot_y`) to reference sheets
-    - Linked arms: true HIGH CROSSED ARM-HOOK (never bottom-edge touch!)
-    - Handheld props: bright yellow (`bk.PALETTE["PROP_FRONT_YELLOW"]`), single C2 continuous curve,
-      reverse-solve wrist accounting for ball-hand radius (do NOT switch `if f < F_GRASP`!)
+    - Match 2D (u, v, h_frac) blocking, depth order, and head gazes (`头.rot_y`, NEVER >18 deg/f snap!)
+    - Background crowd walking axis: check whether reference extras walk FRONT-TO-BACK in depth (Y)
+      vs LEFT-TO-RIGHT laterally (X) -- NEVER turn depth passersby into a lateral conveyor belt!
+    - Handheld props (HARD REDLINE Guard K: moving prop gap to ball hand MUST be <=1.5cm, 0 floating!):
+        * Carried while walking/running (hand drives prop, exact ~2mm BVH kiss):
+            bk.attach_prop_to_hand_frames(prop_obj, arm, side="L", f_start=1, f_end=N_FRAMES,
+                                          local_dir=(0, 1, 0), clearance_m=0.002)
+        * Table pickup -> drink/use -> table putdown (prop stays FROZEN until hand kisses it!):
+            bk.bind_prop_to_ball_hand_curve(arm, side="R", prop_obj=cup_obj, prop_poses=poses_dict,
+                                            f_grasp=F_GRASP, f_release=F_RELEASE,
+                                            grip_dir_local=(1, 0, 0), clearance_m=0.0025,
+                                            approach_frames=12, retreat_frames=12)
+      (Both helpers auto-lock the holding arm so `finalize_and_solve_scene()` NEVER pushes it off!)
+    - Linked arms (`真挽臂` -- NEVER hand-code bottom-edge shoulder graze!):
+        bk.apply_high_crossed_arm_hook(arm_a, side_a="L", arm_b=arm_b, side_b="R",
+                                       f_start=F0, f_end=F1, gap_m=0.004,
+                                       hook_lift_m=0.055, fwd_bias_m=0.065)
     - Prone/sitting poses: horizontal flush on real bed/chair height + natural spine curve
-    - Hard cuts: lock CONSTANT on cut-end frame and bind every camera cut via `scene.timeline_markers`
+    - Hard cuts: bind every cut via `scene.timeline_markers`, lock CONSTANT on cut-end frame, and
+      ensure `f_cut -> f_cut+1` has ZERO entry jerk (Guard J1 hard gate!)
     """
     pass
 

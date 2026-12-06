@@ -483,6 +483,70 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     traj_loc = {p: {"wL": [], "wR": [], "eL": [], "eR": []} for p in char_map}
     traj_root = {p: [] for p in char_map}
     traj_rot = {p: {"hL": [], "hR": [], "uL": [], "uR": []} for p in char_map}
+    traj_head_fwd = {p: [] for p in char_map}
+    traj_vis = {p: [] for p in char_map}
+    # V12.6 Guard K: Automatic floating/telekinetic handheld-prop detector (groups parent-child multi-part props!)
+    _PROP_TOKENS = (
+        "PROP_", "手持", "茶碗", "茶杯", "咖啡杯", "水杯", "酒杯", "杯", "碗", "瓶", "罐",
+        "脆饼", "卷饼", "面包", "食物", "热狗", "汉堡", "手机", "话筒", "伞", "包", "鞋",
+        "刀", "剑", "枪", "棒", "书", "信", "纸", "笔", "盒", "袋",
+        "cup", "bowl", "mug", "bottle", "pretzel", "food", "drink", "phone", "bag", "knife", "sword",
+    )
+    _PROP_SKIP_TOKENS = ("轮滑", "滑板", "摩托", "汽车", "单车", "自行车", "skate", "car", "moto", "bike", "vehicle", "chair", "table", "door", "window", "curtain", "wall", "floor", "ground", "tree", "lamp", "poster", "sign", "shelf", "rack", "counter", "sink")
+
+    def _is_yellow_prop_mat(obj) -> bool:
+        for sl in obj.material_slots:
+            mt = sl.material
+            if not mt:
+                continue
+            if any(k in mt.name.upper() for k in ("PROP_FRONT_YELLOW", "YELLOW_PROP")):
+                return True
+            col = None
+            if mt.use_nodes and mt.node_tree:
+                for nd in mt.node_tree.nodes:
+                    if nd.type == "BSDF_PRINCIPLED":
+                        col = nd.inputs["Base Color"].default_value
+                        break
+            if col is None:
+                col = mt.diffuse_color
+            if col[0] > 0.68 and col[1] > 0.45 and col[2] < 0.12:
+                return True
+        return False
+
+    def _prop_group_root(o):
+        cur = o
+        while cur.parent is not None and cur.parent.type != "ARMATURE":
+            cur = cur.parent
+        return cur
+
+    all_char_prefixes = sorted(char_map.keys(), key=len, reverse=True)
+    hand_mesh_objs = [o for o in mesh_objs if ("_手掌.L" in o.name or "_手掌.R" in o.name)]
+    prop_groups: dict[str, list] = defaultdict(list)
+    for mo in mesh_objs:
+        if any(mo.name.startswith(ap + "_") for ap in all_char_prefixes):
+            continue
+        if mo.get("_wm_projectile") or mo.get("_wm_skip_float_audit"):
+            continue
+        nm_lo = mo.name.lower()
+        if any(sk in nm_lo for sk in _PROP_SKIP_TOKENS):
+            continue
+        is_env_pref = mo.name.startswith("ENV_") and ("手持" not in mo.name) and ("PROP_" not in mo.name)
+        if is_env_pref:
+            continue
+        by_name = any(tk.lower() in nm_lo for tk in _PROP_TOKENS)
+        if not (by_name or _is_yellow_prop_mat(mo)):
+            continue
+        # Must be animated (itself or any ancestor up to non-armature root) or parented to armature
+        rt = _prop_group_root(mo)
+        has_anim = bool((mo.animation_data and mo.animation_data.action) or (rt.animation_data and rt.animation_data.action) or (rt.parent and rt.parent.type == "ARMATURE"))
+        if not has_anim:
+            continue
+        if rt.get("_wm_projectile") or rt.get("_wm_skip_float_audit"):
+            continue
+        prop_groups[rt.name].append(mo)
+    prev_prop_center = {}
+    floating_prop_frames = defaultdict(list)
+    prop_teleport_frames = defaultdict(list)
     # V4.0 Frozen-character static-span tracker & physical contact gap audit
     prev_pose_sig = {}
     frozen_consec = defaultdict(int)
@@ -695,6 +759,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
 
         for idx_a, (p1, a1) in enumerate(arm_list):
             mw1 = a1.matrix_world
+            traj_vis[p1].append(not bool(a1.hide_render))
             traj_root[p1].append(mw1.translation.copy())
             cam_d1 = (mw1.translation - ac.matrix_world.translation).length if ac else 2.0
             traj_loc[p1].setdefault("cam_dist", []).append(cam_d1)
@@ -702,6 +767,10 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             if pb_hd1:
                 # Relative world head offset from root catches `if visible:` boundary head/spine snaps!
                 traj_loc[p1].setdefault("head_rel", []).append((mw1 @ pb_hd1.tail) - mw1.translation)
+                _hf = (mw1.to_3x3() @ pb_hd1.matrix.to_3x3() @ Vector((0.0, -1.0, 0.0)))
+                traj_head_fwd[p1].append(_hf.normalized() if _hf.length > 1e-6 else None)
+            else:
+                traj_head_fwd[p1].append(None)
             for side in ("L", "R"):
                 pb_u = a1.pose.bones.get(f"上臂.{side}")
                 pb_f = a1.pose.bones.get(f"前臂.{side}")
@@ -946,6 +1015,75 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     prop_flip_errors[po.name].append(f)
             prev_prop_axes[po.name] = (ax_p, az_p)
 
+        # V12.6 Guard K: Automatic Zero-Floating-Prop / Anti-Telekinesis Audit!
+        # Whenever an animated handheld/yellow prop is visibly MOVING (>3mm/f) on a non-cut frame,
+        # its exact 3D BVH surface distance to the nearest visible ball hand MUST be <= 1.5 cm!
+        if step == 1 and prop_groups and hand_mesh_objs:
+            vis_hands = [ho for ho in hand_mesh_objs if not ho.hide_render]
+            hand_bvh_frame = {}
+            for gname, plist in prop_groups.items():
+                vis_parts = [po for po in plist if not po.hide_render]
+                if not vis_parts:
+                    prev_prop_center.pop(gname, None)
+                    continue
+                # Use bbox center average across visible parts of the prop group
+                gc = Vector((0.0, 0.0, 0.0))
+                for po in vis_parts:
+                    bb_w = [po.matrix_world @ Vector(c) for c in po.bound_box]
+                    gc += sum(bb_w, Vector((0.0, 0.0, 0.0))) / 8.0
+                gc /= float(len(vis_parts))
+                prev_gc = prev_prop_center.get(gname)
+                prev_prop_center[gname] = gc.copy()
+                if prev_gc is None or f in cut_frames:
+                    continue
+                spd_m = (gc - prev_gc).length
+                if spd_m > 0.35:
+                    prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
+                    continue
+                if spd_m <= 0.003:
+                    continue  # Stationary on table/floor -> OK
+                # Measure exact min surface-to-surface gap across all parts in prop group vs visible hands
+                min_gap_m = 999.0
+                for po in vis_parts:
+                    mw_p = po.matrix_world
+                    pvs = [mw_p @ v.co for v in po.data.vertices]
+                    pps = [tuple(poly.vertices) for poly in po.data.polygons]
+                    if not pvs or not pps:
+                        continue
+                    pbvh = BVHTree.FromPolygons(pvs, pps)
+                    p_ab = get_aabb(po)
+                    for ho in vis_hands:
+                        h_ab = caabbs.get(ho.name) or get_aabb(ho)
+                        # Fast AABB lower-bound skip if already farther than min_gap_m
+                        dx = max(0.0, p_ab[0] - h_ab[1], h_ab[0] - p_ab[1])
+                        dy = max(0.0, p_ab[2] - h_ab[3], h_ab[2] - p_ab[3])
+                        dz = max(0.0, p_ab[4] - h_ab[5], h_ab[4] - p_ab[5])
+                        if (dx * dx + dy * dy + dz * dz) ** 0.5 >= min_gap_m:
+                            continue
+                        hb_pair = hand_bvh_frame.get(ho.name)
+                        if hb_pair is None:
+                            mw_h = ho.matrix_world
+                            hvs = [mw_h @ v.co for v in ho.data.vertices]
+                            hps = [tuple(poly.vertices) for poly in ho.data.polygons]
+                            hb_pair = (BVHTree.FromPolygons(hvs, hps) if hps else None, hvs)
+                            hand_bvh_frame[ho.name] = hb_pair
+                        hbvh, hvs = hb_pair
+                        if hbvh is None:
+                            continue
+                        if pbvh.overlap(hbvh):
+                            min_gap_m = 0.0
+                            break
+                        for hv in hvs[::2]:
+                            _, _, _, d = pbvh.find_nearest(hv)
+                            if d is not None and d < min_gap_m:
+                                min_gap_m = d
+                        if min_gap_m <= 0.015:
+                            break
+                    if min_gap_m <= 0.015:
+                        break
+                if min_gap_m > 0.015:
+                    floating_prop_frames[gname].append((f, round(min_gap_m * 100.0, 2)))
+
         # V5.3 Guard H: Single-Mesh Skinned-Rig Part-by-Part Self-Collision Check!
         if single_mesh_parts:
             deps_sm = bpy.context.evaluated_depsgraph_get()
@@ -1042,6 +1180,49 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         continue
                     if (hpts[idx] - hpts[idx - 1]).length > 0.155:
                         twitch_frames[f"{p}.head_boundary_snap"].append(f)
+            # 2c. V12.6 Guard J1: Cut-boundary first/last interior frame jerk check
+            # (fixes blind spot where `f_cut -> f_cut+1` or `f_cut-2 -> f_cut-1` jerks escaped interior loop!)
+            vis_seq = traj_vis.get(p, [])
+            f_to_idx = {fv: ii for ii, fv in enumerate(frame_seq)}
+            for fc in sorted(cut_frames):
+                # First interior step right AFTER cut: fc -> fc+1 vs fc+1 -> fc+2
+                ic = f_to_idx.get(fc)
+                if ic is not None and ic + 2 < len(frame_seq) and (fc + 1) not in cut_frames and (fc + 2) not in cut_frames:
+                    if not vis_seq or (vis_seq[ic] and vis_seq[ic + 1] and vis_seq[ic + 2]):
+                        if len(rpts) == len(frame_seq):
+                            d0 = (rpts[ic + 1] - rpts[ic]).length
+                            d1 = (rpts[ic + 2] - rpts[ic + 1]).length
+                            if d0 > 0.045 and d0 > 3.0 * max(d1, 0.004):
+                                twitch_frames[f"{p}.cut_entry_root_jerk"].append(fc + 1)
+                        for wk in ("wL", "wR"):
+                            wpts = traj_loc[p].get(wk, [])
+                            if len(wpts) == len(frame_seq):
+                                d0 = (wpts[ic + 1] - wpts[ic]).length
+                                d1 = (wpts[ic + 2] - wpts[ic + 1]).length
+                                if d0 > 0.055 and d0 > 3.0 * max(d1, 0.005):
+                                    twitch_frames[f"{p}.cut_entry_{wk}_jerk"].append(fc + 1)
+                # Last interior step right BEFORE cut: fc-2 -> fc-1 vs fc-3 -> fc-2
+                if ic is not None and ic >= 3 and (fc - 1) not in cut_frames and (fc - 2) not in cut_frames:
+                    if not vis_seq or (vis_seq[ic - 3] and vis_seq[ic - 2] and vis_seq[ic - 1]):
+                        if len(rpts) == len(frame_seq):
+                            d0 = (rpts[ic - 1] - rpts[ic - 2]).length
+                            dp = (rpts[ic - 2] - rpts[ic - 3]).length
+                            if d0 > 0.045 and d0 > 3.0 * max(dp, 0.004):
+                                twitch_frames[f"{p}.cut_exit_root_jerk"].append(fc - 1)
+            # 2d. V12.6 Guard J2: Single-frame head world angular snap (>18 deg/f on non-cut frame!)
+            hf_seq = traj_head_fwd.get(p, [])
+            if len(hf_seq) == len(frame_seq):
+                for idx in range(1, len(hf_seq)):
+                    f = frame_seq[idx]
+                    if f in cut_frames:
+                        continue
+                    if vis_seq and not (vis_seq[idx - 1] and vis_seq[idx]):
+                        continue
+                    v_prev, v_cur = hf_seq[idx - 1], hf_seq[idx]
+                    if v_prev is not None and v_cur is not None:
+                        ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(v_prev.dot(v_cur))))))
+                        if ang_deg > 18.0:
+                            twitch_frames[f"{p}.head_rot_snap"].append(f)
             # 3. Single-frame wrist / upper-arm Euler flip (catches 180-deg gimbal & elbow-pole snaps!)
             for key, rots in traj_rot[p].items():
                 if len(rots) != len(frame_seq):
@@ -1091,6 +1272,20 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     for k, flist in sorted(prop_flip_errors.items()):
         errors.append(
             f"[道具防闪跳-欧拉角翻转] '{k}' 非切镜帧出现 >35° 旋转闪跳 ({len(flist)} 帧): {compress_ranges(flist)}！请使用 to_euler('XYZ', prev_euler) / make_compatible() 消除 ±180° 欧拉角跳变！"
+        )
+    for k, pairs in sorted(floating_prop_frames.items()):
+        gaps = [g for _, g in pairs]
+        flist = [fr for fr, _ in pairs]
+        if len(flist) >= 2 or (gaps and max(gaps) > 3.5):
+            errors.append(
+                f"[红线6-道具浮空/意念漂移] 手持道具 '{k}' 运动时与最近球手表面间距 >1.5cm ({len(flist)} 帧, min={min(gaps):.2f}cm, max={max(gaps):.2f}cm): {compress_ranges(flist)}！"
+                "严禁独立关键帧让杯/碗/食物悬空漂移！请改用 bk.bind_prop_to_ball_hand_curve()（桌取/喝茶/放下）或 bk.attach_prop_to_hand_frames()（随手携带）锁定 ~2mm 真实贴合！"
+            )
+    for k, pairs in sorted(prop_teleport_frames.items()):
+        flist = [fr for fr, _ in pairs]
+        mx_cm = max(d for _, d in pairs)
+        errors.append(
+            f"[红线6-道具非切镜瞬移] 道具 '{k}' 在非切镜帧单帧瞬移 >35cm ({len(flist)} 帧, max={mx_cm:.1f}cm/f): {compress_ranges(flist)}！严禁 if/else 切换位置！"
         )
     for (sm_nm, p1, p2), flist in sorted(self_clip_hits.items(), key=lambda kv: -len(kv[1])):
         errors.append(
@@ -1174,6 +1369,13 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         "cup_tilt_errors": {k: compress_ranges(v) for k, v in cup_tilt_errors.items()},
         "prop_flip_error_count": sum(len(v) for v in prop_flip_errors.values()),
         "prop_flip_errors": {k: compress_ranges(v) for k, v in prop_flip_errors.items()},
+        "floating_prop_error_count": sum(len(v) for v in floating_prop_frames.values() if len(v) >= 2 or max(g for _, g in v) > 3.5),
+        "floating_prop_errors": {
+            k: {"frames": compress_ranges([fr for fr, _ in v]), "max_gap_cm": max(g for _, g in v)}
+            for k, v in floating_prop_frames.items() if len(v) >= 2 or max(g for _, g in v) > 3.5
+        },
+        "prop_teleport_error_count": sum(len(v) for v in prop_teleport_frames.values()),
+        "prop_teleport_errors": {k: compress_ranges([fr for fr, _ in v]) for k, v in prop_teleport_frames.items()},
         "self_clip_pair_count": len(self_clip_hits),
         "self_clip_hits": {f"{a}:{p1}<->{p2}": compress_ranges(v) for (a, p1, p2), v in self_clip_hits.items()},
         "error_count": len(errors),
