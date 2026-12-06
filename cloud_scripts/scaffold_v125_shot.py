@@ -328,7 +328,9 @@ def choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc):
                                  hand_radius_m=0.046, clearance_m=0.0012)
             bk.attach_prop_to_hand_frames(prop_obj, arm, side="R", f_start=1, f_end=N_FRAMES,
                                           local_dir=(0, 0, 1), clearance_m=0.0008)
-        * Table pickup -> raise ALL THE WAY TO LIPS -> table putdown (low locked approach/retreat!):
+        * Table pickup -> raise ALL THE WAY TO LIPS -> table putdown (V12.9 Guard L hard gate: NEVER guess mouth XYZ!):
+            lm = bk.get_head_landmarks_world(arm)  # exact eye_world / mouth_world / chin_world (works upright & reclined!)
+            pickup_w = bk.unproject_uv_to_world(cam_obj, u_ref, v_ref_topdown, depth_plane_y=table_y)
             bk.bind_prop_to_ball_hand_curve(arm, side="R", prop_obj=cup_obj, prop_poses=poses_dict,
                                             f_grasp=F_GRASP, f_release=F_RELEASE,
                                             grip_dir_local=(0.94, -0.22, 0.14), clearance_m=0.0008,

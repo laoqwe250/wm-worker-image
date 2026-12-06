@@ -4627,6 +4627,82 @@ def _set_obj_keyframe_linear(obj, frame: int) -> None:
                         kp.interpolation = "LINEAR"
 
 
+def get_head_landmarks_world(arm_obj) -> dict:
+    """V12.9 Exact world-space anatomical face landmarks for a blockman (works upright OR reclined/tilted!).
+    Eliminates blind `head.z - 0.03` guesses that put drinking cups at the chest or over the eye bar!
+    Returns dict with keys: head_center, eye_world, mouth_world, chin_world, fwd, up, right, scale."""
+    pref = arm_obj.name[:-3] if arm_obj.name.endswith("_骨架") else arm_obj.name
+    sc = max(0.1, float(arm_obj.scale.x))
+    pb_hd = arm_obj.pose.bones.get("头") or arm_obj.pose.bones.get("tou")
+    if pb_hd is None:
+        raise ValueError(f"get_head_landmarks_world: missing '头' bone on {arm_obj.name}")
+    mw_a = arm_obj.matrix_world
+    head_base = mw_a @ pb_hd.head
+    head_tip = mw_a @ pb_hd.tail
+    up = (head_tip - head_base).normalized()
+    head_obj = bpy.data.objects.get(f"{pref}_头")
+    if head_obj is not None and head_obj.type == "MESH":
+        bb_h = [head_obj.matrix_world @ Vector(c) for c in head_obj.bound_box]
+        head_ctr = sum(bb_h, Vector((0.0, 0.0, 0.0))) / 8.0
+    else:
+        head_ctr = 0.5 * (head_base + head_tip)
+    eye_obj = bpy.data.objects.get(f"{pref}_眼睛面片")
+    if eye_obj is not None and eye_obj.type == "MESH":
+        bb_e = [eye_obj.matrix_world @ Vector(c) for c in eye_obj.bound_box]
+        eye_w = sum(bb_e, Vector((0.0, 0.0, 0.0))) / 8.0
+        dv = eye_w - head_ctr
+        dv_perp = dv - up * dv.dot(up)
+        fwd = dv_perp.normalized() if dv_perp.length > 1e-4 else (mw_a.to_3x3() @ Vector((0.0, -1.0, 0.0))).normalized()
+    else:
+        fwd = (mw_a.to_3x3() @ Vector((0.0, -1.0, 0.0))).normalized()
+        eye_w = head_ctr + fwd * (0.105 * sc) + up * (0.015 * sc)
+    right = up.cross(fwd).normalized()  # character's own LEFT (+X when facing -Y); -right is screen-left
+    mouth_w = eye_w - up * (0.068 * sc)
+    chin_w = eye_w - up * (0.112 * sc)
+    return {
+        "head_center": head_ctr,
+        "eye_world": eye_w,
+        "mouth_world": mouth_w,
+        "chin_world": chin_w,
+        "fwd": fwd,
+        "up": up,
+        "right": right,
+        "scale": sc,
+    }
+
+
+def project_world_to_uv(cam_obj, world_pt, scene=None) -> tuple[float, float, float]:
+    """V12.9 Project 3D world_pt to normalized image (u, v_topdown, depth_m) matching ruler grids!
+    u=0 left..1 right, v_topdown=0 top..1 bottom, depth_m>0 in front of camera."""
+    from bpy_extras.object_utils import world_to_camera_view
+    sc = scene or bpy.context.scene
+    co = world_to_camera_view(sc, cam_obj, Vector(world_pt))
+    return float(co.x), float(1.0 - co.y), float(co.z)
+
+
+def unproject_uv_to_world(cam_obj, u: float, v_topdown: float, depth_plane_y=None, dist_along_ray=None, scene=None) -> Vector:
+    """V12.9 Inverse-project normalized top-down image (u, v_topdown) from active camera onto a world
+    plane `y = depth_plane_y` (or distance `dist_along_ray` from camera). Guarantees exact 2D<->3D
+    cup/bowl/prop screen alignment without blind XYZ guessing!"""
+    sc = scene or bpy.context.scene
+    frame = cam_obj.data.view_frame(scene=sc)
+    # Blender view_frame order: [top-right, bottom-right, bottom-left, top-left] in camera local coords
+    tr, br, bl, tl = [cam_obj.matrix_world @ p for p in frame]
+    top_p = tl.lerp(tr, float(u))
+    bot_p = bl.lerp(br, float(u))
+    far_p = top_p.lerp(bot_p, float(v_topdown))
+    origin = cam_obj.matrix_world.translation.copy()
+    ray = (far_p - origin).normalized()
+    if depth_plane_y is not None:
+        if abs(ray.y) < 1e-6:
+            return far_p
+        t = (float(depth_plane_y) - origin.y) / ray.y
+        return origin + ray * t
+    if dist_along_ray is not None:
+        return origin + ray * float(dist_along_ray)
+    return far_p
+
+
 def carve_palm_cradle(
     prop_obj,
     cradle_center_local,

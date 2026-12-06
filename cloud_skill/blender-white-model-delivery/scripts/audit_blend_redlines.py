@@ -563,6 +563,8 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             contacts_by_frame[fc_i].append((ci, cspec))
     contact_gaps = defaultdict(list)
     cup_tilt_errors = defaultdict(list)
+    cup_height_low_errors = defaultdict(list)
+    cup_height_high_errors = defaultdict(list)
     prop_flip_errors = defaultdict(list)
     self_clip_hits = defaultdict(list)
     prev_prop_axes = {}
@@ -969,17 +971,20 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                                 min_dist_m = dist
                 contact_gaps[ci].append((f, round(min_dist_m * 100.0, 2)))
 
-        # V5.1 Guard G: Drinking-Cup Tilt Direction Audit (flags cups tilted AWAY from the drinker's head/mouth!)
+        # V5.1 Guard G + V12.9 Guard L: Drinking-Cup Tilt Direction & Anatomical Mouth-Rim Height Audit!
+        # Flags: (1) cup tilted AWAY from drinker's head; (2) cup tilted >=12° sipping TOO LOW (chest/belly!)
+        # or TOO HIGH (jammed above eye bar blocking eyes!). Now covers tea bowls (茶碗/碗/bowl) too!
         cup_objs_frame = [
             o for o in mesh_objs
-            if any(k in o.name.lower() for k in ("水杯", "茶杯", "酒杯", "咖啡杯", "品鉴杯", "cup", "mug"))
+            if any(k in o.name.lower() for k in ("水杯", "茶杯", "酒杯", "咖啡杯", "品鉴杯", "茶碗", "cup", "mug", "bowl"))
+            and not o.name.startswith("ENV_")
         ]
         for co in cup_objs_frame:
             if co.hide_render:
                 continue
             c_pos = co.matrix_world.translation
             c_up = (co.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
-            # Only check when tilted noticeably (>8 deg from vertical) near an actor's head (<32cm)
+            # Guard G: Only check tilt direction when tilted noticeably (>8 deg from vertical) near head (<32cm)
             if c_up.z < 0.990:
                 nearest_head = None
                 nearest_d = 0.32
@@ -996,6 +1001,43 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     to_mouth = (nearest_head - c_pos).normalized()
                     if c_up.dot(to_mouth) < -0.05:
                         cup_tilt_errors[co.name].append(f)
+            # V12.9 Guard L: Anatomical Drinking Rim-to-Mouth Height Band Check (tilt >= 12°, animated cup/bowl!)
+            if step == 1 and c_up.z < 0.978 and (co.animation_data and co.animation_data.action) and co.data.vertices:
+                best_pair = None
+                best_xy = 0.36
+                for p_nm, a_obj in char_map.items():
+                    pb_hd = a_obj.pose.bones.get("头") or a_obj.pose.bones.get("tou")
+                    if pb_hd is None:
+                        continue
+                    sc_a = max(0.2, float(a_obj.scale.x))
+                    hw = a_obj.matrix_world @ (0.5 * (pb_hd.head + pb_hd.tail))
+                    dxy = math.hypot(hw.x - c_pos.x, hw.y - c_pos.y)
+                    if dxy <= best_xy * sc_a and abs(hw.z - c_pos.z) <= 0.48 * sc_a:
+                        best_xy = dxy / sc_a
+                        best_pair = (p_nm, a_obj, hw, sc_a)
+                if best_pair is not None:
+                    p_nm, a_obj, hw, sc_a = best_pair
+                    eye_obj = bpy.data.objects.get(f"{p_nm}_眼睛面片")
+                    if eye_obj is not None and eye_obj.type == "MESH" and not eye_obj.hide_render:
+                        ebb = [eye_obj.matrix_world @ Vector(c) for c in eye_obj.bound_box]
+                        eye_z = sum(v.z for v in ebb) / 8.0
+                    else:
+                        eye_z = float(hw.z) + 0.015 * sc_a
+                    mouth_z = eye_z - 0.068 * sc_a
+                    # Measure cup rim vertices (top 20% in cup local +Z) and pick the rim vertex closest to face `hw`
+                    lzs = [v.co.z for v in co.data.vertices]
+                    lz_max = max(lzs); lz_min = min(lzs)
+                    rim_thr = lz_max - 0.12 * max(0.01, lz_max - lz_min)
+                    mw_c = co.matrix_world
+                    rim_pts = [mw_c @ v.co for v in co.data.vertices if v.co.z >= rim_thr]
+                    if rim_pts:
+                        rim_near = min(rim_pts, key=lambda pt: (pt - hw).length)
+                        rim_z = float(rim_near.z)
+                        rim_ctr_z = sum(float(pt.z) for pt in rim_pts) / len(rim_pts)
+                        if rim_z < mouth_z - 0.075 * sc_a:
+                            cup_height_low_errors[co.name].append((f, round((mouth_z - rim_z) * 100.0, 1)))
+                        elif rim_ctr_z > eye_z + 0.008 * sc_a or rim_z > eye_z + 0.002 * sc_a:
+                            cup_height_high_errors[co.name].append((f, round((max(rim_ctr_z, rim_z) - eye_z) * 100.0, 1)))
 
         # V5.1 Guard G2: Animated Prop Anti-Flicker Audit (catches ±180° Euler wraparound spins on non-cut frames!)
         for po in mesh_objs:
@@ -1451,6 +1493,22 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         errors.append(
             f"[道具朝向-杯口反向倾倒] '{k}' 靠近人物嘴部饮用时杯口(+Z)背离人物头部方向倾倒 ({len(flist)} 帧): {compress_ranges(flist)}！请改用 previs_props.orient_cup_for_drink()！"
         )
+    for k, pairs in sorted(cup_height_low_errors.items()):
+        if len(pairs) >= 4:
+            flist = [fr for fr, _ in pairs]
+            mx = max(d for _, d in pairs)
+            errors.append(
+                f"[道具位置-饮用杯口过低] '{k}' 倾倒饮用时贴脸侧杯沿低于嘴部 >7.5cm（停在胸口/肚子假喝！{len(flist)} 帧, max_low={mx:.1f}cm）: {compress_ranges(flist)}！"
+                "请用 bk.get_head_landmarks_world(arm)['mouth_world'] 精确对齐嘴唇高度！"
+            )
+    for k, pairs in sorted(cup_height_high_errors.items()):
+        if len(pairs) >= 4:
+            flist = [fr for fr, _ in pairs]
+            mx = max(d for _, d in pairs)
+            errors.append(
+                f"[道具位置-饮用杯口过高挡眼] '{k}' 倾倒饮用时杯口中心高于眼片 >0.8cm 或贴脸侧杯沿高于眼片 >0.2cm（戳到额头/挡住眼睛！{len(flist)} 帧, max_high={mx:.1f}cm）: {compress_ranges(flist)}！"
+                "请用 bk.get_head_landmarks_world(arm)['mouth_world'] 精确落在眼片下方嘴唇位置！"
+            )
     for k, flist in sorted(prop_flip_errors.items()):
         errors.append(
             f"[道具防闪跳-欧拉角翻转] '{k}' 非切镜帧出现 >35° 旋转闪跳 ({len(flist)} 帧): {compress_ranges(flist)}！请使用 to_euler('XYZ', prev_euler) / make_compatible() 消除 ±180° 欧拉角跳变！"
@@ -1557,6 +1615,10 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         "twitch_count": sum(len(v) for v in twitch_frames.values()),
         "cup_tilt_error_count": sum(len(v) for v in cup_tilt_errors.values()),
         "cup_tilt_errors": {k: compress_ranges(v) for k, v in cup_tilt_errors.items()},
+        "cup_height_error_count": (
+            sum(len(v) for v in cup_height_low_errors.values() if len(v) >= 4)
+            + sum(len(v) for v in cup_height_high_errors.values() if len(v) >= 4)
+        ),
         "prop_flip_error_count": sum(len(v) for v in prop_flip_errors.values()),
         "prop_flip_errors": {k: compress_ranges(v) for k, v in prop_flip_errors.items()},
         "floating_prop_error_count": (

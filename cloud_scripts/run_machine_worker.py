@@ -276,7 +276,7 @@ def build_agent_prompt(
         f"2. **V12.8 黄金动捕 + 零空气缝抓握 + 掌窝承托 + 真挽臂 + 反晃动**：直接复用上方 V12.5 预处理产出的 `mocap_raw.json`（仅当预处理动捕失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`，商用任务改传 `--mocap-backend rtmw3d`）。\n"
         f"   - **Guard K1+K2 硬红线（严禁 >6.0mm 空气缝与静止悬空！）**：运动手持物距最近球手表面必须 **`≤ 6.0 mm`**；**静止/慢速手持物**也必须要么在手中（`≤ 6.0 mm`）、要么底面落于桌/地面（`≤ 2.5 cm`），严禁半空悬浮！\n"
         f"   - 随手携带必调 `bk.attach_prop_to_hand_frames(..., clearance_m=0.0008)`；**软体/不规则手持物（折叠衣物/布/袋/脆饼/面包）**先调 `bk.carve_palm_cradle()` 在底面雕刻凹形球面掌窝（`~1.2mm` 均匀包裹、360° 零空气缝、0 穿模）；\n"
-        f"   - 桌取/举口喝茶/放回必调 `bk.bind_prop_to_ball_hand_curve(..., clearance_m=0.0008, cap_approach_z=True, lock_approach_retreat=True)`（默认低弧防上弹并自动锁定接近/持物/撤离全段，**饮水/喝茶杯沿必须真举到嘴边而非停在胸口/肚子！**）；\n"
+        f"   - 桌取/举口喝茶/放回必调 `bk.bind_prop_to_ball_hand_curve(..., clearance_m=0.0008, cap_approach_z=True, lock_approach_retreat=True)`（默认低弧防上弹并自动锁定接近/持物/撤离全段；**V12.9 Guard L 硬红线：禁止盲猜嘴部坐标！饮用杯沿必用 `bk.get_head_landmarks_world(arm)['mouth_world']` 精准对准眼片下方嘴唇，严禁低于嘴 `>7.5cm` 胸口假喝或杯口中心高于眼片 `>0.8cm`（贴脸侧 `>0.2cm`）挡眼；关键取/端/放拍必用 `bk.unproject_uv_to_world(cam, u, v, depth_plane_y=...)` 按原片 2D 网格坐标反投影锁定！**）；\n"
         f"   - 双人挽臂必调 `bk.apply_high_crossed_arm_hook(...)`（高位交叉臂钩，且镜头勿将挽臂裁出底边）；\n"
         f"   - **Guard J3 反手风琴晃动 + 群演密度**：严禁把带噪 2D 框高直接映射为角色根骨 `Y` 深度（同镜 ≥3 次往复折返直接硬拦！）；原片有宴会/散场人群穿行时必布 **`≥ 8–10` 名错峰路人**沿正确前后纵深（`-Y/+Y`）掠肩走过，调用 `finalize_and_solve_scene()` 时建议传 `active_prefixes=[主角列表]` 避免对纯背景群演空耗求解时间；固定/缓推镜零反向（`camera_sign_flips == 0`），切镜首尾内帧零抽搐（Guard J1），头部单帧零瞬转 ≤18°/f（Guard J2）；\n"
         f"   - **真实斜躺/卧姿**：若原片人物斜躺于床榻，须**沿床面长度方向横向/斜向平躺**并由支撑肘撑于抱枕上（`orbit-3d` 四视角必检），严禁垂直床沿像跳水板趴着或直立人偶侧歪 50°！\n"
