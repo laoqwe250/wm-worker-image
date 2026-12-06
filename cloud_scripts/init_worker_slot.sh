@@ -371,20 +371,28 @@ PYGV
   fi
   if [[ -d /opt/GVHMR ]] && ! python3 -c "import wis3d, chumpy, cherrypy, pycolmap" >/dev/null 2>&1; then
     echo "=== [3c] Auto-installing missing GVHMR demo.py helpers (wis3d, cherrypy, chumpy, pycolmap) ==="
-    python3 -m pip install -q --no-cache-dir --break-system-packages cherrypy tensorboardX "matplotlib<3.10" pycolmap transforms3d || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages cherrypy tensorboardX "matplotlib<3.10" pycolmap transforms3d six || true
     python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --no-build-isolation wis3d chumpy || true
     python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" "opencv-python-headless==4.11.0.86" || true
   fi
-  # Patch legacy chumpy inspect.getargspec across ANY Python 3.11+ dist-packages/site-packages path
+  # Patch legacy chumpy (Python 3.11+ inspect.getargspec & NumPy >=1.24 scalar aliases) across ANY site/dist-packages path
   python3 - <<'PYCH' || true
 import importlib.util, pathlib
 spec = importlib.util.find_spec("chumpy")
 if spec and spec.submodule_search_locations:
-    ch_py = pathlib.Path(list(spec.submodule_search_locations)[0]) / "ch.py"
+    ch_dir = pathlib.Path(list(spec.submodule_search_locations)[0])
+    ch_py = ch_dir / "ch.py"
     if ch_py.is_file():
         txt = ch_py.read_text(encoding="utf-8", errors="replace")
         if "inspect.getargspec" in txt:
             ch_py.write_text(txt.replace("inspect.getargspec", "inspect.getfullargspec"), encoding="utf-8")
+    init_py = ch_dir / "__init__.py"
+    if init_py.is_file():
+        old = "from numpy import bool, int, float, complex, object, unicode, str, nan, inf"
+        new = "import builtins as _b; bool, int, float, complex, object, str, unicode = _b.bool, _b.int, _b.float, _b.complex, _b.object, _b.str, _b.str; from numpy import nan, inf"
+        itxt = init_py.read_text(encoding="utf-8", errors="replace")
+        if old in itxt:
+            init_py.write_text(itxt.replace(old, new), encoding="utf-8")
 PYCH
 fi
 
