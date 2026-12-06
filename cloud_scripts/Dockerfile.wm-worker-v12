@@ -20,6 +20,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     WM_GVHMR_DIR=/opt/GVHMR \
     WM_GVHMR_MODELS=/workspace/wm_cluster/private_models/gvhmr \
     WM_OSNET_WEIGHTS=/root/.cache/boxmot/osnet_x0_25_msmt17.pt \
+    WM_YOLOWORLD_WEIGHTS=/root/.cache/wm_yolo/yolov8s-worldv2.pt \
     PATH="/usr/local/bin:/root/.local/bin:${PATH}"
 
 WORKDIR /opt/wm_cluster
@@ -61,7 +62,7 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
     && rm -rf /opt/GVHMR/inputs/checkpoints \
     && mkdir -p /root/.cache/boxmot \
     && python3 -c "from moge.model.v2 import MoGeModel; MoGeModel.from_pretrained('Ruicheng/moge-2-vitb-normal'); print('PREBAKED_MOGE2_VITB_OK')" \
-    && (python3 -c "from boxmot.appearance.reid_auto_backend import ReidAutoBackend; from pathlib import Path; ReidAutoBackend(weights=Path('/root/.cache/boxmot/osnet_x0_25_msmt17.pt'), device='cpu', half=False); print('PREBAKED_OSNET_OK')" || echo "OSNET_CACHE_DEFERRED_TO_BOOT") \
+    && (python3 -c "import boxmot, sys; sys.path.insert(0, '/opt/wm_cluster/cloud_scripts'); from mocap_v12_backends import _build_botsort_tracker; from pathlib import Path; _build_botsort_tracker(boxmot.BotSort, Path('/root/.cache/boxmot/osnet_x0_25_msmt17.pt'), 'cpu', False, 180, getattr(boxmot, 'ReIDConfig', None), getattr(boxmot, 'BotSortConfig', None)); print('PREBAKED_OSNET_OK')" || echo "OSNET_CACHE_DEFERRED_TO_BOOT") \
     && python3 -c "import os, pathlib; bad=[str(p) for p in pathlib.Path('/opt').rglob('*') if p.name.startswith(('SMPL_','SMPLX_'))]; assert not bad, f'Gated SMPL leak: {bad}'; print('ZERO_GATED_WEIGHTS_VERIFIED')"
 
 # 4b. V12.5 camera + auto-set stack:
@@ -70,10 +71,18 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
 #   - YOLO-World open-vocab detector (ultralytics AGPL-3.0) + CLIP text encoder pre-cached for auto-layout
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
       "git+https://github.com/facebookresearch/vggt.git" "git+https://github.com/ultralytics/CLIP.git" \
+    && python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed blinker \
+       cherrypy wis3d tensorboardX matplotlib pycolmap \
+    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --no-build-isolation chumpy \
+    && sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py \
+    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" \
+    && sed -i '/^from turtle import forward$/d' /opt/GVHMR/hmr4d/utils/body_model/body_model.py \
+    && python3 -c "p='/opt/GVHMR/hmr4d/utils/preproc/relpose/solver_two_view.py'; t=open(p).read(); old='        Rt = answer.cam2_from_cam1.matrix().astype(np.float32)'; new='        if answer is None or getattr(answer, \"cam2_from_cam1\", None) is None:\n            return np.eye(4)\n' + old; open(p,'w').write(t.replace(old,new,1) if 'getattr(answer' not in t else t)" \
+    && python3 /opt/GVHMR/tools/demo/demo.py --help >/dev/null \
     && mkdir -p /root/.cache/wm_yolo \
     && cd /root/.cache/wm_yolo \
     && python3 -c "from ultralytics import YOLOWorld; m = YOLOWorld('yolov8s-worldv2.pt'); m.set_classes(['car', 'tree', 'chair']); print('PREBAKED_YOLO_WORLD_OK')" \
-    && python3 -c "import vggt; print('VGGT_CODE_OK')"
+    && python3 -c "from moge.model.v2 import MoGeModel; from boxmot import BotSort; from vggt.models.vggt import VGGT; print('VGGT_MOGE_BOXMOT_ALL_OK')"
 
 # 5. Pre-install ALL 7 lean V12 white-model + anti-downgrade skills into agy/claude/codex global paths
 RUN mkdir -p /root/.gemini/config/skills /root/.claude /root/.codex /data/workspaces \

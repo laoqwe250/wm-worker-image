@@ -261,6 +261,80 @@ def compute_multipart_reid_descriptor(frame_bgr: np.ndarray, bbox: list[float]) 
     return (feat / n) if n > 1e-6 else (np.ones(96, dtype=np.float32) / math.sqrt(96.0))
 
 
+def _build_botsort_tracker(botsort_cls, w_path: Path, dev: str, half: bool, track_buffer: int, reid_cfg_cls=None, botsort_cfg_cls=None):
+    """Instantiate `boxmot.BotSort` across both BoxMOT >=26 (`BotSortConfig` + `ReIDConfig`) and legacy (`reid_weights`) APIs."""
+    import inspect
+
+    sig = inspect.signature(botsort_cls.__init__)
+    params = set(sig.parameters.keys())
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    common = {
+        "track_high_thresh": 0.45,
+        "track_low_thresh": 0.10,
+        "new_track_thresh": 0.50,
+        "track_buffer": int(track_buffer),
+        "match_thresh": 0.82,
+        "proximity_thresh": 0.55,
+        "appearance_thresh": 0.32,
+        "with_reid": True,
+    }
+    if "reid" in params and reid_cfg_cls is not None:
+        dev_str = f"cuda:{dev}" if dev.isdigit() else dev
+        rc_sig = inspect.signature(reid_cfg_cls.__init__)
+        rc_params = set(rc_sig.parameters.keys())
+        rc_kw = {}
+        if "model" in rc_params:
+            if w_path.is_file():
+                rc_kw["model"] = str(w_path)
+            else:
+                # BoxMOT >=26 catalog names use hyphenated stem (e.g. 'osnet-x0-25-msmt17')
+                rc_kw["model"] = w_path.stem.replace("_", "-") if w_path.suffix in (".pt", ".pth", ".onnx") else w_path.name
+        elif "weights" in rc_params:
+            rc_kw["weights"] = w_path
+        if "device" in rc_params:
+            rc_kw["device"] = dev_str
+        if "precision" in rc_params:
+            rc_kw["precision"] = "fp16" if half else "fp32"
+        elif "half" in rc_params:
+            rc_kw["half"] = half
+        reid_obj = reid_cfg_cls(**rc_kw)
+        if "config" in params and botsort_cfg_cls is not None:
+            bc_params = set(inspect.signature(botsort_cfg_cls.__init__).parameters.keys())
+            bc_raw = {
+                "track_high_thresh": 0.45,
+                "track_low_thresh": 0.10,
+                "new_track_thresh": 0.50,
+                "max_lost_frames": int(track_buffer),
+                "max_age": int(track_buffer),
+                "match_thresh": 0.82,
+                "proximity_thresh": 0.55,
+                "appearance_thresh": 0.32,
+                "use_cmc": True,
+                "cmc_method": "sof",
+                "use_embeddings": True,
+            }
+            bc_kw = {k: v for k, v in bc_raw.items() if k in bc_params}
+            try:
+                return botsort_cls(config=botsort_cfg_cls(**bc_kw), reid=reid_obj)
+            except ValueError:
+                if "cmc_method" in bc_kw:
+                    bc_kw["cmc_method"] = "sparseOptFlow" if bc_kw["cmc_method"] == "sof" else "sof"
+                    return botsort_cls(config=botsort_cfg_cls(**bc_kw), reid=reid_obj)
+                raise
+        kw = {"reid": reid_obj, "device": dev_str, "cmc_method": "sparseOptFlow", **common}
+    else:
+        kw = {"reid_weights": w_path, "device": dev, "half": half, "cmc_method": "sof", **common}
+    if not has_varkw:
+        kw = {k: v for k, v in kw.items() if k in params}
+    try:
+        return botsort_cls(**kw)
+    except ValueError:
+        if "cmc_method" in kw:
+            kw["cmc_method"] = "sof" if kw["cmc_method"] == "sparseOptFlow" else "sparseOptFlow"
+            return botsort_cls(**kw)
+        raise
+
+
 def try_botsort_reid_linking(
     video_path: str,
     raw_frames: list,
@@ -273,15 +347,19 @@ def try_botsort_reid_linking(
 ) -> tuple[list | None, str]:
     """
     Run `boxmot.BotSort` with OSNet Re-ID + camera motion compensation on the already-extracted RTMW3D boxes.
+    Supports both BoxMOT >=26 (`ReIDConfig`) and legacy (`reid_weights`) releases.
     Returns `(ranked_tracks, "botsort_osnet")` on success, or `(None, reason)` if `boxmot` is absent.
     """
     ok, note = check_boxmot_ready()
     if not ok:
         return None, note
     try:
+        import boxmot
         from boxmot import BotSort
         import torch
 
+        reid_cfg_cls = getattr(boxmot, "ReIDConfig", None)
+        botsort_cfg_cls = getattr(boxmot, "BotSortConfig", None)
         dev = "0" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
         w_path = Path(
             reid_weights_path
@@ -292,19 +370,9 @@ def try_botsort_reid_linking(
         half = (dev != "cpu")
 
         def _make_tracker():
-            return BotSort(
-                reid_weights=w_path,
-                device=dev,
-                half=half,
-                track_high_thresh=0.45,
-                track_low_thresh=0.10,
-                new_track_thresh=0.50,
-                track_buffer=int(track_buffer),
-                match_thresh=0.82,
-                proximity_thresh=0.55,
-                appearance_thresh=0.32,
-                cmc_method="sof",  # sparse optical flow camera motion compensation for handheld pans!
-                with_reid=True,
+            return _build_botsort_tracker(
+                BotSort, w_path, dev, half, int(track_buffer),
+                reid_cfg_cls=reid_cfg_cls, botsort_cfg_cls=botsort_cfg_cls,
             )
 
         cap = cv2.VideoCapture(video_path)
@@ -760,18 +828,37 @@ def run_gvhmr_fusion_pass(
         cmd.append("--use_dpvo")
     if focal_mm is not None and 12.0 <= float(focal_mm) <= 220.0:
         cmd.append(f"--f_mm={int(round(float(focal_mm)))}")
-    print(f"[mocap_v12] Running GVHMR world-grounded pass: {' '.join(cmd)}", flush=True)
-    res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        tail = (res.stderr or res.stdout or "")[-1200:]
-        raise RuntimeError(f"GVHMR demo.py exited with code {res.returncode}:\n{tail}")
-
-    pt_files = sorted(gv_work.rglob("hmr4d_results.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    gv_env = os.environ.copy()
+    # PyTorch >=2.6 defaults torch.load(..., weights_only=True), which breaks GVHMR's 2024 trusted checkpoints/regressors.
+    gv_env.setdefault("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    pt_existing = sorted(gv_work.rglob("hmr4d_results.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if pt_existing and pt_existing[0].stat().st_size > 1024:
+        print(f"[mocap_v12] Reusing cached GVHMR output: {pt_existing[0]}", flush=True)
+        pt_files = pt_existing
+    else:
+        print(f"[mocap_v12] Running GVHMR world-grounded pass: {' '.join(cmd)}", flush=True)
+        res = subprocess.run(cmd, cwd=str(repo), env=gv_env, capture_output=True, text=True, check=False)
+        pt_files = sorted(gv_work.rglob("hmr4d_results.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        # GVHMR demo.py writes hmr4d_results.pt BEFORE optional render_incam/render_global MP4 preview;
+        # accept a fresh non-empty hmr4d_results.pt even if optional preview rendering exited non-zero.
+        fresh_pt = [p for p in pt_files if p.stat().st_mtime >= (t0 - 1.0) and p.stat().st_size > 1024]
+        if res.returncode != 0 and not fresh_pt:
+            tail = (res.stderr or res.stdout or "")[-1200:]
+            raise RuntimeError(f"GVHMR demo.py exited with code {res.returncode}:\n{tail}")
+        if res.returncode != 0 and fresh_pt:
+            print(f"[mocap_v12] WARN: GVHMR demo.py post-inference preview exited rc={res.returncode}, using fresh {fresh_pt[0].name}", flush=True)
+            pt_files = fresh_pt
     if not pt_files:
         raise RuntimeError(f"GVHMR finished without producing hmr4d_results.pt under {gv_work}")
     data = torch.load(str(pt_files[0]), map_location="cpu", weights_only=False)
 
-    # Decode SMPL 24 joints in world & camera space using smplx
+    # Decode SMPL 24 joints in world & camera space using smplx (Python 3.12 + NumPy >=1.24 shims for legacy chumpy in SMPL .pkl)
+    import inspect as _insp
+    if not hasattr(_insp, "getargspec"):
+        _insp.getargspec = _insp.getfullargspec
+    for _np_a, _np_v in (("bool", bool), ("int", int), ("float", float), ("complex", complex), ("object", object), ("str", str), ("unicode", str)):
+        if not hasattr(np, _np_a):
+            setattr(np, _np_a, _np_v)
     import smplx
 
     smpl_params_g = data.get("smpl_params_global") or {}

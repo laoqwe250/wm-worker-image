@@ -30,8 +30,9 @@ import time
 
 ID_REGEX = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*-[0-9]+$")
 
-# V12.5: GVHMR + MoGe-2 + VGGT + YOLO-World pre-pass is VRAM heavy -> at most N concurrent per GPU.
-GPU_PREPASS_SLOTS = max(1, int(os.environ.get("WM_GPU_PREPASS_SLOTS", "2")))
+# V12.5: VGGT (~11GB) + GVHMR (~6GB) + MoGe-2 pre-pass is VRAM heavy -> default 1 concurrent pre-pass on 24GB 4090
+# (set WM_GPU_PREPASS_SLOTS=2 on 32GB RTX PRO 4500 / 48GB A6000; LLM agents & EEVEE still run concurrently!).
+GPU_PREPASS_SLOTS = max(1, int(os.environ.get("WM_GPU_PREPASS_SLOTS", "1")))
 V125_PREPASS_TIMEOUT = int(os.environ.get("WM_V125_PREPASS_TIMEOUT", "2400"))
 
 

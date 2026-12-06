@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -970,11 +971,29 @@ def layout_from_detections(dets: list[dict], K_px, n_cv, cam_h, img_wh, person_b
     return {"schema": LAYOUT_SCHEMA, "items": items, "skipped": skipped}
 
 
+def _resolve_yoloworld_weights(weights: str) -> str:
+    """Prefer pre-baked Docker weight cache so 4090 shots never re-download per clip."""
+    p = Path(weights)
+    if p.is_file():
+        return str(p)
+    env_p = os.environ.get("WM_YOLOWORLD_WEIGHTS", "").strip()
+    if env_p and Path(env_p).is_file():
+        return env_p
+    for cand in (
+        Path("/root/.cache/wm_yolo") / p.name,
+        Path.home() / ".cache" / "wm_yolo" / p.name,
+    ):
+        if cand.is_file():
+            return str(cand)
+    return weights
+
+
 def run_yoloworld(frame_bgr, classes=LAYOUT_CLASSES, weights=YOLOWORLD_WEIGHTS, conf=0.12, device=None) -> list[dict]:
     """Requires `ultralytics` (AGPL-3.0). Raises ImportError/RuntimeError — caller decides (never silent)."""
     from ultralytics import YOLOWorld  # noqa: WPS433 (deliberate lazy import)
 
-    m = YOLOWorld(weights)
+    resolved = _resolve_yoloworld_weights(str(weights))
+    m = YOLOWorld(resolved)
     m.set_classes(list(classes))
     kw = {"conf": conf, "verbose": False}
     if device:

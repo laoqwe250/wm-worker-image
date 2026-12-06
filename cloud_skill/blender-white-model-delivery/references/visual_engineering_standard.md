@@ -15,9 +15,10 @@
 3. **V12 默认角色轮廓与平滑球手规范（`create_blockman(..., silhouette="volumetric_v12", with_hands=True, hand_style="ball", use_arm_ik=True)`）**：
    - **默认曲面哑光球手（`silhouette="volumetric_v12", hand_style="ball"`）**：所有主角与群演默认使用 26 骨骼超椭圆收腰躯干/骨盆 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 衣服体块（`garment="suit"|"coat"|"dress"|"skirt"|"cloak"`）+ 头发胶囊头 + **平滑球形手（`手掌.L/R`）与完整肩/肘/腕/膝/踝防脱节衔接球**（`volumetric_v6` 100% 保留向后兼容）；相比五指手网格减半、BVH 审计与 `scene.json` 重建提速 5×、零杂乱指节穿插。仅当客户明确指定需要五指精细动作时，才改传 `hand_style="five_finger"`（46 骨骼）。
    - **纯白胸贴与眼睛面片**：正面紧贴**纯白色 `眼睛面片` 与 `胸口面片`（`ROLE_MARKER_WHITE`）**，严禁使用蓝/绿/灰等任何杂色！
-   - **多部件道具/载具/家具规范**：严禁用单块裸方盒代替摩托车、轿车、桌椅、水杯、手机、鞋履、提包与树木，优先调用 `previs_props.py` V12 纯 `bmesh` 套件（手持道具 Slot 0 自动锁明黄 `PROP_FRONT_YELLOW`，载具/家具/植被子网格自动剥离 `PROP_` 前缀并使用低中饱和自然色）。
-4. **彩色精细 3D 建筑与自然布景规范（严禁黑白/灰盒背景！）**：
-   - **严禁黑白色或光秃灰盒子背景！** 所有内外景均须按原片建筑风格、自然地貌与灯光氛围搭建多景深、多材质分层的**彩色精细 3D 场景**（如欧式殖民廊柱宴会厅、22m 纵深砂岩柱廊+棕榈+暖光吊灯、中式暖金竹帘墙+红木门框+42cm 实木床榻、港风柚木嵌板办公室+百叶窗晴光、海岸蓝天碧海沙滩绿林、夜间靛蓝天空+金黄标线路灯）。
+   - **V12.5 发型/头饰变体与体型映射**：`create_blockman(..., hair_style="none"|"short"|"bob"|"ponytail"|"bun"|"hat"|"helmet")` 生成 `<220` 面轻量 `发型`/`头饰` 壳体（保持纯角色五色、正面开窗确保纯白 `眼睛面片` 100% 露出，已纳入 `audit_blend_redlines.py` 邻接白名单）；`body_mapping_v12.py` 自动从 SMPL `betas` + 2D 比例估算默认 `scale/proportion/sleeve_scale/garment/hair_style`。
+   - **多部件道具/载具/家具 & 按需 AI 低模规范**：严禁用单块裸方盒代替摩托车、轿车、桌椅、水杯、手机、鞋履、提包与树木，优先调用 `previs_props.py` V12 纯 `bmesh` 套件（手持道具 Slot 0 自动锁明黄 `PROP_FRONT_YELLOW`，载具/家具/植被子网格自动剥离 `PROP_` 前缀并使用低中饱和自然色）；**仅限稀有核心道具**（雕塑/古董花瓶/异形武器等）可用 `ai_prop_gen_v12.py` + `previs_props.import_ai_prop(..., target_faces=1200)` 压至 `800–1500` 面、底面归 `Z=0` 并强制重赋色卡材质。
+4. **彩色精细 3D 建筑与自然布景规范（自动色板/光照 + 严禁黑白灰盒！）**：
+   - **严禁黑白色或光秃灰盒子背景！** 可先跑 `extract_scene_palette.py`（5 区 LAB K-Means 聚类，线性 RGB 饱和度强制 `<= 0.55` 避开五色高亮主角）与 `scene_extract_v12.py` + `previs_autoset.py`（MoGe-2 地面/斜坡/墙面/地平线、30×20 低模地形、YOLO-World 语义摆场、主光源方位角与 `<= 15%` 轻色温微调且保持 `view_transform="Standard"`），或结合 `previs_sets.py` 8 套预设按原片建筑风格分层精建。
    - 背景环境保持低至中等饱和度与柔和明暗层次，既具备高级影视美术质感，又不抢夺红/蓝/绿/黄/紫五色高亮主角的视觉焦点。
 
 ---

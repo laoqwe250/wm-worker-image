@@ -79,8 +79,16 @@ def _summarize(work: Path, steps: dict) -> dict:
     if mp.is_file():
         doc = json.loads(mp.read_text(encoding="utf-8"))
         trs = doc.get("tracks", [])
+        b_info = doc.get("backends") or doc.get("backend") or {}
+        if not b_info and any(k in doc for k in ("mocap_backend_used", "depth_backend_used", "reid_backend_used")):
+            b_info = {
+                "mocap": doc.get("mocap_backend_used"),
+                "depth": doc.get("depth_backend_used"),
+                "reid": doc.get("reid_backend_used"),
+                "reid_dormant_merges": doc.get("reid_dormant_merges", 0),
+            }
         s["mocap"] = {"tracks": len(trs), "cuts": doc.get("cuts"), "meta": doc.get("meta"),
-                      "backend": (doc.get("backends") or doc.get("backend") or {}),
+                      "backend": b_info,
                       "gvhmr_tracks": [t.get("track_id") for t in trs if t.get("has_gvhmr")],
                       "lens_mm_36": (doc.get("scene_geometry") or {}).get("estimated_lens_mm_36"),
                       "ground_plane": (doc.get("scene_geometry") or {}).get("ground_plane")}

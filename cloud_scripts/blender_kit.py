@@ -1080,7 +1080,7 @@ def _create_hair_headwear_mesh(name, style, head_r, head_scale, mat, smooth=True
     r = float(head_r)
     bm = bmesh.new()
 
-    def _shell(k, keep_fn, u_seg=20, v_seg=12):
+    def _shell(k, keep_fn, u_seg=24, v_seg=14, k_in=0.90):
         ret = bmesh.ops.create_uvsphere(bm, u_segments=u_seg, v_segments=v_seg, radius=1.0)
         verts = ret["verts"]
         faces = list({f for v in verts for f in v.link_faces})
@@ -1094,11 +1094,23 @@ def _create_hair_headwear_mesh(name, style, head_r, head_scale, mat, smooth=True
                 kill.append(f)
         if kill:
             bmesh.ops.delete(bm, geom=kill, context="FACES")
-        live = [v for v in verts if v.is_valid]
+        live_faces = [f for f in faces if f.is_valid]
+        live = list({v for f in live_faces for v in f.verts})
+        b_edges = [e for e in {e for f in live_faces for e in f.edges} if len(e.link_faces) == 1]
         for v in live:
             v.co.x *= r * hx * k
             v.co.y *= r * hy * k
             v.co.z *= r * hz * k
+        # Extrude boundary edge loop inward to tuck seamlessly inside the head capsule (solid sculpted volume, 0 paper-thin dark rims!)
+        if b_edges and k_in < k:
+            ratio = float(k_in) / float(k)
+            ext = bmesh.ops.extrude_edge_only(bm, edges=b_edges)
+            for g in ext["geom"]:
+                if isinstance(g, bmesh.types.BMVert):
+                    g.co.x *= ratio
+                    g.co.y *= ratio
+                    g.co.z *= ratio
+        bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
         return live
 
     def _front_dist(az):

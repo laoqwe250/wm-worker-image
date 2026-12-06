@@ -340,4 +340,35 @@ else
   echo "Direct Egress Info (No Static Proxy configured): $IP_JSON"
 fi
 
+# Auto-heal NumPy 1.x + SciPy >=1.16 ABI mismatch & missing GVHMR demo.py runtime packages (`wis3d`/`cherrypy`/`chumpy`)
+if command -v python3 >/dev/null 2>&1; then
+  if ! python3 -c "import scipy.sparse" >/dev/null 2>&1; then
+    echo "=== [3b] Auto-healing scipy ABI mismatch (pinning scipy==1.14.1 for NumPy 1.x) ==="
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "scipy==1.14.1" || true
+  fi
+  if [[ -f /opt/GVHMR/hmr4d/utils/body_model/body_model.py ]]; then
+    sed -i '/^from turtle import forward$/d' /opt/GVHMR/hmr4d/utils/body_model/body_model.py || true
+  fi
+  if [[ -f /opt/GVHMR/hmr4d/utils/preproc/relpose/solver_two_view.py ]]; then
+    python3 - <<'PYGV' || true
+p = "/opt/GVHMR/hmr4d/utils/preproc/relpose/solver_two_view.py"
+t = open(p, "r", encoding="utf-8").read()
+old = "        Rt = answer.cam2_from_cam1.matrix().astype(np.float32)"
+if "getattr(answer" not in t and old in t:
+    new = '        if answer is None or getattr(answer, "cam2_from_cam1", None) is None:\n            return np.eye(4)\n' + old
+    open(p, "w", encoding="utf-8").write(t.replace(old, new, 1))
+PYGV
+  fi
+  if [[ -f /usr/local/lib/python3.12/dist-packages/chumpy/ch.py ]]; then
+    sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py || true
+  fi
+  if [[ -d /opt/GVHMR ]] && ! python3 -c "import wis3d, chumpy, cherrypy, pycolmap" >/dev/null 2>&1; then
+    echo "=== [3c] Auto-installing missing GVHMR demo.py helpers (wis3d, cherrypy, chumpy, pycolmap) ==="
+    python3 -m pip install -q --no-cache-dir --break-system-packages cherrypy tensorboardX matplotlib pycolmap || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --no-build-isolation wis3d chumpy || true
+    sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py 2>/dev/null || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" || true
+  fi
+fi
+
 echo "INIT_WORKER_SLOT_OK slot=${SLOT}"
