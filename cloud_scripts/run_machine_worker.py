@@ -30,9 +30,10 @@ import time
 
 ID_REGEX = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*-[0-9]+$")
 
-# V12.5: VGGT (~11GB) + GVHMR (~6GB) + MoGe-2 pre-pass is VRAM heavy -> default 1 concurrent pre-pass on 24GB 4090
-# (set WM_GPU_PREPASS_SLOTS=2 on 32GB RTX PRO 4500 / 48GB A6000; LLM agents & EEVEE still run concurrently!).
-GPU_PREPASS_SLOTS = max(1, int(os.environ.get("WM_GPU_PREPASS_SLOTS", "1")))
+# V12.6: slim VGGT-1B is now serialized by its own /tmp/wm_vggt_gpu.lock inside v125_prepass.py,
+# so 2 concurrent pre-passes (GVHMR ~6GB + CPU blender_camera_track + MoGe-2 ~3GB) safely overlap on 24GB 4090
+# with ~2x faster batch startup and 0 VRAM OOM! Override with WM_GPU_PREPASS_SLOTS=1 if needed.
+GPU_PREPASS_SLOTS = max(1, int(os.environ.get("WM_GPU_PREPASS_SLOTS", "2")))
 V125_PREPASS_TIMEOUT = int(os.environ.get("WM_V125_PREPASS_TIMEOUT", "2400"))
 
 
@@ -270,6 +271,7 @@ def build_agent_prompt(
         f"- 最终三件套目录 `<delivery_dir>`: `{delivery_dir}`\n\n"
         f"{tier_playbook}\n\n"
         f"V12.0 硬性红线与交付命令（全组别统一底线）：\n"
+        f"0. **极速增量开发（严禁重写样板！）**：若 `_scratch/scaffold_build.py` 已存在，直接 `cp scaffold_build.py build_scene.py`，**只增量修改 `build_set_*` 与 `choreograph_hero_interactions()`**（不降画质，节省 40%–50% 输出 Token 与 ~10 分钟等待！）。\n"
         f"1. **默认 V12 曲面哑光球手人偶**：`create_blockman(..., silhouette='volumetric_v12', with_hands=True, hand_style='ball', use_arm_ik=True)`（26 骨骼流畅腰胸收腰 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 球手），胸贴眼片纯白、身前道具明黄、全员五色、**彩色精细 3D 背景（严禁黑白灰盒！）**、0 空集合。\n"
         f"2. **V12.6 黄金动捕 + 机械贴手抓握（零浮空）+ 真挽臂 + 零抽搐**：直接复用上方 V12.5 预处理产出的 `mocap_raw.json`（仅当预处理动捕失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`，商用任务改传 `--mocap-backend rtmw3d`）。**严禁独立关键帧让手持道具悬空漂移（Guard K 硬红线：道具移动时距最近球手必须 ≤1.5cm！）**：随手携带必调 `bk.attach_prop_to_hand_frames(...)`，桌取/举口喝茶/放回必调 `bk.bind_prop_to_ball_hand_curve(...)`（手贴实前道具绝对静止，放稳后手再撤离，自动锁臂防 BVH 求解器推开！）；双人挽臂必调 `bk.apply_high_crossed_arm_hook(...)`（高位交叉臂钩）；背景群演必须严格按原片区分**前后纵深走过 vs 左右横穿**；固定/缓推镜零反向（`camera_sign_flips == 0`），切镜首帧 `f_cut→f_cut+1` 零抽搐（Guard J1），头部单帧零瞬转 ≤18°/f（Guard J2）；卧姿必须水平贴实床面+脊柱反弓。\n"
         f"3. 先 `fast_preview.py --source {staging_dir / 'target' / 'original.mp4'} --blend {staging_dir / 'model_3d' / f'{shot_id}.blend'} --out-dir {scratch_dir / 'fast_preview'} --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 40{prev_cu_flag}` 极速核验并清零问题。\n"

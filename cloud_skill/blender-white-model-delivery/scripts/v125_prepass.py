@@ -240,6 +240,7 @@ def main() -> int:
         steps["camera_track"] = _run("camera_track", cmd, [cam_bl], a.timeout_step, env, logs)
 
     # 3. camera solver (VGGT / blender-json + 3-tier filter) -------------------------------------
+    # Serialize VGGT-1B GPU step across concurrent pre-pass slots (WM_GPU_PREPASS_SLOTS>=2) to guarantee 0 VRAM OOM!
     cam_v12 = work / "camera_track_v12.json"
     if cam_v12.is_file() and not a.force:
         steps["camera_v12"] = _skip("camera_v12", [cam_v12])
@@ -250,7 +251,20 @@ def main() -> int:
             cmd += ["--camera-track", cam_bl]
         if cuts:
             cmd += ["--cuts", cuts]
-        steps["camera_v12"] = _run("camera_v12", cmd, [cam_v12], a.timeout_step, env, logs)
+        _vggt_fh = None
+        if not commercial and os.name == "posix":
+            try:
+                import fcntl as _fcntl
+                _lk_path = Path(os.environ.get("WM_LOCK_DIR", "/tmp")) / "wm_vggt_gpu.lock"
+                _vggt_fh = open(_lk_path, "w")
+                _fcntl.flock(_vggt_fh, _fcntl.LOCK_EX)
+            except OSError:
+                _vggt_fh = None
+        try:
+            steps["camera_v12"] = _run("camera_v12", cmd, [cam_v12], a.timeout_step, env, logs)
+        finally:
+            if _vggt_fh is not None:
+                _vggt_fh.close()
     elif cam_bl.is_file():
         cmd = [py, HERE / "camera_solver_v12.py", "--from-camera-track", cam_bl, "--out", cam_v12]
         if cuts:

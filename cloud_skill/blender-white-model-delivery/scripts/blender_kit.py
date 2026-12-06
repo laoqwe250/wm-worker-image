@@ -4711,7 +4711,20 @@ def bind_prop_to_ball_hand_curve(
     L1 = (arm_obj.pose.bones[f"上臂.{side}"].bone.tail_local - arm_obj.pose.bones[f"上臂.{side}"].bone.head_local).length * scale_mag
     L2 = (arm_obj.pose.bones[f"前臂.{side}"].bone.tail_local - arm_obj.pose.bones[f"前臂.{side}"].bone.head_local).length * scale_mag
     max_reach = (L1 + L2) * 0.985
-    min_reach = max(abs(L1 - L2) + 0.05, 0.14 * scale_mag)
+    # Open-angle elbow floor (~115 deg max bend) prevents folding forearm shaft straight into upper arm!
+    min_reach = max(abs(L1 - L2) + 0.14 * scale_mag, 0.25 * scale_mag)
+
+    # Also protect adjacent wrist sphere & forearm against clipping prop walls/rims + child meshes!
+    aux_arm_objs = [
+        o for o in (
+            bpy.data.objects.get(f"{pref}_腕球.{side}"),
+            bpy.data.objects.get(f"{pref}_前臂.{side}"),
+        ) if o is not None and o.type == "MESH"
+    ]
+    prop_meshes = [prop_obj] if prop_obj.type == "MESH" else []
+    prop_meshes += [c for c in prop_obj.children_recursive if c.type == "MESH"]
+    if not prop_meshes:
+        raise ValueError(f"bind_prop_to_ball_hand_curve: prop '{prop_obj.name}' has no mesh geometry")
 
     def _clamp_reach(S_pt: Vector, W_pt: Vector) -> Vector:
         dv = W_pt - S_pt
@@ -4736,12 +4749,39 @@ def bind_prop_to_ball_hand_curve(
         if pb_pole is not None and P_pt is not None:
             _set_ctrl_bone_world_pos(arm_obj, f"CTRL_肘_Pole.{side}", P_pt, frame=None)
 
-        # Estimate hand-center offset relative to IK wrist once per frame
+        # Cache prop BVH once per frame (prop is fixed during binary search for hand distance!)
+        prop_bvhs = [_world_bvh_and_verts(pm) for pm in prop_meshes]
+
         def _eval_d(d_val: float) -> tuple[float, Vector]:
             W_try = _clamp_reach(S_pt, anch_w + dir_w * d_val)
             _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", W_try, frame=None)
             bpy.context.view_layer.update()
-            return _exact_surface_gap_m(hand_obj, prop_obj), W_try
+            # Reject if wrist ball or forearm overlaps any prop mesh (fixes cup-rim wrist clips!)
+            for ao in aux_arm_objs:
+                ab, _ = _world_bvh_and_verts(ao)
+                if ab is None:
+                    continue
+                for pb_t, _ in prop_bvhs:
+                    if pb_t is not None and ab.overlap(pb_t):
+                        return 0.0, W_try
+            hb, hvs = _world_bvh_and_verts(hand_obj)
+            if hb is None or not hvs:
+                return 999.0, W_try
+            best = 999.0
+            for pb_t, pvs in prop_bvhs:
+                if pb_t is None:
+                    continue
+                if hb.overlap(pb_t):
+                    return 0.0, W_try
+                for v in hvs:
+                    _, _, _, dd = pb_t.find_nearest(v)
+                    if dd is not None and dd < best:
+                        best = dd
+                for v in pvs[::2]:
+                    _, _, _, dd = hb.find_nearest(v)
+                    if dd is not None and dd < best:
+                        best = dd
+            return float(best), W_try
 
         # Warm-start bracket around prev_d
         lo = max(0.0, prev_d - 0.03)
@@ -4862,7 +4902,7 @@ def apply_high_crossed_arm_hook(
     pref_b = arm_b.name[:-3] if arm_b.name.endswith("_骨架") else arm_b.name
     scene = bpy.context.scene
 
-    torso_tags = ("_躯干", "_腰", "_骨盆", "_胸")
+    torso_tags = ("_躯干", "_腰", "_骨盆", "_胸", "_大衣", "_外套", "_裙", "_袍")
     parts_a_arm = [
         o for o in bpy.data.objects
         if o.type == "MESH" and o.name.startswith(pref_a + "_") and o.name.endswith(f".{side_a}")
@@ -4986,7 +5026,16 @@ def apply_high_crossed_arm_hook(
         for wb_z in (0.045, 0.075, 0.015):
             for wb_x in (-0.06, -0.02, -0.09):
                 for pbi in range(len(pole_b_dirs)):
-                    cand_grid.append((wb_x, wb_f, wb_z, pbi, 0.02))
+                    cand_grid.append((wb_x, wb_f, wb_z, pbi, 0.02, 0.20))
+    # Fallback tier only entered for ultra-close (<0.52m) or angled/garment-coated couples
+    fallback_grid = []
+    for wa_fwd in (0.10, 0.20, 0.02):
+        for wa_out in (-0.05, 0.06, -0.10):
+            for wb_f in (0.18, 0.24, 0.30, 0.36):
+                for wb_z in (0.06, 0.11, 0.00):
+                    for wb_x in (-0.04, 0.02, -0.10):
+                        for pbi in (0, 1, 2):
+                            fallback_grid.append((wb_x, wb_f, wb_z, pbi, wa_out, wa_fwd))
 
     prev_choice = None
     clipped_frames = 0
@@ -4995,8 +5044,11 @@ def apply_high_crossed_arm_hook(
         Sa = arm_a.matrix_world @ arm_a.pose.bones[f"上臂.{side_a}"].head
         Sb = arm_b.matrix_world @ arm_b.pose.bones[f"上臂.{side_b}"].head
         Ra = arm_a.matrix_world.to_3x3().normalized()
-        # Local -Y is character forward in create_blockman() convention
-        fwd = (Ra @ Vector((0.0, -1.0, 0.0))).normalized()
+        Rb = arm_b.matrix_world.to_3x3().normalized()
+        # Local -Y is character forward in create_blockman() convention; average A & B for angled couples
+        fwd_sum = (Ra @ Vector((0.0, -1.0, 0.0))) + (Rb @ Vector((0.0, -1.0, 0.0)))
+        fwd_sum.z = 0.0
+        fwd = fwd_sum.normalized() if fwd_sum.length > 1e-4 else (Ra @ Vector((0.0, -1.0, 0.0))).normalized()
         up = Vector((0.0, 0.0, 1.0))
         a_to_b = (Sb - Sa)
         a_to_b.z = 0.0
@@ -5008,13 +5060,13 @@ def apply_high_crossed_arm_hook(
         lift_bias = hook_lift_m - 0.055
         fwd_extra = fwd_bias_m - 0.065
 
-        def _apply_cfg(wb_x: float, wb_f: float, wb_z: float, pbi: int, wa_out: float):
+        def _apply_cfg(wb_x: float, wb_f: float, wb_z: float, pbi: int, wa_out: float, wa_fwd: float):
             # 1) Arm A: gentleman's bent elbow — upper arm drops cleanly outside A's ribs,
             #    forearm extends forward-downward forming an unmistakable lower cradle!
             Pa_i = Sa + out_a * (pa_out * sc_a) - fwd * (0.95 * sc_a) - up * (0.25 * sc_a)
             Wa_i = _clamp_r(
                 Sa,
-                Sa + out_a * (wa_out * sc_a) + fwd * (0.20 * sc_a) - up * (0.44 * sc_a),
+                Sa + out_a * (wa_out * sc_a) + fwd * (wa_fwd * sc_a) - up * (0.44 * sc_a),
                 max_a, min_a,
             )
             _set_ctrl_bone_world_pos(arm_a, f"CTRL_肘_Pole.{side_a}", Pa_i, frame=None)
@@ -5044,19 +5096,22 @@ def apply_high_crossed_arm_hook(
         best_cfg = order[0]
         best_gap = -1.0
         best_poses = None
-        for cfg in order:
-            poses_c = _apply_cfg(*cfg)
-            g = _pair_min_gap()
-            if g >= gap_m:
-                found_clean = True
-                best_cfg = cfg
-                best_gap = g
-                best_poses = poses_c
+        for pool in (order, fallback_grid):
+            for cfg in pool:
+                poses_c = _apply_cfg(*cfg)
+                g = _pair_min_gap()
+                if g >= gap_m:
+                    found_clean = True
+                    best_cfg = cfg
+                    best_gap = g
+                    best_poses = poses_c
+                    break
+                if g > best_gap:
+                    best_gap = g
+                    best_cfg = cfg
+                    best_poses = poses_c
+            if found_clean:
                 break
-            if g > best_gap:
-                best_gap = g
-                best_cfg = cfg
-                best_poses = poses_c
 
         if not found_clean:
             clipped_frames += 1

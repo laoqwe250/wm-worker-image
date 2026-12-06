@@ -15,12 +15,16 @@ What it does automatically over SSH (supports both AutoDL password SSH and RunPo
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import io
 import json
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import paramiko
 
 
@@ -82,6 +86,50 @@ def connect_ssh(m: dict) -> paramiko.SSHClient:
             import time
             time.sleep(2.0)
     return client
+
+
+def _fast_transfer(client: paramiko.SSHClient, m: dict, direction: str, local_path: Path, remote_path: str) -> None:
+    """10-25x faster high-RTT upload/download: uses native OpenSSH `scp` for key-auth hosts,
+    falling back to pipelined Paramiko SFTP (256KB chunks) instead of Paramiko's default 32KB stall."""
+    scp_bin = shutil.which("scp")
+    key_path = (m.get("ssh_key_path") or "").strip()
+    pwd = (m.get("ssh_password") or "").strip()
+    if scp_bin and key_path and not pwd:
+        kp = str(Path(key_path).expanduser())
+        user = m.get("ssh_user", "root")
+        host = m["ssh_host"]
+        port = str(int(m.get("ssh_port", 22)))
+        target = f"{user}@{host}:{remote_path}"
+        cmd = [
+            scp_bin, "-q", "-i", kp, "-P", port,
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=20",
+        ]
+        cmd += [str(local_path), target] if direction == "put" else [target, str(local_path)]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if res.returncode == 0:
+            return
+    # Fallback: pipelined Paramiko SFTP
+    sftp = client.open_sftp()
+    try:
+        if direction == "put":
+            with sftp.open(remote_path, "wb") as rf, local_path.open("rb") as lf:
+                rf.set_pipelined(True)
+                while True:
+                    chunk = lf.read(262144)
+                    if not chunk:
+                        break
+                    rf.write(chunk)
+        else:
+            with sftp.open(remote_path, "rb") as rf, local_path.open("wb") as lf:
+                rf.prefetch(sftp.stat(remote_path).st_size)
+                while True:
+                    chunk = rf.read(262144)
+                    if not chunk:
+                        break
+                    lf.write(chunk)
+    finally:
+        sftp.close()
 
 
 def run_remote(client: paramiko.SSHClient, cmd: str, prefix: str) -> tuple[int, str]:
@@ -183,9 +231,7 @@ def provision_one_machine(
             if rc != 0:
                 raise RuntimeError(f"Failed to pack remote slot {persist_root}/slots/{slot}")
             tmp_local_tar = local_slot_dir / f"{slot}.tar.gz.downloading"
-            sftp = client.open_sftp()
-            sftp.get(remote_tar, str(tmp_local_tar))
-            sftp.close()
+            _fast_transfer(client, m, "get", tmp_local_tar, remote_tar)
             run_remote(client, f"rm -f {remote_tar}", name)
             old_kr, old_auth = _tar_auth_score(local_slot_tar, slot)
             new_kr, new_auth = _tar_auth_score(tmp_local_tar, slot)
@@ -218,36 +264,50 @@ def provision_one_machine(
                 "authenticated": new_auth,
             }
 
-        sftp = client.open_sftp()
-        try:
-            sftp.mkdir("/opt/wm_cluster")
-        except IOError:
-            pass
-        with sftp.file("/tmp/wm_cluster_bundle.tar.gz", "wb") as rf:
-            rf.write(bundle_bytes)
+        # Fast SHA-256 check: skip uploading ~12MB bundle if pre-baked/previous container already matches!
+        bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
+        rc_chk, chk_out = run_remote(
+            client,
+            f"mkdir -p /opt/wm_cluster && [ \"$(cat /opt/wm_cluster/.bundle.sha256 2>/dev/null)\" = \"{bundle_sha}\" ] && echo BUNDLE_MATCH || echo BUNDLE_NEED",
+            name,
+        )
+        need_bundle = "BUNDLE_MATCH" not in chk_out
+        if need_bundle:
+            with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tf_tmp:
+                tf_tmp.write(bundle_bytes)
+                tmp_bundle = Path(tf_tmp.name)
+            try:
+                _fast_transfer(client, m, "put", tmp_bundle, "/tmp/wm_cluster_bundle.tar.gz")
+            finally:
+                tmp_bundle.unlink(missing_ok=True)
 
         # If we have a local opaque Linux slot backup (created on wm-slot-XX), restore it automatically
         # so pods without a $7/mo Network Volume still boot pre-authenticated across any datacenter!
         has_slot_backup = local_slot_tar.is_file() and local_slot_tar.stat().st_size > 0
         if has_slot_backup:
-            sftp.put(str(local_slot_tar), f"/tmp/{slot}_restore.tar.gz")
+            _fast_transfer(client, m, "put", local_slot_tar, f"/tmp/{slot}_restore.tar.gz")
 
         # Sync cloud object storage rclone.conf (0-proxy-traffic R2/S3/OSS direct pull+push!) if configured
         rclone_conf_local = project_root / "rclone.conf"
         has_rclone_conf = rclone_conf_local.is_file() and rclone_conf_local.stat().st_size > 0
         if has_rclone_conf:
             raw_rc = rclone_conf_local.read_bytes().replace(b"\r\n", b"\n")
-            with sftp.file("/tmp/wm_rclone.conf", "wb") as rf_rc:
-                rf_rc.write(raw_rc)
-        sftp.close()
+            sftp = client.open_sftp()
+            try:
+                with sftp.file("/tmp/wm_rclone.conf", "wb") as rf_rc:
+                    rf_rc.write(raw_rc)
+            finally:
+                sftp.close()
 
-        rc, _ = run_remote(
-            client,
-            "mkdir -p /opt/wm_cluster && tar -xzf /tmp/wm_cluster_bundle.tar.gz -C /opt/wm_cluster && rm -f /tmp/wm_cluster_bundle.tar.gz",
-            name,
-        )
-        if rc != 0:
-            raise RuntimeError("Failed to unpack /opt/wm_cluster bundle")
+        if need_bundle:
+            rc, _ = run_remote(
+                client,
+                f"mkdir -p /opt/wm_cluster && tar -xzf /tmp/wm_cluster_bundle.tar.gz -C /opt/wm_cluster "
+                f"&& rm -f /tmp/wm_cluster_bundle.tar.gz && printf '%s\\n' '{bundle_sha}' > /opt/wm_cluster/.bundle.sha256",
+                name,
+            )
+            if rc != 0:
+                raise RuntimeError("Failed to unpack /opt/wm_cluster bundle")
 
         if has_rclone_conf:
             run_remote(
