@@ -245,8 +245,10 @@ def main() -> int:
     if cam_v12.is_file() and not a.force:
         steps["camera_v12"] = _skip("camera_v12", [cam_v12])
     elif mocap.is_file() and (cam_bl.is_file() or not commercial):
+        _vggt_kf = str(max(12, int(env.get("WM_VGGT_MAX_KEYFRAMES", "24"))))
         cmd = [py, HERE / "camera_solver_v12.py", "--video", video, "--mocap", mocap, "--out", cam_v12,
-               "--backend", "blender-json" if commercial else "auto", "--license-mode", a.license_mode]
+               "--backend", "blender-json" if commercial else "auto", "--license-mode", a.license_mode,
+               "--max-keyframes", _vggt_kf]
         if cam_bl.is_file():
             cmd += ["--camera-track", cam_bl]
         if cuts:
@@ -282,8 +284,9 @@ def main() -> int:
     elif bundle.is_file() and not a.force:
         steps["scene"] = _skip("scene", [bundle])
     elif mocap.is_file():
+        _max_moge = str(max(0, int(env.get("WM_MOGE_MAX_SHOTS", "6"))))
         cmd = [py, HERE / "scene_extract_v12.py", "--video", video, "--mocap", mocap, "--out-dir", scene_dir,
-               "--moge", "auto", "--layout", "auto", "--device", a.device]
+               "--moge", "auto", "--layout", "auto", "--device", a.device, "--max-moge-shots", _max_moge]
         if boxes.is_file():
             cmd += ["--person-boxes", boxes]
         steps["scene"] = _run("scene", cmd, [bundle], a.timeout_step, env, logs)

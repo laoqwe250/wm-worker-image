@@ -2341,3 +2341,293 @@ def apply_pinned_walk_from_mocap_track(arm_obj, track_doc, f_lo, f_hi, fps=30.0,
     return {"retarget_stats": rt["stats"], "pin_stats": pin["stats"], "reach_stats": reach, "rig_stats": rig,
             "contact_source": ext["contact_source"], "contact_segments": pin["contact_segments"],
             "frames": ext["frames"], "world_xform": xform_info}
+
+
+def _set_ctrl_world_v12(arm_obj, bone_name: str, wpt: Vector, frame: int) -> None:
+    pb = arm_obj.pose.bones.get(bone_name)
+    if pb is None:
+        return
+    p_a = arm_obj.matrix_world.inverted() @ wpt
+    pb.location = pb.bone.matrix_local.inverted() @ p_a
+    pb.scale = (1.0, 1.0, 1.0)
+    pb.keyframe_insert(data_path="location", frame=frame)
+
+
+def apply_full_body_mocap_span(
+    arm_obj,
+    track_doc: dict,
+    cam_doc: dict | None,
+    f_lo: int,
+    f_hi: int,
+    width: int,
+    height: int,
+    fps: float = 30.0,
+    ground_z: float = 0.0,
+    mocap_doc: dict | None = None,
+    shot_f0: int | None = None,
+    smooth_win: int = 7,
+    min_arm_reach_ratio: float = 0.72,
+    apply_arms: bool = True,
+    apply_head_spine: bool = True,
+    apply_root_legs: bool = True,
+) -> dict:
+    """V12.12 unified full-body 3D mocap retargeter for BOTH GVHMR and RTMW3D-X tracks!
+    - For `has_gvhmr=True`: anchors legs via `apply_pinned_walk_from_mocap_track()` (zero moonwalk,
+      zero crouch walk) AND overlays smoothed 3D spine, head, and live-IK arms (`CTRL_手_IK.*` /
+      `CTRL_肘_Pole.*`) directly from shot-world `gvhmr_world_joints_24` (with `min_arm_reach_ratio`
+      preventing acute forearm<->upperarm self-clip!).
+    - For `has_gvhmr=False` (RTMW3D-X / close-ups / anime / commercial): lifts `body_3d` + `depth_m`
+      into Blender world via `cam_doc` (or live `scene.camera`), applies Savitzky-Golay smoothing
+      (prevents Guard J3 depth wobble and Guard J2 head snaps), and drives root + legs + spine +
+      head + live-IK arms!
+    Returns `{"mode": ..., "frames_driven": int, "arms_driven": int}`.
+    """
+    import numpy as np
+    scene = bpy.context.scene
+    pbs = arm_obj.pose.bones
+    scale = float(arm_obj.scale.z or 1.0)
+    f_lo, f_hi = int(f_lo), int(f_hi)
+    if f_hi < f_lo or not isinstance(track_doc, dict):
+        return {"mode": "none", "frames_driven": 0, "arms_driven": 0}
+
+    frames_map = track_doc.get("frames") or {}
+    span_keys = sorted(
+        [int(k) for k in frames_map.keys() if f_lo <= int(k) <= f_hi]
+    )
+    if not span_keys:
+        return {"mode": "empty", "frames_driven": 0, "arms_driven": 0}
+
+    mode = "rtmw3d"
+    gvhmr_j24 = {}
+    if apply_root_legs and track_doc.get("has_gvhmr"):
+        try:
+            apply_pinned_walk_from_mocap_track(
+                arm_obj, track_doc, f_lo=f_lo, f_hi=f_hi, fps=fps,
+                ground_z=ground_z, scale=scale, mocap_doc=mocap_doc,
+                shot_f0=int(shot_f0 or f_lo),
+            )
+            mode = "gvhmr_full"
+        except Exception as _ge:
+            print(f"[mocap_retarget] {arm_obj.name} F{f_lo}-{f_hi} GVHMR pinned_walk fallback -> rtmw3d: {_ge}", flush=True)
+
+    # Extract shot-world SMPL-24 upper-body joints when GVHMR is available
+    # SMPL-24 indices: 0=pelvis, 3=spine1, 6=spine2, 9=spine3, 12=neck, 15=head,
+    #                  16=l_sh, 17=r_sh, 18=l_elb, 19=r_elb, 20=l_wri, 21=r_wri
+    if track_doc.get("has_gvhmr"):
+        try:
+            import path_solver_v12 as _ps
+            td_w = track_doc
+            if mocap_doc is not None and td_w.get("world") != "shot":
+                xf = _ps.gvhmr_to_shot_world(mocap_doc.get("camera_world_track"), int(shot_f0 or f_lo))
+                td_w = _ps.transform_gvhmr_track(td_w, xf)
+            for f in span_keys:
+                fd = (td_w.get("frames") or {}).get(str(f)) or {}
+                j24 = fd.get("gvhmr_world_joints_24")
+                if j24 and len(j24) >= 22:
+                    arr = np.asarray(j24, dtype=np.float64)
+                    if np.isfinite(arr[:22]).all():
+                        gvhmr_j24[f] = arr[:22]
+        except Exception:
+            gvhmr_j24 = {}
+
+    # Build lightweight cam_doc fallback from active scene.camera if missing
+    cframes = (cam_doc or {}).get("camera_frames") or {}
+    if not cframes and scene.camera is not None:
+        cam_o = scene.camera
+        cframes = {}
+        f_keep = scene.frame_current
+        for f in range(f_lo, f_hi + 1):
+            scene.frame_set(f)
+            cframes[str(f)] = {
+                "matrix": [list(r) for r in cam_o.matrix_world],
+                "focal_mm": float(getattr(cam_o.data, "lens", 35.0)),
+                "sensor_width_mm": float(getattr(cam_o.data, "sensor_width", 36.0)),
+            }
+        scene.frame_set(f_keep)
+
+    # Lift RTMW3D-X joints into world space for frames lacking GVHMR (or when mode == 'rtmw3d')
+    lifted = {}
+    if (mode != "gvhmr_full" or len(gvhmr_j24) < max(2, len(span_keys) // 2)) and cframes:
+        sub_tr = {"track_id": track_doc.get("track_id", 0), "frames": {str(f): frames_map[str(f)] for f in span_keys if "body_3d" in frames_map[str(f)] and "body_2d" in frames_map[str(f)]}}
+        if sub_tr["frames"]:
+            try:
+                _lres = lift_track_to_world(
+                    sub_tr, {"camera_frames": cframes},
+                    width=int(width), height=int(height),
+                    target_height_m=1.70 * scale, ground_z=ground_z,
+                )
+                lifted = _lres[0] if isinstance(_lres, tuple) else _lres
+            except Exception as _le:
+                print(f"[mocap_retarget] {arm_obj.name} F{f_lo}-{f_hi} lift_track note: {_le}", flush=True)
+                lifted = {}
+
+    if not gvhmr_j24 and not lifted:
+        return {"mode": mode, "frames_driven": len(span_keys) if mode == "gvhmr_full" else 0, "arms_driven": 0}
+
+    # Build unified dense joint dicts across span [f_lo..f_hi] (clamped edge fill + SavGol smoothing)
+    n_f = f_hi - f_lo + 1
+    def _smooth_vec_series(raw_map: dict[int, Vector], fallback: Vector) -> list[Vector]:
+        if not raw_map:
+            return [fallback.copy() for _ in range(n_f)]
+        xs = _gap_fill_series({f: float(v.x) for f, v in raw_map.items()}, f_lo, f_hi, float(fallback.x))
+        ys = _gap_fill_series({f: float(v.y) for f, v in raw_map.items()}, f_lo, f_hi, float(fallback.y))
+        zs = _gap_fill_series({f: float(v.z) for f, v in raw_map.items()}, f_lo, f_hi, float(fallback.z))
+        w = min(int(smooth_win), n_f if n_f % 2 == 1 else max(1, n_f - 1))
+        if w >= 5:
+            xs = _savgol_smooth_1d(xs, win=w, poly=2)
+            ys = _savgol_smooth_1d(ys, win=w, poly=2)
+            zs = _savgol_smooth_1d(zs, win=w, poly=2)
+        return [Vector((xs[i], ys[i], zs[i])) for i in range(n_f)]
+
+    raw_j = {k: {} for k in ("pelvis", "l_sh", "r_sh", "l_elb", "r_elb", "l_wri", "r_wri", "l_hip", "r_hip", "l_kne", "r_kne", "l_ank", "r_ank", "head", "nose", "l_ear", "r_ear")}
+    for f in span_keys:
+        if f in gvhmr_j24:
+            a = gvhmr_j24[f]
+            raw_j["pelvis"][f] = Vector(a[0].tolist())
+            raw_j["l_hip"][f] = Vector(a[1].tolist())
+            raw_j["r_hip"][f] = Vector(a[2].tolist())
+            raw_j["l_kne"][f] = Vector(a[4].tolist())
+            raw_j["r_kne"][f] = Vector(a[5].tolist())
+            raw_j["l_ank"][f] = Vector(a[7].tolist())
+            raw_j["r_ank"][f] = Vector(a[8].tolist())
+            raw_j["head"][f] = Vector(a[15].tolist())
+            raw_j["l_sh"][f] = Vector(a[16].tolist())
+            raw_j["r_sh"][f] = Vector(a[17].tolist())
+            raw_j["l_elb"][f] = Vector(a[18].tolist())
+            raw_j["r_elb"][f] = Vector(a[19].tolist())
+            raw_j["l_wri"][f] = Vector(a[20].tolist())
+            raw_j["r_wri"][f] = Vector(a[21].tolist())
+        if f in lifted:
+            lj = lifted[f]
+            for k in raw_j:
+                if f not in raw_j[k] and k in lj and isinstance(lj[k], Vector):
+                    raw_j[k][f] = lj[k].copy()
+            if f not in raw_j["head"] and "nose" in lj:
+                raw_j["head"][f] = lj["nose"].copy()
+
+    sm = {k: _smooth_vec_series(raw_j[k], Vector((0.0, 0.0, 0.0))) for k in raw_j}
+    has_nose = bool(raw_j["nose"] and raw_j["l_ear"] and raw_j["r_ear"])
+
+    # Arm rest lengths for safe radial reach clamping (prevents acute self-clip!)
+    arm_len = {}
+    for side in ("L", "R"):
+        lu = float(pbs[f"上臂.{side}"].bone.length) * scale if f"上臂.{side}" in pbs else 0.28 * scale
+        lf = float(pbs[f"前臂.{side}"].bone.length) * scale if f"前臂.{side}" in pbs else 0.25 * scale
+        arm_len[side] = lu + lf
+
+    # Extra-smooth root XY depth for RTMW3D mode to avoid Guard J3 accordion depth wobble
+    if apply_root_legs and mode != "gvhmr_full":
+        rx_s = [v.x for v in sm["pelvis"]]
+        ry_s = [v.y for v in sm["pelvis"]]
+        w_dep = min(15, n_f if n_f % 2 == 1 else max(1, n_f - 1))
+        if w_dep >= 5:
+            rx_s = _savgol_smooth_1d(rx_s, win=w_dep, poly=2)
+            ry_s = _savgol_smooth_1d(ry_s, win=w_dep, poly=2)
+        for i in range(n_f):
+            sm["pelvis"][i] = Vector((rx_s[i], ry_s[i], sm["pelvis"][i].z))
+
+    prev_yaw = None
+    prev_hy, prev_hp, prev_ht = None, None, None
+    max_head_step = math.radians(8.0)  # well under Guard J2 18 deg/f limit!
+    arms_driven = 0
+    f_keep = scene.frame_current
+
+    for i in range(n_f):
+        f = f_lo + i
+        scene.frame_set(f)
+        sh_l, sh_r = sm["l_sh"][i], sm["r_sh"][i]
+        hip_l, hip_r = sm["l_hip"][i], sm["r_hip"][i]
+        pel = sm["pelvis"][i]
+
+        if apply_root_legs and mode != "gvhmr_full":
+            lr = (hip_l - hip_r) * 0.45 + (sh_l - sh_r) * 0.55
+            lr_xy = Vector((lr.x, lr.y, 0.0))
+            raw_yaw = math.atan2(lr_xy.y, lr_xy.x) if lr_xy.length > 1e-4 else (prev_yaw or 0.0)
+            yaw = _unwrap_angle(raw_yaw, prev_yaw)
+            if prev_yaw is not None:
+                yaw = prev_yaw + max(-0.14, min(0.14, yaw - prev_yaw))
+            prev_yaw = yaw
+            arm_obj.location = Vector((pel.x, pel.y, float(ground_z)))
+            arm_obj.rotation_euler = Euler((0.0, 0.0, yaw), "XYZ")
+            arm_obj.keyframe_insert(data_path="location", frame=f)
+            arm_obj.keyframe_insert(data_path="rotation_euler", frame=f)
+        else:
+            yaw = float(arm_obj.rotation_euler.z)
+
+        inv_yaw = Euler((0.0, 0.0, -yaw), "XYZ").to_matrix()
+
+        if apply_head_spine:
+            sh_mid = (sh_l + sh_r) * 0.5
+            sp_loc = inv_yaw @ (sh_mid - pel)
+            sp_pitch = max(-0.55, min(0.65, math.atan2(sp_loc.y, max(0.12, sp_loc.z))))
+            sp_roll = max(-0.30, min(0.30, -math.atan2(sp_loc.x, max(0.12, sp_loc.z))))
+            sh_loc = inv_yaw @ (sh_l - sh_r)
+            hip_loc = inv_yaw @ (hip_l - hip_r)
+            sp_twist = 0.0
+            if sh_loc.xy.length > 0.05 and hip_loc.xy.length > 0.05:
+                dt = math.atan2(sh_loc.y, sh_loc.x) - math.atan2(hip_loc.y, hip_loc.x)
+                while dt > math.pi: dt -= 2.0 * math.pi
+                while dt < -math.pi: dt += 2.0 * math.pi
+                sp_twist = max(-0.55, min(0.55, dt))
+            for bn, wp, wt, wr in (("髋", 0.15, 0.0, 0.15), ("腰", 0.40, 0.40, 0.40), ("躯干", 0.45, 0.60, 0.45)):
+                pb = pbs.get(bn)
+                if pb is not None:
+                    pb.rotation_mode = "XYZ"
+                    pb.rotation_euler = Euler((sp_pitch * wp, sp_twist * wt, sp_roll * wr), "XYZ")
+                    pb.keyframe_insert(data_path="rotation_euler", frame=f)
+
+            if has_nose:
+                ear_mid = (sm["l_ear"][i] + sm["r_ear"][i]) * 0.5
+                hf = inv_yaw @ (sm["nose"][i] - ear_mid)
+                elr = inv_yaw @ (sm["l_ear"][i] - sm["r_ear"][i])
+                if hf.length > 0.015:
+                    hy = max(-1.05, min(1.05, math.atan2(hf.x, max(0.02, -hf.y)) - sp_twist * 0.70))
+                    hp = max(-0.48, min(0.48, math.atan2(hf.z, max(0.03, math.hypot(hf.x, hf.y))) - sp_pitch * 0.60))
+                else:
+                    hy, hp = (prev_hy or 0.0), (prev_hp or 0.0)
+                ht = max(-0.35, min(0.35, math.atan2(elr.z, max(0.04, abs(elr.x))) * 0.55))
+            else:
+                hd_loc = inv_yaw @ (sm["head"][i] - sh_mid)
+                hy = 0.0
+                hp = max(-0.40, min(0.40, math.atan2(hd_loc.y, max(0.08, hd_loc.z)) * 0.55))
+                ht = max(-0.28, min(0.28, -math.atan2(hd_loc.x, max(0.08, hd_loc.z)) * 0.45))
+
+            if prev_hy is not None:
+                hy = prev_hy + max(-max_head_step, min(max_head_step, hy - prev_hy))
+                hp = prev_hp + max(-max_head_step, min(max_head_step, hp - prev_hp))
+                ht = prev_ht + max(-max_head_step, min(max_head_step, ht - prev_ht))
+            prev_hy, prev_hp, prev_ht = hy, hp, ht
+            for bn, wf in (("颈", 0.30), ("头", 0.70)):
+                pb = pbs.get(bn)
+                if pb is not None:
+                    pb.rotation_mode = "XYZ"
+                    pb.rotation_euler = Euler((hp * wf, hy * wf, ht * wf), "XYZ")
+                    pb.keyframe_insert(data_path="rotation_euler", frame=f)
+
+        if apply_arms and ("CTRL_手_IK.L" in pbs or "CTRL_手_IK.R" in pbs):
+            bpy.context.view_layer.update()
+            for side, ks, ke, kw in (("L", "l_sh", "l_elb", "l_wri"), ("R", "r_sh", "r_elb", "r_wri")):
+                if f"CTRL_手_IK.{side}" not in pbs or f"上臂.{side}" not in pbs:
+                    continue
+                sh_rig = arm_obj.matrix_world @ pbs[f"上臂.{side}"].head
+                v_sw = sm[kw][i] - sm[ks][i]
+                v_se = sm[ke][i] - sm[ks][i]
+                L_tot = arm_len[side]
+                min_r = L_tot * float(min_arm_reach_ratio)
+                max_r = L_tot * 0.96
+                if v_sw.length > 0.03:
+                    w_tgt = sh_rig + v_sw.normalized() * max(min_r, min(max_r, v_sw.length))
+                else:
+                    out_x = 0.22 if side == "L" else -0.22
+                    w_tgt = sh_rig + Euler((0.0, 0.0, yaw), "XYZ").to_matrix() @ Vector((out_x * scale, -0.10 * scale, -0.38 * scale))
+                if v_se.length > 0.03:
+                    p_tgt = sh_rig + v_se.normalized() * (0.46 * scale)
+                else:
+                    out_x = 0.34 if side == "L" else -0.34
+                    p_tgt = sh_rig + Euler((0.0, 0.0, yaw), "XYZ").to_matrix() @ Vector((out_x * scale, 0.08 * scale, -0.22 * scale))
+                _set_ctrl_world_v12(arm_obj, f"CTRL_手_IK.{side}", w_tgt, f)
+                _set_ctrl_world_v12(arm_obj, f"CTRL_肘_Pole.{side}", p_tgt, f)
+            arms_driven += 1
+
+    scene.frame_set(f_keep)
+    return {"mode": mode, "frames_driven": n_f, "arms_driven": arms_driven}

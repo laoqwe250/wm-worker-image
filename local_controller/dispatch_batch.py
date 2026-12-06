@@ -130,6 +130,7 @@ def run_slice_on_machine(
     critic_model: str = "",
     concurrency_override: int = 0,
     llm_concurrency: int = 0,
+    max_batch_minutes: float = 0.0,
 ) -> list[dict]:
     name = m["name"]
     if not slice_shots:
@@ -195,6 +196,8 @@ def run_slice_on_machine(
         ]
         if int(llm_concurrency or 0) > 0:
             worker_cmd += ["--llm-concurrency", str(int(llm_concurrency))]
+        if float(max_batch_minutes or 0.0) > 0:
+            worker_cmd += ["--max-batch-minutes", f"{float(max_batch_minutes):.1f}"]
         if engines_override.strip():
             worker_cmd += ["--engines", shlex.quote(engines_override.strip())]
         if model_override.strip():
@@ -303,6 +306,7 @@ def main():
     ap.add_argument("--critic-model", default="", help="Optional visual critic model override (e.g. gemini-4-neon to avoid 6-min xhigh timeouts)")
     ap.add_argument("--concurrency", type=int, default=0, help="Override per-machine concurrent shot workers (0 = use cluster_config.json)")
     ap.add_argument("--llm-concurrency", type=int, default=0, help="Max simultaneous active LLM sessions per machine (0 = match --concurrency)")
+    ap.add_argument("--max-batch-minutes", type=float, default=0.0, help="Hard batch deadline in minutes passed to run_machine_worker.py (0 = unlimited)")
     ap.add_argument("--license-mode", default="noncommercial", choices=["noncommercial", "commercial"], help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--auto-down", action="store_true", help="Automatically backup slots & Terminate ALL RunPod GPU pods to $0.00/hr the instant batch finishes uploading to R2!")
     ap.add_argument("--pull-r2-mode", default="none", choices=["none", "comparisons", "full", "quarantine"], help="After batch (and --auto-down), automatically pull finished deliveries from Cloudflare R2 via 16-stream rclone & verify SHA-256!")
@@ -378,7 +382,7 @@ def main():
                     m, slices[i], cfg, out_dir, args.pull_full_trio,
                     args.engine, args.engines, args.claude_model, args.codex_model,
                     args.critic_rounds, args.critic_engine, r2_direct, no_pull, args.license_mode,
-                    args.model, args.critic_model, args.concurrency, args.llm_concurrency,
+                    args.model, args.critic_model, args.concurrency, args.llm_concurrency, args.max_batch_minutes,
                 ): m["name"]
                 for i, m in enumerate(active_machines)
             }

@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
 """
-scaffold_v125_shot.py -- V12.5 0-Token Editable Blender Build-Script Generator.
+scaffold_v125_shot.py -- V12.12 0-Token Read-Only Mocap Base + Compact Director Patch Generator.
 
 Runs in <0.2s right after `v125_prepass.py` (pure Python, zero LLM tokens, zero GPU).
-Emits an immediately runnable, clean, modular `<out>` script (`scaffold_build.py`) pre-wired with:
-  - Exact video resolution, fps, frame range, and hard-cut boundaries from `shot_context.json`
-  - Exact `bk.setup_soft_ao_scene(..., samples=8)` call
-  - Exact `camera_track_v12.json` zero-sign-flip camera loader + timeline markers & CONSTANT cut locks
-  - Per-shot modular set builders (`previs_autoset.build_auto_set`) with 1-line `previs_sets` / `previs_props` swap hints
-  - Pre-populated `ACTOR_SPECS` from `body_params.json` (`silhouette="volumetric_v12"`, `hand_style="ball"`,
-    five-color `PALETTE`, pure-white `ROLE_MARKER_WHITE` eyes/chest, inferred `scale`/`proportion`/`garment`/`hair_style`)
-  - Exact `mocap_retarget.apply_pinned_walk_from_mocap_track(...)` (leg-proportion retargeting + foot-contact pinning)
-  - Clear `choreograph_hero_interactions(...)` hook for custom director acting & C2 yellow handheld prop curves
-  - Exact `bk.finalize_and_solve_scene(..., tier=TIER)` + save `.blend` + post-build CLI command cheat-sheet
-
-ZERO quality restriction: never locks or dumbs down the scene. It simply removes ~350 lines of repetitive
-boilerplate and API-lookup turns so the builder agent spends its token budget on visual fidelity
-(hero sets/props, framing/cuts, high crossed arm-hooks, C2 cup/prop trajectories, gazes, and kinematics).
+Emits TWO files:
+  1. `scaffold_build.py` (READ-ONLY BASE -- SHA-256 verified by `run_machine_worker.py`!):
+     - Exact >=1080p long-edge render resolution matching source aspect ratio (0.000000 err)
+     - `camera_track_v12.json` zero-sign-flip VGGT camera loader + timeline markers & CONSTANT cut locks
+     - Full-body 3D mocap baseline (`mr.apply_full_body_mocap_span`: GVHMR pinned walk + SMPL-24 spine/head/arms,
+       AND RTMW3D-X lifted 3D body+arms on non-GVHMR tracks -- NEVER leaves mannequins frozen in A-pose!)
+     - Automatic greedy per-shot track stitching across hard cuts (overridable via `sp["track_spans"]`)
+     - 0-Token pre-solve XY torso overlap separation (drops dense-brawl solver time 399s -> ~53s!)
+     - Hard byte-cap gate on `director_patch.py` (`14 KB` G1/G2, `20 KB` G3/G4) blocking 100 KB rewrites!
+  2. `director_patch.py` (COMPACT EDITABLE PATCH, created only if absent):
+     - 4 focused hooks: `customize_cuts_and_actors`, `customize_scene`, `customize_camera_and_acting`,
+       and optional `post_solve_polish` (~150-350 lines instead of 2,500 lines!).
 """
 from __future__ import annotations
 
@@ -36,6 +34,68 @@ FIVE_COLOR_KEYS = (
 
 VALID_HAIR = {"none", "short", "bob", "ponytail", "bun", "hat", "helmet"}
 VALID_GARMENT = {"none", "suit", "coat", "skirt", "dress", "cloak"}
+
+PATCH_STARTER_TEMPLATE = '''#!/usr/bin/env python3
+r"""
+V12.12 Compact Director Patch for `{shot_id}` ({tier_code}, {n_frames}f @ {fps_disp}fps, {width}x{height} -> {render_w}x{render_h}).
+HARD LIMIT: keep this file <= {patch_kb} KB (~{patch_lines} lines)!
+`scaffold_build.py` is READ-ONLY and ALREADY drives full-body 3D mocap (GVHMR + RTMW3D-X), VGGT camera,
+and colorful MoGe-2 auto-sets. Put ONLY focused director upgrades here, then run:
+  blender -b --factory-startup -y --python-exit-code 1 -P {scaffold_path}
+"""
+from __future__ import annotations
+
+import math
+import bpy
+from mathutils import Euler, Vector
+
+import blender_kit as bk
+import mocap_retarget as mr
+import previs_props as pp
+import previs_sets as ps
+import previs_terrain as pt
+import previs_vfx as pv
+
+
+def customize_cuts_and_actors(cuts: list[int], actor_specs: list[dict], mocap_doc: dict | None):
+    """Step 1: fix missed/false hard cuts, tune hair/garment/color/scale/enabled, and stitch per-cut
+    Re-ID track IDs via `sp["track_spans"] = [(f0, f1, track_id), ...]`.
+    Available mocap tracks summary (top tracks):
+{tracks_hint}
+    """
+    return cuts, actor_specs
+
+
+def customize_scene(scene, shot_ranges: list[tuple[str, int, int]], v125_dir) -> bool:
+    """Step 2: upgrade colorful 3D set + multi-part props (NO bare grey boxes!).
+    - Return `True` if you built the complete set (e.g. via `ps.build_preset_set(...)` or `pt.*`)
+      to replace default `previs_autoset`.
+    - Return `False` to KEEP `previs_autoset` and simply augment it with hero props (`pp.add_*_prop`).
+    Presets: chinese_tea_bedroom, colonial_banquet_courtyard, colonial_hotel_corridor,
+             retro_hk_office, modern_living_room, coastal_highway, night_city_road, shopping_mall_atrium.
+    """
+    return False
+
+
+def customize_camera_and_acting(scene, cam_obj, actors: dict, shot_ranges: list[tuple[str, int, int]],
+                                mocap_doc: dict | None, helpers: dict):
+    """Step 3: refine camera framing/headroom & overlay hero acting ON TOP OF real 3D mocap!
+    Helpers provided:
+      - `helpers["set_cam"](cam_obj, loc, target, lens_mm, f)` (aims camera cleanly at `target`)
+      - `helpers["set_ctrl"](arm, "CTRL_手_IK.R"|"CTRL_肘_Pole.R"|..., wpt, f)` (exact bone-local world IK)
+      - `helpers["get_bone_w"](arm, "上臂.R"|"头"|..., f, tail=False)` -> `Vector`
+      - `helpers["place_actor"](arm, x, y, yaw_deg, f, z=0.0)`
+      - `helpers["set_head_ypr"](arm, yaw_deg, pitch_deg, roll_deg, f)`
+      - `helpers["hide_actor_frames"](arm, f0, f1)` (if an extra is truly off-screen/exited)
+    Return an optional `contacts_spec` list (written to `contacts.json` for solver + audit), or `None`.
+    """
+    return None
+
+
+def post_solve_polish(scene, cam_obj, actors: dict, cuts: list[int]):
+    """Step 4 (optional): tiny contact/gaze tweak after `finalize_and_solve_scene`."""
+    pass
+'''
 
 
 def _load_json(path: Path) -> dict | list | None:
@@ -73,6 +133,7 @@ def _build_actor_specs(body_params: list | None, max_actors: int = 8) -> list[di
         specs.append({
             "prefix": f"角色{idx + 1}_{czh}",
             "track_id": tid,
+            "track_spans": [],  # Optional [(f0, f1, track_id), ...] to stitch per-cut tracks
             "color_key": ckey,
             "scale": scale,
             "proportion": prop,
@@ -82,9 +143,39 @@ def _build_actor_specs(body_params: list | None, max_actors: int = 8) -> list[di
             "hair_scale": (round(float(hair_scale), 3) if hair_scale is not None else None),
             "stature_m": ev.get("stature_m"),
             "confidence": row.get("confidence"),
-            "enabled": idx < 5,  # Top 5 enabled by default; flip True for extra crowd guests
+            "enabled": idx < 3,  # Top 3 enabled by default; set True for extra heroes/crowd
         })
     return specs
+
+
+def _summarize_mocap_tracks(mocap_doc: dict | None, limit: int = 16) -> str:
+    if not isinstance(mocap_doc, dict):
+        return "      (no mocap_raw.json found)"
+    rows = []
+    for tr in (mocap_doc.get("tracks") or []):
+        fmap = tr.get("frames") or {}
+        if not fmap:
+            continue
+        fs = sorted(int(k) for k in fmap.keys())
+        mid = fmap[str(fs[len(fs) // 2])]
+        bx = mid.get("bbox") or [0, 0, 0, 0]
+        rows.append((len(fs), int(tr.get("track_id", -1)), fs[0], fs[-1], bool(tr.get("has_gvhmr")),
+                     round(0.5 * (bx[0] + bx[2]), 1)))
+    rows.sort(reverse=True)
+    if not rows:
+        return "      (0 tracks detected)"
+    lines = [
+        f"      tid={tid:>2d}: F{f0:03d}-F{f1:03d} ({nf:>3d}f, gvhmr={int(gv)}, mid_u_px={mu})"
+        for nf, tid, f0, f1, gv, mu in rows[:limit]
+    ]
+    if len(rows) > limit:
+        lines.append(f"      ... (+{len(rows) - limit} shorter tracks in v125/mocap_raw.json)")
+    return "\n".join(lines)
+
+
+def patch_byte_limit_for_tier(tier_code: str) -> int:
+    tc = str(tier_code or "G2").upper()[:2]
+    return 20480 if tc in ("G3", "G4") else 14336
 
 
 def generate_scaffold(
@@ -105,8 +196,6 @@ def generate_scaffold(
     vspec = ctx.get("video_spec") or {}
     width = int(vspec.get("width") or 1920)
     height = int(vspec.get("height") or 1080)
-    # V1.1 delivery redline requires white-model render resolution >= 1920 on long edge
-    # preserving exact source aspect ratio (even ints), while export_scene_json receives native source WxH!
     even_w = max(2, width - (width % 2))
     even_h = max(2, height - (height % 2))
     if max(even_w, even_h) >= 1920:
@@ -130,13 +219,16 @@ def generate_scaffold(
     strat = tier_prof.get("strategy") or {}
     prev_frames = int(strat.get("preview_frames") or 24)
     qa_sheets = int(strat.get("qa_max_sheets") or 4)
+    patch_limit = patch_byte_limit_for_tier(tier_code)
 
     body_params = _load_json(v125_dir / "body_params.json")
+    mocap_doc_preview = _load_json(v125_dir / "mocap_raw.json")
     actor_specs = _build_actor_specs(body_params)
     if not actor_specs:
         actor_specs = [{
             "prefix": "角色1_红",
             "track_id": 0,
+            "track_spans": [],
             "color_key": "ROLE_1_RED",
             "scale": 1.0,
             "proportion": "standard",
@@ -149,57 +241,25 @@ def generate_scaffold(
             "enabled": True,
         }]
 
-    shot_ranges = []
-    for i, f0 in enumerate(cuts):
-        f1 = (cuts[i + 1] - 1) if (i + 1 < len(cuts)) else n_frames
-        shot_ranges.append((f"S{i + 1:02d}", f0, f1))
-
     blend_out = staging_dir / "model_3d" / f"{shot_id}.blend"
     orig_mp4 = staging_dir / "target" / "original.mp4"
-    repair_flag = " --repair" if repair else ""
-
-    set_fn_blocks = []
-    set_calls = []
-    for skey, f0, f1 in shot_ranges:
-        set_fn_blocks.append(
-            f'''def build_set_{skey}(scene):
-    """Colorful 3D set for {skey} (F{f0:03d}-F{f1:03d}).
-    Default: MoGe-2 auto-set (palette + planes + terrain + layout + estimated lighting).
-    DIRECTOR UPGRADE: swap/augment with `ps.build_preset_set("<preset>", zone_tag="{skey}")`
-      (presets: chinese_tea_bedroom, colonial_banquet_courtyard, colonial_hotel_corridor,
-       retro_hk_office, modern_living_room, coastal_highway, night_city_road, shopping_mall_atrium)
-      and add hero multi-part props via `pp.add_*_prop(...)` (NO bare grey boxes!).
-    """
-    if SCENE_BUNDLE.is_file():
-        return pa.build_auto_set(
-            str(SCENE_BUNDLE),
-            shot_key="{skey}",
-            zone_offset=(0.0, 0.0, 0.0),
-            collection_name="场景_{skey}",
-            with_terrain=True,
-            with_layout=True,
-            apply_lighting=("{skey}" == "S01"),
-            scene=scene,
-        )
-    # Fallback when scene_extract_v12 was partial/skipped: build a preset colorful set
-    return ps.build_preset_set("modern_living_room", zone_tag="{skey}")
-'''
-        )
-        set_calls.append(f"    build_set_{skey}(scene)")
-
+    patch_path = scratch_dir / "director_patch.py"
     actor_specs_literal = pprint.pformat(actor_specs, indent=4, width=108, sort_dicts=False)
-    shot_ranges_literal = pprint.pformat(shot_ranges, width=108)
 
     code = f'''#!/usr/bin/env python3
-"""
-AUTO-GENERATED V12.5 EDITABLE SCAFFOLD for `{shot_id}` (0 LLM tokens!).
-Copy to `build_scene.py` and customize sets, hero props, framing/cuts, and character choreography.
-DO NOT ship blindly without checking reference frames & `fast_preview.py`!
+r"""
+V12.12 READ-ONLY MOCAP BASE (`scaffold_build.py`) for `{shot_id}`.
+DO NOT EDIT THIS FILE (SHA-256 locked by `run_machine_worker.py`)!
+Edit ONLY `{patch_path}` (<= {patch_limit // 1024} KB) and execute:
+  blender -b --factory-startup -y --python-exit-code 1 -P {out_path}
 """
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -212,49 +272,127 @@ from mathutils import Euler, Matrix, Vector
 
 import blender_kit as bk
 import mocap_retarget as mr
-import path_solver_v12 as psv
 import previs_autoset as pa
-import previs_props as pp
 import previs_sets as ps
 
-# ---- Shot Constants (verified from shot_context.json) -------------------------------------------
 SHOT_ID = {shot_id!r}
 TIER = {tier_code!r}
 SOURCE_WIDTH = {width}
 SOURCE_HEIGHT = {height}
-WIDTH = {render_w}   # >= 1080p long-edge render resolution matching source aspect ratio
+WIDTH = {render_w}
 HEIGHT = {render_h}
 FPS = {fps}
 FPS_BASE = {fps_base}
 N_FRAMES = {n_frames}
-CUTS = {cuts!r}  # 1-based shot start frames; add any missed dissolve/hard cuts after inspecting ref frames!
-SHOT_RANGES = {shot_ranges_literal}
+DEFAULT_CUTS = {cuts!r}
+PATCH_MAX_BYTES = int(os.environ.get("WM_PATCH_MAX_BYTES", str({patch_limit})))
 
 STAGING_DIR = Path({str(staging_dir)!r})
 SCRATCH_DIR = Path({str(scratch_dir)!r})
 DELIVERY_DIR = Path({str(delivery_dir)!r})
 V125_DIR = Path({str(v125_dir)!r})
 BLEND_OUT = Path({str(blend_out)!r})
+PATCH_PATH = Path({str(patch_path)!r})
 
 MOCAP_JSON = V125_DIR / "mocap_raw.json"
 CAM_V12_JSON = V125_DIR / "camera_track_v12.json"
 SCENE_BUNDLE = V125_DIR / "scene_v12" / "scene_bundle_v12.json"
-CONTACTS_JSON = SCRATCH_DIR / "contacts.json"  # Optional: write close-contact specs for G3/G4
+CONTACTS_JSON = SCRATCH_DIR / "contacts.json"
 
-# ---- Actor Table (evidence-based defaults from body_params.json; verify hair/garment/color!) ----
-# Color Card Rule (IRON LAW):
-#   - Eyes & Chest Patch MUST stay pure white (`bk.PALETTE["ROLE_MARKER_WHITE"]`)
-#   - Handheld/front interactive props MUST be bright yellow (`bk.PALETTE["PROP_FRONT_YELLOW"]`)
-#   - Every actor uses Red / Blue / Green / Yellow / Purple five-color palette.
-ACTOR_SPECS = {actor_specs_literal}
+DEFAULT_ACTOR_SPECS = {actor_specs_literal}
 
 
 def _load_json(p: Path):
     return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
 
-def setup_cameras(scene, cam_doc):
-    """Build zero-sign-flip camera track from VGGT (`camera_track_v12.json`) + timeline markers."""
+def _shot_ranges_from_cuts(cuts: list[int]) -> list[tuple[str, int, int]]:
+    cs = sorted({{1}} | {{int(c) for c in cuts if 1 <= int(c) <= N_FRAMES}})
+    out = []
+    for i, f0 in enumerate(cs):
+        f1 = (cs[i + 1] - 1) if (i + 1 < len(cs)) else N_FRAMES
+        out.append((f"S{{i + 1:02d}}", f0, f1))
+    return out
+
+
+def _load_director_patch():
+    if not PATCH_PATH.is_file():
+        print(f"[V12.12_PATCH_SIZE] bytes=0/{{PATCH_MAX_BYTES}} (absent)", flush=True)
+        return None, 0
+    sz = PATCH_PATH.stat().st_size
+    print(f"[V12.12_PATCH_SIZE] bytes={{sz}}/{{PATCH_MAX_BYTES}}", flush=True)
+    if PATCH_MAX_BYTES > 0 and sz > PATCH_MAX_BYTES:
+        raise RuntimeError(
+            f"director_patch.py is {{sz}} B (> hard limit {{PATCH_MAX_BYTES}} B = {{PATCH_MAX_BYTES // 1024}} KB)! "
+            "Keep director_patch.py compact using previs_sets / previs_props / real mocap track_spans."
+        )
+    spec = importlib.util.spec_from_file_location("director_patch", str(PATCH_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, sz
+
+
+# ---- Compact Director Helpers (passed into `customize_camera_and_acting`) ----
+def set_cam(cam_obj, loc, target, lens_mm: float, frame: int) -> None:
+    sc = bpy.context.scene
+    sc.frame_set(int(frame))
+    v_loc = Vector(loc)
+    v_tgt = Vector(target)
+    cam_obj.location = v_loc
+    cam_obj.rotation_mode = "XYZ"
+    direction = v_tgt - v_loc
+    if direction.length > 1e-4:
+        cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler("XYZ")
+    cam_obj.data.lens = float(lens_mm)
+    cam_obj.keyframe_insert(data_path="location", frame=int(frame))
+    cam_obj.keyframe_insert(data_path="rotation_euler", frame=int(frame))
+    cam_obj.data.keyframe_insert(data_path="lens", frame=int(frame))
+
+
+def set_ctrl(arm_obj, bone_name: str, wpt, frame: int) -> None:
+    sc = bpy.context.scene
+    sc.frame_set(int(frame))
+    pb = arm_obj.pose.bones.get(bone_name)
+    if pb is None:
+        return
+    p_a = arm_obj.matrix_world.inverted() @ Vector(wpt)
+    pb.location = pb.bone.matrix_local.inverted() @ p_a
+    pb.scale = (1.0, 1.0, 1.0)
+    pb.keyframe_insert(data_path="location", frame=int(frame))
+
+
+def get_bone_w(arm_obj, bone_name: str, frame: int, tail: bool = False) -> Vector:
+    sc = bpy.context.scene
+    sc.frame_set(int(frame))
+    pb = arm_obj.pose.bones[bone_name]
+    return (arm_obj.matrix_world @ (pb.tail if tail else pb.head)).copy()
+
+
+def place_actor(arm_obj, x: float, y: float, yaw_deg: float, frame: int, z: float = 0.0) -> None:
+    arm_obj.location = Vector((float(x), float(y), float(z)))
+    arm_obj.rotation_mode = "XYZ"
+    arm_obj.rotation_euler = Euler((0.0, 0.0, math.radians(float(yaw_deg))), "XYZ")
+    arm_obj.keyframe_insert(data_path="location", frame=int(frame))
+    arm_obj.keyframe_insert(data_path="rotation_euler", frame=int(frame))
+
+
+def set_head_ypr(arm_obj, yaw_deg: float, pitch_deg: float, roll_deg: float, frame: int) -> None:
+    pbs = arm_obj.pose.bones
+    hy, hp, hr = math.radians(float(yaw_deg)), math.radians(float(pitch_deg)), math.radians(float(roll_deg))
+    for bn, wf in (("颈", 0.30), ("头", 0.70)):
+        pb = pbs.get(bn)
+        if pb is not None:
+            pb.rotation_mode = "XYZ"
+            pb.rotation_euler = Euler((hp * wf, hy * wf, hr * wf), "XYZ")
+            pb.keyframe_insert(data_path="rotation_euler", frame=int(frame))
+
+
+def hide_actor_frames(arm_obj, f0: int, f1: int, park_xy=(80.0, 80.0)) -> None:
+    for f in (int(f0), int(f1)):
+        place_actor(arm_obj, park_xy[0], park_xy[1], 0.0, f, z=0.0)
+
+
+def setup_cameras(scene, cam_doc, cuts: list[int]):
     if cam_doc and cam_doc.get("camera_frames"):
         cam_obj = mr.apply_camera_track_to_scene(cam_doc, cam_name="主摄像机")
     else:
@@ -266,38 +404,90 @@ def setup_cameras(scene, cam_doc):
         cam_obj.location = Vector((0.0, -4.5, 1.55))
         cam_obj.rotation_euler = Euler((math.radians(88.0), 0.0, 0.0), "XYZ")
         bk.link_exclusively(cam_obj, bk.ensure_collection("摄像机"))
-
     scene.camera = cam_obj
     scene.timeline_markers.clear()
-    for idx, f_cut in enumerate(CUTS, 1):
+    for idx, f_cut in enumerate(cuts, 1):
         mk = scene.timeline_markers.new(f"Shot_{{idx}}", frame=int(f_cut))
         mk.camera = cam_obj
     return cam_obj
 
 
-{chr(10).join(set_fn_blocks)}
+def build_default_autosets(scene, shot_ranges: list[tuple[str, int, int]]) -> None:
+    if not SCENE_BUNDLE.is_file():
+        ps.build_preset_set("modern_living_room", zone_tag="S01")
+        return
+    # Build up to 4 representative shot sets (avoid duplicating 13 overlapping identical walls!)
+    bdoc = _load_json(SCENE_BUNDLE) or {{}}
+    avail_keys = [sh.get("shot_key") for sh in (bdoc.get("shots") or []) if sh.get("shot_key")]
+    pick_keys = avail_keys[:1] if len(avail_keys) >= 6 else avail_keys[:3]
+    for idx, skey in enumerate(pick_keys or ["S01"]):
+        pa.build_auto_set(
+            str(SCENE_BUNDLE),
+            shot_key=skey,
+            zone_offset=(0.0, 0.0, 0.0),
+            collection_name=f"场景_{{skey}}",
+            with_terrain=True,
+            with_layout=True,
+            apply_lighting=(idx == 0),
+            scene=scene,
+        )
 
-def build_actors(mocap_doc):
-    """Instantiate V12.5 sculpted matte ball-hand mannequins + pinned mocap walk baseline."""
-    tracks_by_id = {{}}
-    if isinstance(mocap_doc, dict):
-        for tr in mocap_doc.get("tracks") or []:
-            tracks_by_id[int(tr.get("track_id", -1))] = tr
+
+def _auto_assign_shot_tracks(enabled_specs: list[dict], tracks: list[dict], shot_ranges: list[tuple[str, int, int]]):
+    """For actors without explicit `track_spans`, greedily assign the top non-overlapping tracks
+    in each shot (sorted left-to-right by median bbox u to keep spatial consistency across cuts!)."""
+    out = {{sp["prefix"]: list(sp.get("track_spans") or []) for sp in enabled_specs}}
+    auto_specs = [sp for sp in enabled_specs if not out[sp["prefix"]]]
+    if not auto_specs or not tracks:
+        return out
+    used_by_explicit = set()
+    for sp in enabled_specs:
+        for _a, _b, tid in out[sp["prefix"]]:
+            used_by_explicit.add((int(_a), int(_b), int(tid)))
+    for _skey, f0, f1 in shot_ranges:
+        cands = []
+        for tr in tracks:
+            tid = int(tr.get("track_id", -1))
+            fmap = tr.get("frames") or {{}}
+            in_fs = [int(k) for k in fmap.keys() if f0 <= int(k) <= f1]
+            if len(in_fs) < max(2, min(4, (f1 - f0 + 1) // 3)):
+                continue
+            mid_f = sorted(in_fs)[len(in_fs) // 2]
+            bx = fmap[str(mid_f)].get("bbox") or [0, 0, 0, 0]
+            cands.append((len(in_fs), 0.5 * (bx[0] + bx[2]), tid))
+        cands.sort(key=lambda x: -x[0])
+        top = sorted(cands[:len(auto_specs)], key=lambda x: x[1])
+        for sp, (_nf, _mu, tid) in zip(auto_specs, top):
+            out[sp["prefix"]].append((f0, f1, tid))
+    return out
+
+
+def build_actors_with_mocap(actor_specs: list[dict], mocap_doc, cam_doc, shot_ranges: list[tuple[str, int, int]]):
+    tracks = (mocap_doc.get("tracks") or []) if isinstance(mocap_doc, dict) else []
+    tracks_by_id = {{int(tr.get("track_id", -1)): tr for tr in tracks}}
+    valid_cb_params = set(inspect.signature(bk.create_blockman).parameters.keys())
 
     actors = {{}}
     arm_objs = []
-    enabled_specs = [sp for sp in ACTOR_SPECS if sp.get("enabled", True)]
+    enabled_specs = [sp for sp in actor_specs if sp.get("enabled", True)]
+    span_map = _auto_assign_shot_tracks(enabled_specs, tracks, shot_ranges)
+    total_frames_driven = 0
+    total_arms_driven = 0
+    eff_fps = FPS / max(FPS_BASE, 1e-6)
+
     for i, sp in enumerate(enabled_specs):
         x_init = (i - 0.5 * (len(enabled_specs) - 1)) * 0.95
+        ck = sp.get("color_key", "ROLE_1_RED")
+        rgba = bk.PALETTE.get(ck, bk.PALETTE["ROLE_1_RED"])
         kwargs = dict(
             prefix=sp["prefix"],
-            body_rgba=bk.PALETTE[sp["color_key"]],
+            body_rgba=rgba,
             marker_rgba=bk.PALETTE["ROLE_MARKER_WHITE"],
             collection_name="角色",
-            scale=float(sp["scale"]),
+            scale=float(sp.get("scale", 1.0)),
             location=(x_init, 0.0, 0.0),
             with_hands=True,
-            hand_style="ball",
+            hand_style=sp.get("hand_style", "ball"),
             silhouette="volumetric_v12",
             use_arm_ik=True,
             proportion=sp.get("proportion", "standard"),
@@ -307,97 +497,134 @@ def build_actors(mocap_doc):
         )
         if sp.get("hair_scale") is not None:
             kwargs["hair_scale"] = float(sp["hair_scale"])
+        for ek, ev in (sp.get("extra_kwargs") or {{}}).items():
+            if ek in valid_cb_params:
+                kwargs[ek] = ev
+        if sp.get("add_cap") and "add_cap" in valid_cb_params:
+            kwargs["add_cap"] = True
         arm = bk.create_blockman(**kwargs)
         arm_objs.append(arm)
         actors[sp["prefix"]] = arm
 
-        tr = tracks_by_id.get(int(sp["track_id"]))
-        if tr and tr.get("has_gvhmr"):
-            for _skey, f0, f1 in SHOT_RANGES:
-                try:
-                    mr.apply_pinned_walk_from_mocap_track(
-                        arm, tr, f_lo=f0, f_hi=f1, fps=FPS / max(FPS_BASE, 1e-6),
-                        ground_z=0.0, scale=float(sp["scale"]),
-                        mocap_doc=mocap_doc, shot_f0=f0,
-                    )
-                except Exception as _walk_err:
-                    print(f"[scaffold] {{sp['prefix']}} {{_skey}} pinned_walk note: {{_walk_err}}", flush=True)
+        spans = span_map.get(sp["prefix"]) or []
+        if not spans and int(sp.get("track_id", -1)) in tracks_by_id:
+            spans = [(f0, f1, int(sp["track_id"])) for _sk, f0, f1 in shot_ranges]
+        for f0, f1, tid in spans:
+            tr = tracks_by_id.get(int(tid))
+            if not tr:
+                continue
+            st = mr.apply_full_body_mocap_span(
+                arm, tr, cam_doc, f_lo=int(f0), f_hi=int(f1),
+                width=SOURCE_WIDTH, height=SOURCE_HEIGHT, fps=eff_fps,
+                ground_z=0.0, mocap_doc=mocap_doc, shot_f0=int(f0),
+            )
+            total_frames_driven += int(st.get("frames_driven") or 0)
+            total_arms_driven += int(st.get("arms_driven") or 0)
+
+    print(f"[V12.12_MOCAP_STATS] actors={{len(arm_objs)}} total_frames_driven={{total_frames_driven}} arms_driven={{total_arms_driven}}", flush=True)
     return actors, arm_objs
 
 
-def choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc):
-    """DIRECTOR CHOREOGRAPHY HOOK -- put exact acting here!
-    - Match 2D (u, v, h_frac) blocking, depth order, and head gazes (`头.rot_y`, NEVER >18 deg/f snap!)
-    - Background crowd walking axis & density: check whether reference extras walk FRONT-TO-BACK in
-      depth (-Y/+Y) vs LEFT-TO-RIGHT laterally (X); for banquet/exit crowds place >= 8-10 staggered
-      passersby sweeping past heroes' shoulders (NEVER 2-3 distant slow figures!).
-    - Guard J3 anti-wobble: NEVER map raw noisy 2D bbox height into root Y depth (use smooth
-      monotonic travel or Savitzky-Golay filtering; >=3 accordion reversals >=8cm FAIL audit!).
-    - High-contrast hero vs yellow prop: avoid ROLE_YELLOW on the hero holding a PROP_FRONT_YELLOW
-      mug/cup/bowl when multiple actors are present (use ROLE_BLUE / RED / GREEN / PURPLE!).
-    - Handheld props (HARD REDLINE V12.8 Guard K1+K2: moving OR stationary mid-air prop gap to ball
-      hand MUST be <= 6.0mm; stationary un-held props MUST rest <= 2.5cm above table/floor!):
-        * Soft/irregular carried prop (folded cloth, bag, rag, pretzel, bread): carve concave palm cradle FIRST!
-            bk.carve_palm_cradle(prop_obj, cradle_center_local=(0, 0, -0.042),
-                                 hand_radius_m=0.046, clearance_m=0.0012)
-            bk.attach_prop_to_hand_frames(prop_obj, arm, side="R", f_start=1, f_end=N_FRAMES,
-                                          local_dir=(0, 0, 1), clearance_m=0.0008)
-        * Table pickup -> raise ALL THE WAY TO LIPS -> table putdown (V12.9 Guard L hard gate: NEVER guess mouth XYZ!):
-            lm = bk.get_head_landmarks_world(arm)  # exact eye_world / mouth_world / chin_world (works upright & reclined!)
-            pickup_w = bk.unproject_uv_to_world(cam_obj, u_ref, v_ref_topdown, depth_plane_y=table_y)
-            bk.bind_prop_to_ball_hand_curve(arm, side="R", prop_obj=cup_obj, prop_poses=poses_dict,
-                                            f_grasp=F_GRASP, f_release=F_RELEASE,
-                                            grip_dir_local=(0.94, -0.22, 0.14), clearance_m=0.0008,
-                                            approach_frames=14, retreat_frames=14,
-                                            cap_approach_z=True, lock_approach_retreat=True)
-      (Both helpers auto-lock the holding + approach/retreat arm frames so `finalize_and_solve_scene()` NEVER pushes them off!)
-    - Linked arms (`真挽臂` -- keep linked arms clearly ABOVE bottom letterbox bar!):
-        bk.apply_high_crossed_arm_hook(arm_a, side_a="L", arm_b=arm_b, side_b="R",
-                                       f_start=F0, f_end=F1, gap_m=0.004,
-                                       hook_lift_m=0.095, fwd_bias_m=0.065)
-    - Reclining/prone poses: orient HORIZONTALLY/DIAGONALLY ALONG the bed length propped on elbow +
-      bolster cushion (verify with `fast_preview.py --orbit-3d`!), NEVER plank perpendicular off bed edge!
-    - Hard cuts: bind every cut via `scene.timeline_markers`, lock CONSTANT on cut-end frame, and
-      ensure `f_cut -> f_cut+1` has ZERO entry jerk (Guard J1 hard gate!)
-    - Tip for large crowds (>=6 actors): pass `active_prefixes=[hero_prefixes]` to `finalize_and_solve_scene()`
-      to avoid wasting minutes IK-solving distant background passersby!
-    """
-    pass
+def pre_separate_overlapping_actors_xy(arm_objs: list, contacts_spec, d_min: float = 0.48, d_contact: float = 0.36) -> int:
+    """0-Token pre-solve XY torso separation (prevents 399s BVH solver thrashing when 2 actors overlap at 5cm!)."""
+    if len(arm_objs) < 2:
+        return 0
+    contact_pairs = set()
+    for cs in (contacts_spec or []):
+        if isinstance(cs, dict):
+            a = str(cs.get("actor") or cs.get("src_actor") or "")
+            b = str(cs.get("target_actor") or cs.get("dst_actor") or "")
+            if a and b:
+                contact_pairs.add(tuple(sorted((a, b))))
+    sc = bpy.context.scene
+    pushed = 0
+    for f in range(1, N_FRAMES + 1):
+        sc.frame_set(f)
+        for i in range(len(arm_objs)):
+            for j in range(i + 1, len(arm_objs)):
+                ai, aj = arm_objs[i], arm_objs[j]
+                pi = ai.name.replace("_骨架", "")
+                pj = aj.name.replace("_骨架", "")
+                req = d_contact if tuple(sorted((pi, pj))) in contact_pairs else d_min
+                dx = float(aj.location.x - ai.location.x)
+                dy = float(aj.location.y - ai.location.y)
+                dist = math.hypot(dx, dy)
+                if 1e-4 < dist < req:
+                    shift = 0.5 * (req - dist) + 0.005
+                    nx, ny = dx / dist, dy / dist
+                    ai.location.x -= nx * shift
+                    ai.location.y -= ny * shift
+                    aj.location.x += nx * shift
+                    aj.location.y += ny * shift
+                    ai.keyframe_insert(data_path="location", frame=f)
+                    aj.keyframe_insert(data_path="location", frame=f)
+                    pushed += 1
+    if pushed:
+        print(f"[V12.12_PRESEP] separated {{pushed}} overlapping actor-frame pair(s)", flush=True)
+    return pushed
 
 
 def main():
     scene = bk.setup_soft_ao_scene(
-        width=WIDTH,
-        height=HEIGHT,
-        fps=int(round(FPS)),
-        fps_base=FPS_BASE,
-        frame_start=1,
-        frame_end=N_FRAMES,
-        samples=8,
+        width=WIDTH, height=HEIGHT, fps=int(round(FPS)), fps_base=FPS_BASE,
+        frame_start=1, frame_end=N_FRAMES, samples=8,
     )
     mocap_doc = _load_json(MOCAP_JSON)
     cam_doc = _load_json(CAM_V12_JSON)
+    dp, _psz = _load_director_patch()
 
-    cam_obj = setup_cameras(scene, cam_doc)
-{chr(10).join(set_calls)}
-    actors, arm_objs = build_actors(mocap_doc)
-    choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc)
+    cuts = list(DEFAULT_CUTS)
+    actor_specs = [dict(sp) for sp in DEFAULT_ACTOR_SPECS]
+    if dp is not None and hasattr(dp, "customize_cuts_and_actors"):
+        ret = dp.customize_cuts_and_actors(cuts, actor_specs, mocap_doc)
+        if isinstance(ret, tuple) and len(ret) == 2:
+            cuts, actor_specs = list(ret[0]), list(ret[1])
+    cuts = sorted({{1}} | {{int(c) for c in cuts if 1 <= int(c) <= N_FRAMES}})
+    shot_ranges = _shot_ranges_from_cuts(cuts)
 
-    import os as _os
-    if _os.environ.get("WM_SCAFFOLD_SKIP_SOLVE") == "1":
-        # V12.11: 0-Token initial 640p preview skips heavy BVH solve (94-240s -> ~5-8s!).
-        # Full finalize_and_solve_scene() STILL runs unconditionally whenever build_scene.py is executed normally.
-        bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=CUTS)
+    cam_obj = setup_cameras(scene, cam_doc, cuts)
+
+    replaced_set = False
+    if dp is not None and hasattr(dp, "customize_scene"):
+        replaced_set = bool(dp.customize_scene(scene, shot_ranges, V125_DIR))
+    if not replaced_set:
+        build_default_autosets(scene, shot_ranges)
+
+    actors, arm_objs = build_actors_with_mocap(actor_specs, mocap_doc, cam_doc, shot_ranges)
+
+    helpers = {{
+        "set_cam": set_cam,
+        "set_ctrl": set_ctrl,
+        "get_bone_w": get_bone_w,
+        "place_actor": place_actor,
+        "set_head_ypr": set_head_ypr,
+        "hide_actor_frames": hide_actor_frames,
+    }}
+    contacts_ret = None
+    if dp is not None and hasattr(dp, "customize_camera_and_acting"):
+        contacts_ret = dp.customize_camera_and_acting(scene, cam_obj, actors, shot_ranges, mocap_doc, helpers)
+    if isinstance(contacts_ret, list) and contacts_ret:
+        CONTACTS_JSON.write_text(json.dumps(contacts_ret, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Sync timeline markers in case patch updated CUTS
+    scene.timeline_markers.clear()
+    for idx, f_cut in enumerate(cuts, 1):
+        mk = scene.timeline_markers.new(f"Shot_{{idx}}", frame=int(f_cut))
+        mk.camera = cam_obj
+
+    if os.environ.get("WM_SCAFFOLD_SKIP_SOLVE") == "1":
+        bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=cuts)
         bk.purge_empty_collections()
         print("SCAFFOLD_SKIP_SOLVE_PREVIEW_ONLY=1", flush=True)
     else:
-        contacts_spec = _load_json(CONTACTS_JSON)
+        contacts_spec = contacts_ret if isinstance(contacts_ret, list) else _load_json(CONTACTS_JSON)
+        pre_separate_overlapping_actors_xy(arm_objs, contacts_spec)
         bk.finalize_and_solve_scene(
-            arm_objs,
-            cut_frames=CUTS,
-            contacts_spec=contacts_spec,
-            tier=TIER,
+            arm_objs, cut_frames=cuts, contacts_spec=contacts_spec, tier=TIER,
         )
+        if dp is not None and hasattr(dp, "post_solve_polish"):
+            dp.post_solve_polish(scene, cam_obj, actors, cuts)
+            bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=cuts)
 
     BLEND_OUT.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND_OUT))
@@ -407,28 +634,39 @@ def main():
 if __name__ == "__main__":
     main()
 
-# ---- Post-Build Pipeline Cheat-Sheet (exact verified flags) -------------------------------------
-# 1) Fast preview (~4s):
-#    python3 {skill_scripts_dir / 'fast_preview.py'} --source {orig_mp4} --blend {blend_out} --out-dir {scratch_dir / 'fast_preview'} --cuts "{cuts_csv}" --max-frames {prev_frames} --scale 40 --closeups
-# 2) Strict full-frame audits (step=1, invoked inside Blender):
-#    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'audit_alignment_2d.py'} -- --mocap {v125_dir / 'mocap_raw.json'} --out-json {scratch_dir / 'alignment_report.json'} --out-overlay {scratch_dir / 'alignment_overlay.jpg'} --step 1 --strict
-#    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'audit_blend_redlines.py'} -- --step 1 --strict --tier {tier_code} --json-out {scratch_dir / 'audit_report.json'}
-# 3) Cloud V12.10 default (--auto-pack): STOP after step 2 outputs AUDIT_REDLINES_OK (error_count==0)!
-#    run_machine_worker.py runs compose/export/pack/qa automatically with 0 LLM tokens & frees the account slot.
-#    Only run these manually in local mode or when --no-auto-pack is passed:
-#    python3 {skill_scripts_dir / 'compose_videos.py'} --blend {blend_out} --source {orig_mp4} --package-root {staging_dir} --comparison-mode vstack_2h
-#    blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'export_scene_json.py'} -- --package-root {staging_dir} --id {shot_id} --source-width {width} --source-height {height}
-#    python3 {skill_scripts_dir / 'build_and_check_package.py'} --staging {staging_dir} --output-dir {delivery_dir} --id {shot_id} --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}
-#    python3 {skill_scripts_dir / 'qa_compare_motion.py'} --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts "{cuts_csv}" --max-sheets {qa_sheets} --skip-pose-align
+# ---- Post-Build Pipeline Reference ----
+# Fast preview: python3 {skill_scripts_dir / 'fast_preview.py'} --source {orig_mp4} --blend {blend_out} --out-dir {scratch_dir / 'fast_preview'} --cuts "{cuts_csv}" --max-frames {prev_frames} --scale 35 --closeups
+# Full audit:   blender -b --factory-startup -y {blend_out} -P {skill_scripts_dir / 'audit_blend_redlines.py'} -- --step 1 --strict --tier {tier_code} --json-out {scratch_dir / 'audit_report.json'}
 '''
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(code, encoding="utf-8", newline="\n")
+
+    # Emit compact editable director_patch.py template ONLY if absent (never clobber agent work!)
+    if not patch_path.is_file():
+        patch_path.parent.mkdir(parents=True, exist_ok=True)
+        fps_disp = f"{fps / max(fps_base, 1e-6):.2f}".rstrip("0").rstrip(".")
+        patch_code = PATCH_STARTER_TEMPLATE.format(
+            shot_id=shot_id,
+            tier_code=tier_code,
+            n_frames=n_frames,
+            fps_disp=fps_disp,
+            width=width,
+            height=height,
+            render_w=render_w,
+            render_h=render_h,
+            patch_kb=patch_limit // 1024,
+            patch_lines=(patch_limit // 42),
+            scaffold_path=str(out_path),
+            tracks_hint=_summarize_mocap_tracks(mocap_doc_preview),
+        )
+        patch_path.write_text(patch_code, encoding="utf-8", newline="\n")
+
     return out_path
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate 0-token editable V12.5 Blender build scaffold")
+    ap = argparse.ArgumentParser(description="Generate V12.12 read-only mocap scaffold + director_patch.py template")
     ap.add_argument("--id", required=True, dest="shot_id")
     ap.add_argument("--shot-context", required=True)
     ap.add_argument("--v125-dir", required=True)

@@ -1191,10 +1191,18 @@ def run(args) -> dict:
 
     cuts = sorted({int(c) for c in (mocap.get("cuts") or [1])} | {1})
     shots = esp.shot_ranges(cuts, N)
+    max_moge_shots = int(getattr(args, "max_moge_shots", 0) or 0)
+    heavy_shot_keys = {k for k, _, _ in shots}
+    if max_moge_shots > 0 and len(shots) > max_moge_shots:
+        # Always keep S01 + the longest shots up to max_moge_shots (reuses geometry on rapid reaction cutaways!)
+        ranked = sorted(shots[1:], key=lambda it: -(it[2] - it[1]))
+        heavy_shot_keys = {shots[0][0]} | {k for k, _, _ in ranked[: max(0, max_moge_shots - 1)]}
+        _log(f"V12.12 fast mode: running MoGe-2/YOLO on {len(heavy_shot_keys)}/{len(shots)} representative shot(s): {sorted(heavy_shot_keys)}")
     _log(f"video {VW}x{VH} @ {fps:.2f}fps, {N} frames, {len(shots)} shot(s); moge={moge_status}; layout={layout_status}")
 
     bundle_shots = []
     palette_shots = []
+    last_heavy_geo = None
     for key, f0, f1 in shots:
         t_s = time.time()
         sdir = out_dir / key
@@ -1202,9 +1210,16 @@ def run(args) -> dict:
         kfs = esp.pick_keyframes(f0, f1, boxes, VW, VH, n=max(1, min(3, args.keyframes_per_shot)), box_scale=(bsx, bsy))
         frames = {f: esp.read_frame(cap, f) for f in kfs}
         pboxes = {f: esp.scale_boxes(boxes.get(str(f), []), bsx, bsy) for f in kfs}
+        run_heavy = (key in heavy_shot_keys) or (last_heavy_geo is None)
 
         planes, terrain, moge_out = None, None, {}
-        if moge_model is not None:
+        if not run_heavy and last_heavy_geo is not None:
+            planes = json.loads(json.dumps(last_heavy_geo["planes"]))
+            terrain = json.loads(json.dumps(last_heavy_geo["terrain"]))
+            K_px_video = last_heavy_geo["K_px_video"]
+            lens = last_heavy_geo["lens"]
+            lens_src = f"reused:{last_heavy_geo['shot_key']}"
+        elif moge_model is not None:
             best_planes = None
             for f in kfs:
                 mo = moge_infer_keyframe(moge_model, moge_dev, frames[f])
@@ -1285,7 +1300,10 @@ def run(args) -> dict:
                                hfov_deg=hfov, palette_zones=pal_m["zones"])
 
         # auto layout
-        if yolo_ready:
+        if not run_heavy and last_heavy_geo is not None:
+            layout = json.loads(json.dumps(last_heavy_geo["layout"]))
+            layout["status"] = f"reused:{last_heavy_geo['shot_key']}"
+        elif yolo_ready:
             try:
                 dets = run_yoloworld(frames[kf0], device=("cuda:0" if args.device == "cuda" else "cpu"))
             except Exception as e:
@@ -1317,6 +1335,15 @@ def run(args) -> dict:
         }
 
         planes_json = _strip_private(planes)
+        if run_heavy:
+            last_heavy_geo = {
+                "shot_key": key,
+                "planes": planes_json,
+                "terrain": terrain,
+                "layout": layout,
+                "K_px_video": K_px_video,
+                "lens": lens,
+            }
         (sdir / "env_planes.json").write_text(json.dumps(planes_json, indent=2, ensure_ascii=False), encoding="utf-8")
         (sdir / "terrain_grid.json").write_text(json.dumps(terrain, ensure_ascii=False), encoding="utf-8")
         (sdir / "light_estimate.json").write_text(json.dumps(light, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1361,6 +1388,7 @@ def main(argv=None):
     ap.add_argument("--moge", choices=("auto", "on", "off"), default="auto")
     ap.add_argument("--layout", choices=("auto", "yoloworld", "off"), default="auto")
     ap.add_argument("--keyframes-per-shot", type=int, default=1)
+    ap.add_argument("--max-moge-shots", type=int, default=0, help="V12.12 fast mode: run MoGe-2/YOLO on at most N longest shots (0=all); shorter cutaway shots reuse nearest heavy shot geometry")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--lens-mm", type=float, default=35.0, help="fallback lens when mocap lacks estimated_lens_mm_36")
     args = ap.parse_args(argv)

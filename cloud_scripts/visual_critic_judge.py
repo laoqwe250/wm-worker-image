@@ -19,6 +19,7 @@ Pass Criteria (STRICT — zero mercy):
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -74,7 +75,7 @@ def build_hostile_critic_prompt(
         "     - 器型是否与原片一致（如无把中式宽口茶碗 vs 有把咖啡杯）？\n"
         "   - **载具骑行与脚部穿戴物（摩托/单车/轮滑鞋/座椅等）**：骑手骨盆与双腿是否自然跨坐于车座/车身/车轮**外侧**（严禁腿直穿车身车轮）？轮滑鞋/滑板是否紧贴脚底且轮底高于路面（严禁陷地、脱节丢在原地或左右互穿）？\n"
         "   - **双人挽臂/搭肩/抓腕/扇脸等近身接触**：若原片为挽臂，必须呈现清晰扣紧的**高位交叉臂钩**（A 臂外拱留臂弯、B 前臂与球手清晰抬在 A 肘窝正前方高位；**底边贴靠假挽或隔空分离直接 ≤55 分 REJECT！**）；所有接触表面间距贴实且 0 穿模。\n"
-        "5. `camera_framing_and_cuts`（机位景别、构图留白、宽银幕黑边与全切镜同步）：每镜景别、主角头顶留白（严禁切头顶）、左右站位、正背/侧脸朝向、宽银幕上下黑边（如 `132px`）及全部切镜帧号是否与原片严丝合缝？\n"
+        "5. `camera_framing_and_cuts`（机位景别、构图留白、全员入画、宽银幕黑边与全切镜同步）：每镜景别、主角头顶留白（严禁切头顶）、左右站位、正背/侧脸朝向、宽银幕上下黑边（如 `132px`）及全部切镜帧号是否与原片严丝合缝？**一票否决（防丢人！）**：若原片中某主角/对手清晰在画内（例如双人/三人近景右侧人物），白模却把该人整个人丢出画外、只剩空气或半截孤立手臂伸入画边，**必须判 CRITICAL REJECT（≤55 分）**！\n"
         "6. `redlines_and_polish`（六大红线与色卡铁律）：全员胸贴（`胸口面片`）与眼睛（`眼睛面片`）纯白、身前交互道具明黄、全部人物（含群演）用红/蓝/绿/黄/紫五色、零穿模（含中途显隐载具与父级/约束动态物体）/零陷地/零胳膊分离/零抽搐、零空集合且 `audit_blend_redlines.py` 全绿。\n\n"
         "请**只输出一个严格合法的 JSON 对象**（不要输出多余解释文字）：\n"
         "```json\n"
@@ -186,7 +187,8 @@ def run_cli_critic(
         if model_override:
             cmd += ["--model", model_override]
 
-    _inner_tmo = max(180, int(os.environ.get("WM_CRITIC_INNER_TIMEOUT", "660")))
+    _default_inner = "660" if "xhigh" in str(model_override or "").lower() else "240"
+    _inner_tmo = max(120, int(os.environ.get("WM_CRITIC_INNER_TIMEOUT", _default_inner)))
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_inner_tmo)
     verdict = extract_json_verdict(proc.stdout + "\n" + proc.stderr)
     verdict["_critic_engine"] = eng
