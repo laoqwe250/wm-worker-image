@@ -172,7 +172,12 @@ def provision_one_machine(
             remote_tar = f"/tmp/{slot}_backup.tar.gz"
             rc, _ = run_remote(
                 client,
-                f"tar -czf {remote_tar} -C {persist_root}/slots {slot} && ls -lh {remote_tar}",
+                (
+                    f"tar --exclude='*/antigravity/brain/*' --exclude='*/antigravity/conversations/*' "
+                    f"--exclude='*/antigravity/scratch/*' --exclude='*/antigravity/cache/*' "
+                    f"--exclude='*.mp4' --exclude='*.mkv' --exclude='*.zip' "
+                    f"-czf {remote_tar} -C {persist_root}/slots {slot} && ls -lh {remote_tar}"
+                ),
                 name,
             )
             if rc != 0:

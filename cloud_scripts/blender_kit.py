@@ -2623,10 +2623,27 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
     def _hit_ab(a, b):
         return not (a[1] < b[0] or b[1] < a[0] or a[3] < b[2] or b[3] < a[2] or a[5] < b[4] or b[5] < a[4])
 
+    _mw_bvh_cache = {}
+
+    def _mw_key(mw):
+        return (
+            round(mw[0][0], 5), round(mw[0][1], 5), round(mw[0][2], 5), round(mw[0][3], 5),
+            round(mw[1][0], 5), round(mw[1][1], 5), round(mw[1][2], 5), round(mw[1][3], 5),
+            round(mw[2][0], 5), round(mw[2][1], 5), round(mw[2][2], 5), round(mw[2][3], 5),
+        )
+
     def _bvh(o):
         mw = o.matrix_world
+        ck = (o.name, _mw_key(mw))
+        hit = _mw_bvh_cache.get(ck)
+        if hit is not None:
+            return hit
+        if len(_mw_bvh_cache) > 4096:
+            _mw_bvh_cache.clear()
         ivs, polys, _ = local_geo[o.name]
-        return BVHTree.FromPolygons([mw @ v for v in ivs], polys, all_triangles=False)
+        tree = BVHTree.FromPolygons([mw @ v for v in ivs], polys, all_triangles=False)
+        _mw_bvh_cache[ck] = tree
+        return tree
 
     def _sbvh(pref, limb_o, bname, tr):
         arm = arm_by_pref[pref]
@@ -2736,16 +2753,19 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
     #   Pass 0..1 (Stage A): Resolve arms strictly against bodies/heads/torsos/env FIRST (ignoring other actors' arms),
     #     so gripping hands NEVER blow choking arms 12cm off the target throat!
     #   Pass 2..max_passes-1 (Stage B): Full-scene resolution including arm-vs-arm & wrist grips!
+    stage_a_clean = False
     for pass_idx in range(int(max_passes)):
         stage_a = bool(ignore_other_arms) or (active_prefixes is None and pass_idx < 2 and int(max_passes) >= 4)
+        if stage_a and stage_a_clean and not ignore_other_arms:
+            continue
         fixed_total = 0
         clips_found = 0
         deltas_w = {(p, s): {} for p in arm_by_pref for s in ("L", "R")}
         deltas_p = {(p, s): {} for p in arm_by_pref for s in ("L", "R")}
+        prev_win = {}
 
         for f in range(f_start, f_end + 1):
             scene.frame_set(f)
-            bpy.context.view_layer.update()
             caabbs = {o.name: _aabb(o) for o in char_objs}
             cbvhs = {}
 
@@ -2887,16 +2907,31 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
                     n_perp2 = -n_perp1
 
                     p_cands = [Vector((0, 0, 0)), P_fwd_1 - P0, out_pole_1 * 0.95] if ("上臂" in hit_parts or "肘球" in hit_parts) else [Vector((0, 0, 0)), out_pole_1 * 0.80]
+                    w_dirs = [n_rep, n_sh, n_dn, n_up, n_sh_dn, n_sh_out]
+                    # Warm-start from previous contiguous frame's winning push direction (exact same optimum,
+                    # faster early exit + smoother frame-to-frame arm motion!)
+                    pw = prev_win.get((pref, side))
+                    if pw is not None and pw[0] == f - 1 and f not in cut_set:
+                        _, pw_dir, pw_poff = pw
+                        if pw_poff.length > 1e-4:
+                            p_cands = [pw_poff] + p_cands
+                        w_dirs = [pw_dir] + w_dirs
                     best_mag = 1e9
+                    best_dir_win = None
                     for p_off in p_cands:
-                        for wdir in (n_rep, n_sh, n_dn, n_up, n_sh_dn, n_sh_out):
-                            # Fast bracket: test 0.042m first (micro-graze) before 0.170m
-                            hi_cap = 0.042
+                        p_pen = 0.008 if p_off.length > 1e-4 else 0.0
+                        if solved and p_pen >= best_mag:
+                            continue
+                        for wdir in w_dirs:
+                            # Exact branch-and-bound upper cap: no displacement >= best_mag - p_pen can beat best_mag!
+                            max_useful = min(0.170, max(0.004, best_mag - p_pen)) if solved else 0.170
+                            # Fast bracket: test 0.042m first (micro-graze) before max_useful
+                            hi_cap = min(0.042, max_useful)
                             ok_hi, _ = _try_state(W0 + wdir * hi_cap, P0 + p_off)
                             if not ok_hi:
-                                if best_mag < 0.042:
+                                if max_useful <= 0.042 + 1e-5:
                                     continue
-                                hi_cap = 0.170
+                                hi_cap = max_useful
                                 ok_hi, _ = _try_state(W0 + wdir * hi_cap, P0 + p_off)
                                 if not ok_hi:
                                     continue
@@ -2916,16 +2951,19 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
                             if not ok_fin:
                                 continue
                             cand_dw = W_fin - W0
-                            mag = cand_dw.length + (0.008 if p_off.length > 1e-4 else 0.0)
+                            mag = cand_dw.length + p_pen
                             if mag < best_mag:
                                 best_mag = mag
                                 best_dw = cand_dw
                                 best_dp = p_off
+                                best_dir_win = wdir
                                 solved = True
                             if solved and best_mag < 0.016:
                                 break
                         if solved and best_mag < 0.024:
                             break
+                    if solved and best_dir_win is not None:
+                        prev_win[(pref, side)] = (f, best_dir_win.copy(), best_dp.copy())
 
                 _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", W0, frame=None)
                 _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", P0, frame=None)
@@ -2943,6 +2981,8 @@ def auto_resolve_arm_clips(arm_objs, cut_frames=None, max_passes=4, active_prefi
             print(f"[auto_resolve_arm_clips] Stopped at pass {pass_idx + 1}: {clips_found} unresolved clip(s) (check IK min_d/blocking).", flush=True)
             break
         if fixed_total == 0 and stage_a:
+            if clips_found == 0:
+                stage_a_clean = True
             print(f"[auto_resolve_arm_clips] Stage A Pass {pass_idx + 1}: {clips_found} body clip(s) (0 fixed).", flush=True)
             continue
 
@@ -3223,11 +3263,28 @@ def pull_contacts_to_surface(
     def _hit_ab(a, b):
         return a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2] and a[4] <= b[5] and a[5] >= b[4]
 
+    _pc_bvh_cache = {}
+
+    def _pc_mw_key(mw):
+        return (
+            round(mw[0][0], 5), round(mw[0][1], 5), round(mw[0][2], 5), round(mw[0][3], 5),
+            round(mw[1][0], 5), round(mw[1][1], 5), round(mw[1][2], 5), round(mw[1][3], 5),
+            round(mw[2][0], 5), round(mw[2][1], 5), round(mw[2][2], 5), round(mw[2][3], 5),
+        )
+
     def _bvh(o, expanded=True):
         mw = o.matrix_world
+        ck = (o.name, bool(expanded), _pc_mw_key(mw))
+        hit = _pc_bvh_cache.get(ck)
+        if hit is not None:
+            return hit
+        if len(_pc_bvh_cache) > 8192:
+            _pc_bvh_cache.clear()
         vs_raw, vs_exp, ps = mesh_cache[o.name]
         src = vs_exp if expanded else vs_raw
-        return BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+        tree = BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+        _pc_bvh_cache[ck] = tree
+        return tree
 
     def _sbvh(pref, o, bname, trim_m):
         arm = arm_by_pref[pref]
@@ -3844,11 +3901,28 @@ def resolve_remaining_twitches(
     def _hit_ab(a, b):
         return a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2] and a[4] <= b[5] and a[5] >= b[4]
 
+    _tw_bvh_cache = {}
+
+    def _tw_mw_key(mw):
+        return (
+            round(mw[0][0], 5), round(mw[0][1], 5), round(mw[0][2], 5), round(mw[0][3], 5),
+            round(mw[1][0], 5), round(mw[1][1], 5), round(mw[1][2], 5), round(mw[1][3], 5),
+            round(mw[2][0], 5), round(mw[2][1], 5), round(mw[2][2], 5), round(mw[2][3], 5),
+        )
+
     def _bvh(o, use_inset=True):
         mw = o.matrix_world
+        ck = (o.name, bool(use_inset), _tw_mw_key(mw))
+        hit = _tw_bvh_cache.get(ck)
+        if hit is not None:
+            return hit
+        if len(_tw_bvh_cache) > 8192:
+            _tw_bvh_cache.clear()
         vs_raw, vs_in, ps = mesh_cache[o.name]
         src = vs_in if use_inset else vs_raw
-        return BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+        tree = BVHTree.FromPolygons([mw @ v for v in src], ps, all_triangles=False)
+        _tw_bvh_cache[ck] = tree
+        return tree
 
     def _sbvh(pref, o, bname, trim_m):
         arm = arm_by_pref[pref]
@@ -3964,6 +4038,7 @@ def resolve_remaining_twitches(
                     t_bvhs.append(_bvh(ob_t, use_inset=False))
             if not t_bvhs:
                 continue
+            thresh_m = (float(cc.get("max_gap_cm", 3.5)) + 0.55) * 0.01
             best_d = 999.0
             for ap in cc["parts"]:
                 ob_a = bpy.data.objects.get(f"{cc['actor']}_{ap}")
@@ -3977,7 +4052,13 @@ def resolve_remaining_twitches(
                         _, _, _, d = tb.find_nearest(wv)
                         if d is not None and d < best_d:
                             best_d = d
-            if best_d * 100.0 > float(cc.get("max_gap_cm", 3.5)) + 0.55:
+                            if best_d <= thresh_m:
+                                break
+                    if best_d <= thresh_m:
+                        break
+                if best_d <= thresh_m:
+                    break
+            if best_d > thresh_m:
                 return False
         return True
 
@@ -4006,6 +4087,14 @@ def resolve_remaining_twitches(
     ]
 
     total_resolved = 0
+    unfixable_spikes = set()
+
+    def _invalidate_near(fc):
+        if unfixable_spikes:
+            drop = [sk for sk in unfixable_spikes if abs(sk[1] - fc) <= 5]
+            for sk in drop:
+                unfixable_spikes.discard(sk)
+
     for it in range(int(max_iters)):
         w_loc = {k: {} for k in arm_meta}
         e_loc = {k: {} for k in arm_meta}
@@ -4018,7 +4107,6 @@ def resolve_remaining_twitches(
         all_fs = sorted(seg_of.keys())
         for f in all_fs:
             scene.frame_set(f)
-            bpy.context.view_layer.update()
             for (pref, side), (arm, pb_ctrl, pb_pole, _, _) in arm_meta.items():
                 w_loc[(pref, side)][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
                 e_loc[(pref, side)][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
@@ -4048,6 +4136,8 @@ def resolve_remaining_twitches(
         fixed_this_iter = 0
 
         for _, key, f, fw, fe in spikes:
+            if (key, f) in unfixable_spikes:
+                continue
             pref, side = key
             arm, pb_ctrl, pb_pole, min_d, max_d = arm_meta[key]
             s0, s1 = seg_of[f]
@@ -4056,7 +4146,6 @@ def resolve_remaining_twitches(
             P_mid = (wp_wld[key][f - 1][1] + wp_wld[key][f + 1][1]) * 0.5
 
             scene.frame_set(f)
-            bpy.context.view_layer.update()
 
             def _eval_single(Wt, Pt):
                 Wu = _clamp_w(arm, side, Wt, min_d, max_d)
@@ -4124,6 +4213,7 @@ def resolve_remaining_twitches(
                 w_loc[key][f] = arm.pose.bones[f"前臂.{side}"].tail.copy()
                 e_loc[key][f] = arm.pose.bones[f"上臂.{side}"].tail.copy()
                 wp_wld[key][f] = (Wb, Pb)
+                _invalidate_near(f)
                 fixed_this_iter += 1
                 total_resolved += 1
                 continue
@@ -4180,7 +4270,9 @@ def resolve_remaining_twitches(
                             res_list = []
                             ov_w, ov_e = {}, {}
                             span_f = float(f_hi - f_lo)
-                            for f_cur in win_fs:
+                            # Evaluate center spike frame `f` first so clipping combos early-exit on step 1!
+                            eval_order = sorted(win_fs, key=lambda x: abs(x - f))
+                            for f_cur in eval_order:
                                 t_lerp = (f_cur - f_lo) / span_f
                                 bell = 4.0 * t_lerp * (1.0 - t_lerp)
                                 W_tgt = W_lo.lerp(W_hi, t_lerp) + (w_off * bell if move_w else Vector((0, 0, 0)))
@@ -4189,7 +4281,6 @@ def resolve_remaining_twitches(
                                 Wc = Wc0.lerp(W_tgt, alpha) if move_w else Wc0
                                 Pc = Pc0.lerp(P_tgt, alpha) if move_p else Pc0
                                 scene.frame_set(f_cur)
-                                bpy.context.view_layer.update()
                                 Wu = _clamp_w(arm, side, Wc, min_d, max_d)
                                 _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=None)
                                 _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pc, frame=None)
@@ -4205,13 +4296,14 @@ def resolve_remaining_twitches(
                             if ok_all and len(res_list) == len(win_fs):
                                 new_win_sc = _win_max_score(check_fs, ov_w, ov_e)
                                 if new_win_sc < base_win_sc - 0.015:
-                                    for f_cur, Wu, Pc, wn, en in res_list:
+                                    for f_cur, Wu, Pc, wn, en in sorted(res_list, key=lambda r: r[0]):
                                         scene.frame_set(f_cur)
                                         _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=f_cur)
                                         _set_ctrl_bone_world_pos(arm, f"CTRL_肘_Pole.{side}", Pc, frame=f_cur)
                                         w_loc[key][f_cur] = wn
                                         e_loc[key][f_cur] = en
                                         wp_wld[key][f_cur] = (Wu, Pc)
+                                        _invalidate_near(f_cur)
                                     fixed_this_iter += 1
                                     total_resolved += 1
                                     joint_done = True
@@ -4233,7 +4325,6 @@ def resolve_remaining_twitches(
                 if co_key in arm_meta:
                     co_arm, _, _, co_mind, co_maxd = arm_meta[co_key]
                     scene.frame_set(f)
-                    bpy.context.view_layer.update()
                     co_W0, co_P0 = wp_wld[co_key][f]
                     Wu = _clamp_w(arm, side, Wt_b, min_d, max_d)
                     _set_ctrl_bone_world_pos(arm, f"CTRL_手_IK.{side}", Wu, frame=None)
@@ -4260,6 +4351,7 @@ def resolve_remaining_twitches(
                                 w_loc[co_key][f] = co_arm.pose.bones[f"前臂.{co_s}"].tail.copy()
                                 e_loc[co_key][f] = co_arm.pose.bones[f"上臂.{co_s}"].tail.copy()
                                 wp_wld[co_key][f] = (co_Wu, co_P0 + d * rad)
+                                _invalidate_near(f)
                                 fixed_this_iter += 1
                                 total_resolved += 1
                                 yield_ok = True
@@ -4272,6 +4364,11 @@ def resolve_remaining_twitches(
                         _set_ctrl_bone_world_pos(co_arm, f"CTRL_手_IK.{co_s}", co_W0, frame=None)
                         _set_ctrl_bone_world_pos(co_arm, f"CTRL_肘_Pole.{co_s}", co_P0, frame=None)
                         bpy.context.view_layer.update()
+                        unfixable_spikes.add((key, f))
+                else:
+                    unfixable_spikes.add((key, f))
+            else:
+                unfixable_spikes.add((key, f))
 
         print(f"[resolve_remaining_twitches] Iter {it + 1}: {len(spikes)} spike(s) found, {fixed_this_iter} resolved.", flush=True)
         if fixed_this_iter == 0:

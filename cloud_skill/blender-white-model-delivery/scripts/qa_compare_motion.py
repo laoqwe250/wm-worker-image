@@ -222,12 +222,32 @@ def main():
 
     interior_wm = [x for x in wm_mad if x[0] not in cut_pairs]
     flicker_suspects = []
+    synced_unlisted_cuts = []
     wm_vals = [x[2] for x in wm_mad]
+    orig_vals = [x[2] for x in orig_mad]
     for i in range(1, len(wm_vals) - 1):
         if (i + 1) in cut_pairs or i in cut_pairs or (i + 2) in cut_pairs:
             continue
-        if wm_vals[i] > 24.0 and wm_vals[i] > 2.2 * max(wm_vals[i - 1], wm_vals[i + 1], 1.0):
-            flicker_suspects.append((i + 1, i + 2, wm_vals[i]))
+        is_step_spike = wm_vals[i] > 24.0 and wm_vals[i] > 2.2 * max(wm_vals[i - 1], wm_vals[i + 1], 1.0)
+        _right2 = wm_vals[i + 2] if (i + 2) < len(wm_vals) else 0.0
+        is_1f_flash = (
+            wm_vals[i] > 28.0
+            and wm_vals[i + 1] > 28.0
+            and min(wm_vals[i], wm_vals[i + 1]) > 3.0 * max(wm_vals[i - 1], _right2, 1.0)
+        )
+        if is_step_spike or is_1f_flash:
+            # Cross-check original top-half video: genuine hard cuts or 1-frame 50/50 cross-dissolves
+            # (e.g. prep_shot missed F386 because dissolve split MAD into two ~26 jumps on F384->385->386)
+            # spike both panels simultaneously, whereas accidental white-model flickers have flat orig_mad.
+            orig_win_peak = max(orig_vals[max(0, i - 1) : min(len(orig_vals), i + 2)])
+            nb_left = orig_vals[max(0, i - 7) : max(0, i - 2)]
+            nb_right = orig_vals[min(len(orig_vals), i + 3) : min(len(orig_vals), i + 8)]
+            nb_all = nb_left + nb_right
+            orig_base = float(np.median(nb_all)) if nb_all else 0.0
+            if orig_win_peak >= 18.0 and orig_win_peak >= 3.0 * max(orig_base, 1.0):
+                synced_unlisted_cuts.append((i + 1, i + 2, wm_vals[i], round(orig_win_peak, 2)))
+            else:
+                flicker_suspects.append((i + 1, i + 2, wm_vals[i]))
 
     # --- V3.0 Quantitative Hero Alignment (Original YOLO11n-Pose vs White-Model HSV) ---
     wm_heroes = [detect_wm_hero_hsv(fr[h:]) for fr in frames]
@@ -398,6 +418,7 @@ def main():
         "top5_wm_mad": sorted(wm_mad, key=lambda x: -x[2])[:5],
         "worst_interior_wm_mad": sorted(interior_wm, key=lambda x: -x[2])[:6],
         "flicker_suspects": flicker_suspects,
+        "synced_unlisted_cuts": synced_unlisted_cuts,
         "sheets": sheets,
         "closeups_3x_sheet": closeups_path if closeup_frames else "",
     }

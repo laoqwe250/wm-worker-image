@@ -139,7 +139,7 @@ def stream_upload_quarantine(
     """Save & optionally upload quarantined clip evidence (comparison.mp4 + critic verdicts + QA sheets)
     so stubborn edge cases NEVER loop 70 times or block the batch — they isolate cleanly for quick review!"""
     quarantine_dir.mkdir(parents=True, exist_ok=True)
-    for fn in ("comparison.mp4",):
+    for fn in ("comparison.mp4", f"{shot_id}.zip", f"{shot_id}.zip.sha256", f"{shot_id}-repair.zip", f"{shot_id}-repair.zip.sha256"):
         src = delivery_dir / fn
         if src.is_file():
             shutil.copy2(src, quarantine_dir / fn)
@@ -316,7 +316,22 @@ def verify_delivery_trio(delivery_dir: Path, shot_id: str, skill_dir: Path, repa
     qa_script = skill_dir / "scripts" / "qa_compare_motion.py"
     if qa_script.is_file():
         qa_out = (scratch_dir / "post_export_qa_verify") if scratch_dir else (delivery_dir.parent / "_qa_verify")
-        cuts_csv = ",".join(str(c) for c in (cuts or []) if c > 1)
+        merged_cuts = {int(c) for c in (cuts or []) if int(c) > 1}
+        # Merge intentional timeline_markers from reconstructed scene.json inside the zip
+        # so real agent-built hard cuts missed by prep_shot (e.g. 1-frame dissolves) are recognized!
+        try:
+            import zipfile as _zf
+            with _zf.ZipFile(zip_path, "r") as _z:
+                if "model_3d/reconstruction/scene.json" in _z.namelist():
+                    _sc = json.loads(_z.read("model_3d/reconstruction/scene.json").decode("utf-8"))
+                    _tms = ((_sc.get("cameras_and_render") or {}).get("timeline_markers") or [])
+                    for _tm in _tms:
+                        _fr = int(_tm.get("frame") or 0)
+                        if _fr > 1:
+                            merged_cuts.add(_fr)
+        except Exception as _tm_err:
+            print(f"[{shot_id}] WARN: could not read timeline_markers from zip scene.json: {_tm_err}", flush=True)
+        cuts_csv = ",".join(str(c) for c in sorted(merged_cuts))
         qa_res = subprocess.run(
             [sys.executable, str(qa_script), "--comparison", str(comp_path), "--out-dir", str(qa_out), "--cuts", cuts_csv, "--max-sheets", str(max(1, int(max_sheets))), "--skip-pose-align"],
             capture_output=True,
@@ -536,10 +551,32 @@ def process_one_shot(
                 tier_timeout_sec = int(tier_timeout_sec * 1.5)
             critic_min_score = 80 if tier_code in ("G1", "G2") else 85
 
+            # Generate 0-token editable V12.5 scaffold_build.py (~0.1s; never overwrites agent build_*.py!)
+            scaffold_path = scratch_dir / "scaffold_build.py"
+            scaffold_script = skill_dir / "scripts" / "scaffold_v125_shot.py"
+            if scaffold_script.is_file():
+                try:
+                    sc_cmd = [
+                        sys.executable, str(scaffold_script),
+                        "--id", shot_id,
+                        "--shot-context", str(scratch_dir / "shot_context.json"),
+                        "--v125-dir", str(scratch_dir / "v125"),
+                        "--staging", str(staging_dir),
+                        "--scratch", str(scratch_dir),
+                        "--delivery", str(delivery_dir),
+                        "--scripts-dir", str(skill_dir / "scripts"),
+                        "--out", str(scaffold_path),
+                    ]
+                    if repair:
+                        sc_cmd.append("--repair")
+                    subprocess.run(sc_cmd, check=True, capture_output=True, text=True, timeout=30, env=worker_env)
+                except Exception as _sc_err:
+                    print(f"[{shot_id}] WARN: scaffold_v125_shot.py failed (non-fatal): {_sc_err}", flush=True)
+
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125)
             if not repair_feedback:
                 _prev_scripts = sorted(
-                    [p.name for p in scratch_dir.glob("*.py") if p.stat().st_size > 2000]
+                    [p.name for p in scratch_dir.glob("*.py") if p.name != "scaffold_build.py" and p.stat().st_size > 2000]
                 )
                 _prev_blend = staging_dir / "model_3d" / f"{shot_id}.blend"
                 _prev_blend_ok = _prev_blend.is_file() and _prev_blend.stat().st_size > 200_000
@@ -550,6 +587,13 @@ def process_one_shot(
                         f"上一轮在 `{scratch_dir}` 已写好脚本: `{_prev_scripts}` {_bnote}。"
                         "**禁止从零重写！** 请直接复用/执行已有 `build_*.py`（如有 `fast_preview/` 或 `audit_report.json` 先快速核查修复残留缺陷），立即推进至 `AUDIT_REDLINES_OK` → 唯一 1 次 1080p 渲染 → `export_scene_json.py` → `PACK_AND_CHECK_OK` → `QA_COMPARE_OK`！\n"
                     )
+                elif scaffold_path.is_file():
+                    prompt += (
+                        f"\n\n【0-Token 可编辑 V12.5 脚手架已就绪（降 Token 提速、绝不降质！）】\n"
+                        f"- 路径: `{scaffold_path}`（已按本片精确参数预接好 `setup_soft_ao_scene`、`VGGT` 零翻转相机+时间轴切镜标记、`previs_autoset` 分镜底景、`body_params.json` 球手人偶表、`apply_pinned_walk_from_mocap_track` 防滑步、`finalize_and_solve_scene` 及交付命令）。\n"
+                        f"- **请直接基于 `{scaffold_path}` 复制/修改为 `{scratch_dir / 'build_scene.py'}`**（省去 ~350 行重复样板代码与 API 试错轮次），把全部精力投入画面导演级还原：升级核心彩色 3D 场景与多部件道具、补全漏检硬切/机位、核准发型与服装、精细编排挽臂高位臂钩 / C² 明黄道具轨迹 / 卧姿 / 回眸视线与肢体动力学！\n"
+                        f"- 提示：无需逐个翻读无关的 `pua/references/*.md` 文件；聚焦本片参考图与 `SKILL.md` 硬红线即可。\n"
+                    )
             if repair_feedback:
                 prompt += (
                     f"\n\n【定向返工指令（第 {rework_used}/{max_rework_rounds} 轮，硬上限 {max_rework_rounds} 轮后熔断隔离！）】\n"
@@ -559,28 +603,63 @@ def process_one_shot(
             cmd = build_engine_cmd(engine, prompt, shot_ws, model_override, agy_bin, claude_bin, codex_bin)
 
             log_file = shot_ws / f"{engine}_attempt_{attempt}.json"
+            attempt_start_ts = time.time()
             print(f"[{shot_id}] Starting attempt #{attempt} (tier={tier_code}, rework={rework_used}/{max_rework_rounds}, timeout={tier_timeout_sec}s, engine={engine})...", flush=True)
-            proc = subprocess.run(
-                cmd,
-                cwd=str(shot_ws),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=tier_timeout_sec,
-                env=worker_env,
-            )
-            log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
+            timed_out_exc = None
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(shot_ws),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=tier_timeout_sec,
+                    env=worker_env,
+                )
+                log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
+                if proc.returncode != 0:
+                    raise RuntimeError(f"{engine} exited with code {proc.returncode}: {proc.stderr[-600:]}")
+            except subprocess.TimeoutExpired as _te:
+                # Fresh-trio rescue: if the agent ALREADY completed build + audit + render + PACK_AND_CHECK_OK
+                # during this attempt and only timed out while writing its final prose summary (e.g. 2-1 red_robe_tea-8),
+                # do NOT discard a valid fresh V1.1 trio -- proceed straight to verify_delivery_trio + visual_critic!
+                _sfx = "-repair" if repair else ""
+                _zp = delivery_dir / f"{shot_id}{_sfx}.zip"
+                _sp = delivery_dir / f"{shot_id}{_sfx}.zip.sha256"
+                _cp = delivery_dir / "comparison.mp4"
+                _fresh = (
+                    _zp.is_file() and _sp.is_file() and _cp.is_file()
+                    and _zp.stat().st_size > 100_000 and _cp.stat().st_size > 100_000
+                    and _zp.stat().st_mtime >= attempt_start_ts
+                    and _sp.stat().st_mtime >= attempt_start_ts
+                )
+                if _fresh:
+                    print(
+                        f"[{shot_id}] NOTE: {engine} timed out after {tier_timeout_sec}s, "
+                        f"but a FRESH V1.1 trio ({_zp.stat().st_size:,} B) was already written during attempt #{attempt} "
+                        f"-> rescuing directly into strict verify_delivery_trio + visual_critic!",
+                        flush=True,
+                    )
+                    timed_out_exc = _te
+                else:
+                    raise
 
-            if proc.returncode != 0:
-                raise RuntimeError(f"{engine} exited with code {proc.returncode}: {proc.stderr[-600:]}")
-
-            verified = verify_delivery_trio(
-                delivery_dir, shot_id, skill_dir, repair,
-                scratch_dir=scratch_dir,
-                cuts=ctx.get("detected_cut_start_frames", []),
-                max_sheets=qa_sheets,
-            )
+            try:
+                verified = verify_delivery_trio(
+                    delivery_dir, shot_id, skill_dir, repair,
+                    scratch_dir=scratch_dir,
+                    cuts=ctx.get("detected_cut_start_frames", []),
+                    max_sheets=qa_sheets,
+                )
+            except Exception as _ver_err:
+                if timed_out_exc is not None:
+                    raise RuntimeError(
+                        f"{engine} timed out after {tier_timeout_sec}s and fresh trio failed verification: {_ver_err}"
+                    ) from timed_out_exc
+                raise
+            if timed_out_exc is not None:
+                verified["rescued_from_timeout"] = True
             verified["tier"] = tier_prof.get("tier", tier_code)
 
             # V11.3 MANDATORY POST-RENDER ZERO-CONTEXT VISUAL INSPECTION + HARD 2-ROUND CIRCUIT BREAKER
