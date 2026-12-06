@@ -314,25 +314,37 @@ def build_actors(mocap_doc):
 def choreograph_hero_interactions(scene, cam_obj, actors, mocap_doc):
     """DIRECTOR CHOREOGRAPHY HOOK -- put exact acting here!
     - Match 2D (u, v, h_frac) blocking, depth order, and head gazes (`头.rot_y`, NEVER >18 deg/f snap!)
-    - Background crowd walking axis: check whether reference extras walk FRONT-TO-BACK in depth (Y)
-      vs LEFT-TO-RIGHT laterally (X) -- NEVER turn depth passersby into a lateral conveyor belt!
-    - Handheld props (HARD REDLINE Guard K: moving prop gap to ball hand MUST be <=1.5cm, 0 floating!):
-        * Carried while walking/running (hand drives prop, exact ~2mm BVH kiss):
-            bk.attach_prop_to_hand_frames(prop_obj, arm, side="L", f_start=1, f_end=N_FRAMES,
-                                          local_dir=(0, 1, 0), clearance_m=0.002)
-        * Table pickup -> drink/use -> table putdown (prop stays FROZEN until hand kisses it!):
+    - Background crowd walking axis & density: check whether reference extras walk FRONT-TO-BACK in
+      depth (-Y/+Y) vs LEFT-TO-RIGHT laterally (X); for banquet/exit crowds place >= 8-10 staggered
+      passersby sweeping past heroes' shoulders (NEVER 2-3 distant slow figures!).
+    - Guard J3 anti-wobble: NEVER map raw noisy 2D bbox height into root Y depth (use smooth
+      monotonic travel or Savitzky-Golay filtering; >=3 accordion reversals >=8cm FAIL audit!).
+    - High-contrast hero vs yellow prop: avoid ROLE_YELLOW on the hero holding a PROP_FRONT_YELLOW
+      mug/cup/bowl when multiple actors are present (use ROLE_BLUE / RED / GREEN / PURPLE!).
+    - Handheld props (HARD REDLINE V12.8 Guard K1+K2: moving OR stationary mid-air prop gap to ball
+      hand MUST be <= 6.0mm; stationary un-held props MUST rest <= 2.5cm above table/floor!):
+        * Soft/irregular carried prop (folded cloth, bag, rag, pretzel, bread): carve concave palm cradle FIRST!
+            bk.carve_palm_cradle(prop_obj, cradle_center_local=(0, 0, -0.042),
+                                 hand_radius_m=0.046, clearance_m=0.0012)
+            bk.attach_prop_to_hand_frames(prop_obj, arm, side="R", f_start=1, f_end=N_FRAMES,
+                                          local_dir=(0, 0, 1), clearance_m=0.0008)
+        * Table pickup -> raise ALL THE WAY TO LIPS -> table putdown (low locked approach/retreat!):
             bk.bind_prop_to_ball_hand_curve(arm, side="R", prop_obj=cup_obj, prop_poses=poses_dict,
                                             f_grasp=F_GRASP, f_release=F_RELEASE,
-                                            grip_dir_local=(1, 0, 0), clearance_m=0.0025,
-                                            approach_frames=12, retreat_frames=12)
-      (Both helpers auto-lock the holding arm so `finalize_and_solve_scene()` NEVER pushes it off!)
-    - Linked arms (`真挽臂` -- NEVER hand-code bottom-edge shoulder graze!):
+                                            grip_dir_local=(0.94, -0.22, 0.14), clearance_m=0.0008,
+                                            approach_frames=14, retreat_frames=14,
+                                            cap_approach_z=True, lock_approach_retreat=True)
+      (Both helpers auto-lock the holding + approach/retreat arm frames so `finalize_and_solve_scene()` NEVER pushes them off!)
+    - Linked arms (`真挽臂` -- keep linked arms clearly ABOVE bottom letterbox bar!):
         bk.apply_high_crossed_arm_hook(arm_a, side_a="L", arm_b=arm_b, side_b="R",
                                        f_start=F0, f_end=F1, gap_m=0.004,
-                                       hook_lift_m=0.055, fwd_bias_m=0.065)
-    - Prone/sitting poses: horizontal flush on real bed/chair height + natural spine curve
+                                       hook_lift_m=0.095, fwd_bias_m=0.065)
+    - Reclining/prone poses: orient HORIZONTALLY/DIAGONALLY ALONG the bed length propped on elbow +
+      bolster cushion (verify with `fast_preview.py --orbit-3d`!), NEVER plank perpendicular off bed edge!
     - Hard cuts: bind every cut via `scene.timeline_markers`, lock CONSTANT on cut-end frame, and
       ensure `f_cut -> f_cut+1` has ZERO entry jerk (Guard J1 hard gate!)
+    - Tip for large crowds (>=6 actors): pass `active_prefixes=[hero_prefixes]` to `finalize_and_solve_scene()`
+      to avoid wasting minutes IK-solving distant background passersby!
     """
     pass
 
