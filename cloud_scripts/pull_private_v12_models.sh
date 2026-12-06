@@ -18,7 +18,16 @@ if [[ "${WM_KEEP_PROXY:-0}" != "1" ]]; then
 fi
 
 REMOTE="${WM_R2_GVHMR_PREFIX:-r2:wm-deliveries/private_models/gvhmr}"
-DEST="${WM_GVHMR_MODELS:-/workspace/wm_cluster/private_models/gvhmr}"
+# Auto-prefer fast local container NVMe (/data/models_nvme, >=18GB free) over slow RunPod MooseFS network /workspace!
+# Even when Dockerfile ENV sets default WM_GVHMR_MODELS=/workspace/..., upgrade to NVMe unless WM_FORCE_WORKSPACE_MODELS=1.
+DATA_AVAIL_KB="$(df -Pk /data 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+if [[ -n "${WM_GVHMR_MODELS:-}" && ( "${WM_FORCE_WORKSPACE_MODELS:-0}" == "1" || "${WM_GVHMR_MODELS}" != "/workspace/wm_cluster/private_models/gvhmr" ) ]]; then
+  DEST="$WM_GVHMR_MODELS"
+elif [[ -d /data && "${DATA_AVAIL_KB:-0}" -ge 18874368 ]]; then
+  DEST="/data/models_nvme/gvhmr"
+else
+  DEST="${WM_GVHMR_MODELS:-/workspace/wm_cluster/private_models/gvhmr}"
+fi
 VGGT_REMOTE="${WM_R2_VGGT_PREFIX:-r2:wm-deliveries/private_models/vggt}"
 VGGT_DEST="${WM_VGGT_MODELS:-$(dirname "$DEST")/vggt}"
 GVHMR_DIR="${WM_GVHMR_DIR:-/opt/GVHMR}"

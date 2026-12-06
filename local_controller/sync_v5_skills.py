@@ -82,11 +82,13 @@ def main():
             pre_sha = hashlib.sha256(kr_bytes).hexdigest().lower()
             # Never pin one hardcoded SHA (breaks whenever the user switches accounts or refreshes OAuth tokens!).
             # Instead, enforce exact post_sha == pre_sha across EVERY slot_01..slot_150 and warn only if NO auth files exist.
+            oauth_tok = tmp_p / slot_name / "dot_gemini" / "antigravity-cli" / "antigravity-oauth-token"
             jetski_p = tmp_p / slot_name / "dot_gemini" / "antigravity-cli" / "jetski_state.pbtxt"
             claude_cred = tmp_p / slot_name / "dot_claude" / ".credentials.json"
             codex_cred = tmp_p / slot_name / "dot_codex" / "auth.json"
             has_any_auth = (
                 len(kr_bytes) > EMPTY_KEYRING_MAX_BYTES
+                or (oauth_tok.is_file() and oauth_tok.stat().st_size > 10)
                 or (jetski_p.is_file() and jetski_p.stat().st_size > 150)
                 or (claude_cred.is_file() and claude_cred.stat().st_size > 10)
                 or (codex_cred.is_file() and codex_cred.stat().st_size > 10)

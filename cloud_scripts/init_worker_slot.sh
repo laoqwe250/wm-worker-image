@@ -71,14 +71,17 @@ if [[ "$RESET_AUTH" -eq 1 ]]; then
   echo "=== [1b/5] --reset-auth requested: purging cached OAuth tokens & keyring for ${SLOT} (preserving skills) ==="
   pkill -x gnome-keyring-d 2>/dev/null || true
   rm -rf "${SLOT_DIR}/keyrings" "${SLOT_DIR}/dot_gemini/antigravity-cli" \
+         "${SLOT_DIR}/dot_config_antigravity" \
          "${SLOT_DIR}/dot_claude/.credentials.json" "${SLOT_DIR}/dot_codex/auth.json" \
          "/tmp/wm_dbus_${SLOT}.env"
 fi
 mkdir -p "${SLOT_DIR}/dot_gemini/antigravity-cli" \
          "${SLOT_DIR}/dot_gemini/config/skills" \
+         "${SLOT_DIR}/dot_config_antigravity" \
          "${SLOT_DIR}/dot_claude" \
          "${SLOT_DIR}/dot_codex" \
          "${SLOT_DIR}/keyrings" \
+         "/root/.config" \
          "/root/.local/share" \
          "/data/workspaces"
 
@@ -112,6 +115,13 @@ if [[ -e /root/.local/share/keyrings && ! -L /root/.local/share/keyrings ]]; the
   rm -rf /root/.local/share/keyrings
 fi
 ln -sfn "${SLOT_DIR}/keyrings" /root/.local/share/keyrings
+
+# agy >=1.5 stores credential-user-scope & file-based plugin secrets under /root/.config/antigravity
+if [[ -e /root/.config/antigravity && ! -L /root/.config/antigravity ]]; then
+  cp -rn /root/.config/antigravity/* "${SLOT_DIR}/dot_config_antigravity/" 2>/dev/null || true
+  rm -rf /root/.config/antigravity
+fi
+ln -sfn "${SLOT_DIR}/dot_config_antigravity" /root/.config/antigravity
 
 echo "=== [3/5] Installing V5.3 4-Tier Fast Skills & Shared Global Rules for agy + Claude Code + OpenAI Codex ==="
 SKILL_PARENT_SRC="$(dirname "$SKILL_SRC")"

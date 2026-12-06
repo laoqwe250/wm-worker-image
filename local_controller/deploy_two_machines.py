@@ -115,7 +115,11 @@ def _tar_auth_score(tar_path: Path, slot: str) -> tuple[int, bool]:
                 nm = m.name.lstrip("./")
                 if nm == f"{slot}/keyrings/login.keyring":
                     kr_len = int(m.size)
-                elif nm in (f"{slot}/dot_claude/.credentials.json", f"{slot}/dot_codex/auth.json") and m.size > 10:
+                elif nm in (
+                    f"{slot}/dot_gemini/antigravity-cli/antigravity-oauth-token",
+                    f"{slot}/dot_claude/.credentials.json",
+                    f"{slot}/dot_codex/auth.json",
+                ) and m.size > 10:
                     has_creds = True
                 elif nm == f"{slot}/dot_gemini/antigravity-cli/jetski_state.pbtxt" and m.size > 150:
                     has_creds = True
@@ -302,13 +306,13 @@ def provision_one_machine(
         if rc != 0:
             raise RuntimeError("init_worker_slot.sh failed")
 
-        # Pull private gated V12 SMPL/SMPL-X + GVHMR checkpoints from private Cloudflare R2 (0 proxy traffic, non-fatal if pending!)
+        # Pull private gated V12 SMPL/SMPL-X + GVHMR + VGGT checkpoints straight to fast local NVMe (/data/models_nvme when >=18GB free, else persist_root)
         v12_models_ready = False
         if has_rclone_conf:
             _, v12_out = run_remote(
                 client,
-                f"[ -f /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh ] && "
-                f"bash /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh --dest {shlex.quote(persist_root + '/private_models/gvhmr')} || true",
+                "[ -f /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh ] && "
+                "bash /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh || true",
                 name,
             )
             v12_models_ready = "V12_PRIVATE_MODELS_READY" in v12_out

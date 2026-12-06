@@ -321,9 +321,10 @@ def main():
                 scan_dir = in_path
             shots = collect_shots(scan_dir, args.movie_prefix, args.mapping_csv)
 
-            # If R2 is configured AND we have >=5 machines, auto-stage raw clips once to R2 via parallel rclone!
+            # Whenever R2 is configured, auto-stage raw clips via 16-stream rclone edge -> 10Gbps pod pull
+            # (eliminates slow single-stream SFTP stalls to overseas RunPod hosts even on 1-4 machines!)
             r2_in_root = cfg.get("rclone_input_root", "").strip()
-            if r2_in_root and RCLONE_CONF.is_file() and len(active_machines) >= 5:
+            if r2_in_root and RCLONE_CONF.is_file() and len(active_machines) >= 1:
                 batch_tag = f"batch_{int(time.time())}"
                 r2_stage = f"{r2_in_root.rstrip('/')}/{batch_tag}"
                 print(f"Staging {len(shots)} clip(s) ONCE to {r2_stage} via 16-stream rclone (saves {len(active_machines)}x local upload)...")

@@ -97,11 +97,17 @@ def default_gvhmr_paths(gvhmr_dir: str = "", models_dir: str = "") -> dict[str, 
         or os.environ.get("WM_GVHMR_DIR", "")
         or "/opt/GVHMR"
     )
-    mroot = Path(
-        models_dir
-        or os.environ.get("WM_GVHMR_MODELS", "")
-        or "/workspace/wm_cluster/private_models/gvhmr"
-    )
+    env_mroot = os.environ.get("WM_GVHMR_MODELS", "").strip()
+    nvme_mroot = Path("/data/models_nvme/gvhmr")
+    if models_dir:
+        mroot = Path(models_dir)
+    elif nvme_mroot.is_dir() and (not env_mroot or env_mroot == "/workspace/wm_cluster/private_models/gvhmr"):
+        # Prefer fast local container NVMe over slow RunPod MooseFS network /workspace!
+        mroot = nvme_mroot
+    elif env_mroot:
+        mroot = Path(env_mroot)
+    else:
+        mroot = Path("/workspace/wm_cluster/private_models/gvhmr")
     if not mroot.is_dir() and (repo / "inputs" / "checkpoints").is_dir():
         mroot = repo / "inputs" / "checkpoints"
     return {
@@ -361,13 +367,23 @@ def try_botsort_reid_linking(
         reid_cfg_cls = getattr(boxmot, "ReIDConfig", None)
         botsort_cfg_cls = getattr(boxmot, "BotSortConfig", None)
         dev = "0" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
-        w_path = Path(
-            reid_weights_path
-            or os.environ.get("WM_OSNET_WEIGHTS", "")
-            or "/root/.cache/boxmot/osnet_x0_25_msmt17.pt"
-        )
+        w_candidates = [
+            reid_weights_path,
+            os.environ.get("WM_OSNET_WEIGHTS", ""),
+            "/root/models/osnet_x0_25_msmt17.pt",
+            "/root/.cache/boxmot/osnet_x0_25_msmt17.pt",
+        ]
+        chosen_w = next((p for p in w_candidates if p and Path(p).is_file()), "")
+        w_path = Path(chosen_w or w_candidates[0] or w_candidates[1] or "/root/models/osnet_x0_25_msmt17.pt")
         w_path.parent.mkdir(parents=True, exist_ok=True)
         half = (dev != "cpu")
+
+        # Downscale frames for BoT-SORT optical-flow CMC (`sof`): OSNet resizes crops to 128x256 anyway,
+        # while running CPU PyrLK sparse optical flow on 1080p/3K wastes ~240s/clip vs ~12s at 640px!
+        max_cmc_w = int(os.environ.get("WM_BOTSORT_MAX_W", "640"))
+        cmc_scale = min(1.0, float(max_cmc_w) / max(1.0, float(w))) if max_cmc_w > 0 else 1.0
+        cmc_w = max(64, int(round(w * cmc_scale)))
+        cmc_h = max(64, int(round(h * cmc_scale)))
 
         def _make_tracker():
             return _build_botsort_tracker(
@@ -389,22 +405,26 @@ def try_botsort_reid_linking(
             ret, frame = cap.read()
             if not ret:
                 break
+            if cmc_scale < 0.999:
+                frame_trk = cv2.resize(frame, (cmc_w, cmc_h), interpolation=cv2.INTER_AREA)
+            else:
+                frame_trk = frame
             if f1 in cut_starts and f1 > 1:
                 tid_offset += max_local_tid + 1
                 max_local_tid = 0
                 tracker = _make_tracker()
 
             if not dets:
-                tracker.update(np.empty((0, 6), dtype=np.float32), frame)
+                tracker.update(np.empty((0, 6), dtype=np.float32), frame_trk)
                 continue
 
             arr = np.zeros((len(dets), 6), dtype=np.float32)
             for di, d in enumerate(dets):
                 b = d["bbox"]
                 conf = float(np.mean(np.sort(d["scores"][:17])[-6:]))
-                arr[di] = [b[0], b[1], b[2], b[3], max(0.15, min(0.99, conf)), 0.0]
+                arr[di] = [b[0] * cmc_scale, b[1] * cmc_scale, b[2] * cmc_scale, b[3] * cmc_scale, max(0.15, min(0.99, conf)), 0.0]
 
-            res = tracker.update(arr, frame)
+            res = tracker.update(arr, frame_trk)
             if res is None or len(res) == 0:
                 continue
             # BoT-SORT returns columns [x1, y1, x2, y2, track_id, conf, cls, det_ind]

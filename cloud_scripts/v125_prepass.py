@@ -153,6 +153,7 @@ def main() -> int:
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--context", default="", help="body-mapping scene hint, e.g. motorcycle / formal / beach")
     ap.add_argument("--skip-scene", action="store_true")
+    ap.add_argument("--with-hand-refine", action="store_true", help="Enable CPU MediaPipe 5-finger hand refinement (~40s/clip; V12 defaults to ball hands + RTMW3D 21-pt hands)")
     ap.add_argument("--force", action="store_true", help="re-run steps even when their outputs exist")
     ap.add_argument("--timeout-mocap", type=int, default=1800)
     ap.add_argument("--timeout-step", type=int, default=900)
@@ -193,6 +194,8 @@ def main() -> int:
             cmd += ["--cuts", a.cuts]
         if a.static_cam:
             cmd.append("--static-cam")
+        if not a.with_hand_refine and os.environ.get("WM_WITH_FIVE_FINGER_HANDS") != "1":
+            cmd.append("--no-hand-refine")
         steps["mocap"] = _run("mocap", cmd, [mocap, boxes], a.timeout_mocap, env, logs)
     cuts = a.cuts
     if not cuts and mocap.is_file():

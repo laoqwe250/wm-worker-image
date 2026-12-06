@@ -937,17 +937,24 @@ class VGGTRunner:
 
         def _load_state_dict_safe(ckpt_path: str):
             try:
+                # mmap=True cuts 4.7GB model.pt CPU load from ~80-200s down to ~2-4s on PyTorch >=2.1!
+                return torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
+            except TypeError:
                 return torch.load(ckpt_path, map_location="cpu", weights_only=True)
             except Exception as _wl_err:
-                _log(f"torch.load(weights_only=True) on {ckpt_path} failed ({type(_wl_err).__name__}); retrying trusted weights_only=False")
+                _log(f"torch.load(weights_only=True, mmap=True) on {ckpt_path} failed ({type(_wl_err).__name__}); retrying trusted weights_only=False")
                 return torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
-        # Prefer pre-synced private R2 local checkpoint if present (0 HuggingFace traffic across 100+ pods!)
+        # Prefer fast local NVMe over slow RunPod MooseFS network /workspace (0 HuggingFace traffic across 100+ pods!)
         local_ckpt = os.environ.get("WM_VGGT_LOCAL_CKPT", "").strip()
         if not local_ckpt and model_id == "facebook/VGGT-1B":
-            default_r2_ckpt = "/workspace/wm_cluster/private_models/vggt/model.pt"
-            if os.path.isfile(default_r2_ckpt) and os.path.getsize(default_r2_ckpt) > 100_000_000:
-                local_ckpt = default_r2_ckpt
+            for _cand in (
+                "/data/models_nvme/vggt/model.pt",
+                "/workspace/wm_cluster/private_models/vggt/model.pt",
+            ):
+                if os.path.isfile(_cand) and os.path.getsize(_cand) > 100_000_000:
+                    local_ckpt = _cand
+                    break
 
         # Serialize first-time HF cache writes across concurrent workers on 32GB/48GB GPUs (POSIX flock)
         lock_fh = None
