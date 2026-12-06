@@ -351,9 +351,10 @@ fi
 
 # Auto-heal NumPy 1.x + SciPy >=1.16 ABI mismatch & missing GVHMR demo.py runtime packages (`wis3d`/`cherrypy`/`chumpy`)
 if command -v python3 >/dev/null 2>&1; then
-  if ! python3 -c "import numpy as np, scipy.sparse; assert int(np.__version__.split('.')[0]) < 2" >/dev/null 2>&1; then
-    echo "=== [3b] Auto-healing NumPy/SciPy ABI mismatch (pinning numpy==1.26.4 scipy==1.14.1) ==="
-    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" || true
+  if ! python3 -c "import cv2, numpy as np, scipy.sparse; assert int(np.__version__.split('.')[0]) < 2" >/dev/null 2>&1; then
+    echo "=== [3b] Auto-healing NumPy/SciPy/OpenCV ABI mismatch (pinning numpy==1.26.4 scipy==1.14.1 opencv-headless==4.11.0.86) ==="
+    python3 -m pip uninstall -y --break-system-packages opencv-python >/dev/null 2>&1 || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" "opencv-python-headless==4.11.0.86" || true
   fi
   if [[ -f /opt/GVHMR/hmr4d/utils/body_model/body_model.py ]]; then
     sed -i '/^from turtle import forward$/d' /opt/GVHMR/hmr4d/utils/body_model/body_model.py || true
@@ -370,9 +371,9 @@ PYGV
   fi
   if [[ -d /opt/GVHMR ]] && ! python3 -c "import wis3d, chumpy, cherrypy, pycolmap" >/dev/null 2>&1; then
     echo "=== [3c] Auto-installing missing GVHMR demo.py helpers (wis3d, cherrypy, chumpy, pycolmap) ==="
-    python3 -m pip install -q --no-cache-dir --break-system-packages --ignore-installed blinker cherrypy tensorboardX matplotlib pycolmap || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages cherrypy tensorboardX "matplotlib<3.10" pycolmap transforms3d || true
     python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --no-build-isolation wis3d chumpy || true
-    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" "opencv-python-headless==4.11.0.86" || true
   fi
   # Patch legacy chumpy inspect.getargspec across ANY Python 3.11+ dist-packages/site-packages path
   python3 - <<'PYCH' || true

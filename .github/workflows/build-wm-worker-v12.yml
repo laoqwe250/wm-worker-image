@@ -20,6 +20,10 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/wm-worker
 
+concurrency:
+  group: build-wm-worker-v12-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-push-v12:
     runs-on: ubuntu-latest

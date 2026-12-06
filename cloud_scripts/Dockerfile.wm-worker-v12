@@ -71,13 +71,17 @@ RUN python3 -m pip install --no-cache-dir --break-system-packages \
 #   - YOLO-World open-vocab detector (ultralytics AGPL-3.0) + CLIP text encoder pre-cached for auto-layout
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
       "git+https://github.com/facebookresearch/vggt.git" "git+https://github.com/ultralytics/CLIP.git" \
-    && python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed blinker \
-       cherrypy wis3d tensorboardX matplotlib pycolmap \
-    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --no-build-isolation chumpy \
-    && sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py \
-    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" \
+    && python3 -m pip install --no-cache-dir --break-system-packages \
+       cherrypy tensorboardX "matplotlib<3.10" pycolmap transforms3d \
+    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --no-build-isolation \
+       wis3d chumpy \
+    && python3 -c "import importlib.util, pathlib; sp=importlib.util.find_spec('chumpy'); p=pathlib.Path(list(sp.submodule_search_locations)[0])/'ch.py'; p.write_text(p.read_text().replace('inspect.getargspec','inspect.getfullargspec'))" \
+    && (python3 -m pip uninstall -y --break-system-packages opencv-python || true) \
+    && python3 -m pip install --no-cache-dir --break-system-packages --no-deps --force-reinstall \
+       "numpy==1.26.4" "scipy==1.14.1" "opencv-python-headless==4.11.0.86" \
     && sed -i '/^from turtle import forward$/d' /opt/GVHMR/hmr4d/utils/body_model/body_model.py \
     && python3 -c "p='/opt/GVHMR/hmr4d/utils/preproc/relpose/solver_two_view.py'; t=open(p).read(); old='        Rt = answer.cam2_from_cam1.matrix().astype(np.float32)'; new='        if answer is None or getattr(answer, \"cam2_from_cam1\", None) is None:\n            return np.eye(4)\n' + old; open(p,'w').write(t.replace(old,new,1) if 'getattr(answer' not in t else t)" \
+    && python3 -c "import cv2, numpy as np, scipy, scipy.sparse, matplotlib, torch, cherrypy, wis3d, chumpy, pycolmap; assert np.__version__=='1.26.4', np.__version__; print('ABI_OK', np.__version__, scipy.__version__, cv2.__version__, torch.__version__)" \
     && python3 /opt/GVHMR/tools/demo/demo.py --help >/dev/null \
     && mkdir -p /root/.cache/wm_yolo \
     && cd /root/.cache/wm_yolo \
