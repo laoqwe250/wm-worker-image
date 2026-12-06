@@ -4663,6 +4663,8 @@ def bind_prop_to_ball_hand_curve(
     rest_wrist_pre=None,
     rest_wrist_post=None,
     lock_for_solver: bool = True,
+    cap_approach_z: bool = True,
+    lock_approach_retreat: bool = True,
 ) -> dict:
     """Prop-curve-drives-hand solver (ideal for stationary pickup -> drink/use -> stationary putdown!).
 
@@ -4814,55 +4816,133 @@ def bind_prop_to_ball_hand_curve(
         solved_w[f] = W_fin.copy()
         worst_gap_cm = max(worst_gap_cm, g_fin * 100.0)
 
-    # Smooth C2 approach before f_grasp (prop stays frozen!)
+    # Smooth C2 approach before f_grasp & retreat after f_release (prop stays frozen!)
+    # V12.7: keep arc horizontal (arc.z=0), cap wf.z <= max(w0.z, w1.z) + 0.006 (no throat-height
+    # "karate chop" lift!), smoothly interpolate elbow pole, nudge horizontally outward if torso/prop
+    # grazed, and lock clean approach/retreat frames so auto_resolve_arm_clips() never kicks them upward!
     f_g, f_r = int(f_grasp), int(f_release)
+    _arm_check_objs = [hand_obj] + aux_arm_objs
+    _torso_tags = ("_躯干", "_腰", "_骨盆", "_胸口面片", "_头", "_大衣", "_外套", "_裙", "_袍")
+    _obs_objs = list(prop_meshes) + [
+        o for o in bpy.data.objects
+        if o.type == "MESH" and not o.hide_render and o.name.startswith(pref + "_")
+        and any(tg in o.name for tg in _torso_tags)
+    ]
+
+    def _is_arm_clear_at(W_try: Vector, obs_bvhs) -> bool:
+        _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", W_try, frame=None)
+        bpy.context.view_layer.update()
+        for ao in _arm_check_objs:
+            ab, _ = _world_bvh_and_verts(ao)
+            if ab is None:
+                continue
+            for ob in obs_bvhs:
+                if ob is not None and ab.overlap(ob):
+                    return False
+        return True
+
+    def _run_transition(f_list, w0: Vector, w1: Vector, p0, p1, f_span_start: int, span_len: int) -> list:
+        clean_fs = []
+        z_cap = max(float(w0.z), float(w1.z)) + 0.006
+        for f in f_list:
+            scene.frame_set(f)
+            t = _smootherstep_01((f - f_span_start) / float(max(1, span_len)))
+            if pb_pole is not None and p0 is not None and p1 is not None:
+                pf = p0.lerp(p1, t)
+                _set_ctrl_bone_world_pos(arm_obj, f"CTRL_肘_Pole.{side}", pf, frame=f)
+            mw_p = prop_obj.matrix_world
+            dir_w = (mw_p.to_3x3() @ gdir_l)
+            horiz = Vector((float(dir_w.x), float(dir_w.y), 0.0))
+            if horiz.length < 1e-4:
+                # Fallback horizontal outward direction away from character torso (-Y local)
+                _af = arm_obj.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
+                horiz = Vector((float(_af.x), float(_af.y), 0.0))
+            horiz = horiz.normalized() if horiz.length > 1e-4 else Vector((1.0, 0.0, 0.0))
+            # Perpendicular horizontal forward vector (toward viewer / character front)
+            _fwd_l = arm_obj.matrix_world.to_3x3() @ Vector((0.0, -1.0, 0.0))
+            fwd_h = Vector((float(_fwd_l.x), float(_fwd_l.y), 0.0))
+            fwd_h = fwd_h.normalized() if fwd_h.length > 1e-4 else Vector((0.0, -1.0, 0.0))
+
+            arc = horiz * (0.025 * math.sin(math.pi * t))
+            S_pt = arm_obj.matrix_world @ arm_obj.pose.bones[f"上臂.{side}"].head
+            wf = w0.lerp(w1, t) + arc
+            if cap_approach_z and wf.z > z_cap:
+                wf.z = z_cap
+            wf = _clamp_reach(S_pt, wf)
+            if cap_approach_z and wf.z > z_cap:
+                wf.z = z_cap
+
+            is_clean = True
+            if lock_for_solver and lock_approach_retreat:
+                obs_bvhs = [_world_bvh_and_verts(oo)[0] for oo in _obs_objs]
+                if not _is_arm_clear_at(wf, obs_bvhs):
+                    is_clean = False
+                    # Try small horizontal-only outward/forward clearance (never kick upward into throat!)
+                    for d_xy in (0.015, 0.030, 0.045, 0.060):
+                        for h_dir in (fwd_h, horiz, (fwd_h + horiz).normalized()):
+                            cand = _clamp_reach(S_pt, wf + h_dir * d_xy)
+                            if cap_approach_z and cand.z > z_cap:
+                                cand.z = z_cap
+                            if _is_arm_clear_at(cand, obs_bvhs):
+                                wf = cand
+                                is_clean = True
+                                break
+                        if is_clean:
+                            break
+            _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", wf, frame=f)
+            if is_clean:
+                clean_fs.append(f)
+        return clean_fs
+
+    locked_ranges = [(f_g, f_r)]
     if int(approach_frames) > 0 and f_g in solved_w:
         f_a0 = max(scene.frame_start, f_g - int(approach_frames))
-        if rest_wrist_pre is None:
-            scene.frame_set(f_a0)
-            w_pre = (arm_obj.matrix_world @ pb_ctrl.head).copy()
-        else:
-            w_pre = Vector(rest_wrist_pre)
-        w_tgt = solved_w[f_g]
-        span = max(1, f_g - f_a0)
-        for f in range(f_a0, f_g):
-            scene.frame_set(f)
-            t = _smootherstep_01((f - f_a0) / float(span))
-            # Tiny outward arc (2cm) so hand doesn't graze prop edge early
-            mw_p = prop_obj.matrix_world
-            dir_w = (mw_p.to_3x3() @ gdir_l).normalized()
-            arc = dir_w * (0.025 * math.sin(math.pi * t))
-            S_pt = arm_obj.matrix_world @ arm_obj.pose.bones[f"上臂.{side}"].head
-            wf = _clamp_reach(S_pt, w_pre.lerp(w_tgt, t) + arc)
-            _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", wf, frame=f)
+        scene.frame_set(f_a0)
+        w_pre = (arm_obj.matrix_world @ pb_ctrl.head).copy() if rest_wrist_pre is None else Vector(rest_wrist_pre)
+        p_pre = (arm_obj.matrix_world @ pb_pole.head).copy() if (pb_pole is not None and f_g in solved_p) else None
+        p_tgt = solved_p.get(f_g)
+        c_pre = _run_transition(range(f_a0, f_g), w_pre, solved_w[f_g], p_pre, p_tgt, f_a0, f_g - f_a0)
+        if lock_approach_retreat and len(c_pre) == (f_g - f_a0) and c_pre:
+            locked_ranges.append((f_a0, f_g - 1))
+        elif lock_approach_retreat and c_pre:
+            # Lock contiguous clean runs so auto_resolve_arm_clips only touches genuinely colliding frames
+            r0 = r1 = c_pre[0]
+            for cf in c_pre[1:]:
+                if cf == r1 + 1:
+                    r1 = cf
+                else:
+                    locked_ranges.append((r0, r1))
+                    r0 = r1 = cf
+            locked_ranges.append((r0, r1))
 
-    # Smooth C2 retreat after f_release (prop stays frozen!)
     if int(retreat_frames) > 0 and f_r in solved_w:
         f_b1 = min(scene.frame_end, f_r + int(retreat_frames))
-        if rest_wrist_post is None:
-            scene.frame_set(f_b1)
-            w_post = (arm_obj.matrix_world @ pb_ctrl.head).copy()
-        else:
-            w_post = Vector(rest_wrist_post)
-        w_src = solved_w[f_r]
-        span = max(1, f_b1 - f_r)
-        for f in range(f_r + 1, f_b1 + 1):
-            scene.frame_set(f)
-            t = _smootherstep_01((f - f_r) / float(span))
-            mw_p = prop_obj.matrix_world
-            dir_w = (mw_p.to_3x3() @ gdir_l).normalized()
-            arc = dir_w * (0.025 * math.sin(math.pi * t))
-            S_pt = arm_obj.matrix_world @ arm_obj.pose.bones[f"上臂.{side}"].head
-            wf = _clamp_reach(S_pt, w_src.lerp(w_post, t) + arc)
-            _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", wf, frame=f)
+        scene.frame_set(f_b1)
+        w_post = (arm_obj.matrix_world @ pb_ctrl.head).copy() if rest_wrist_post is None else Vector(rest_wrist_post)
+        p_post = (arm_obj.matrix_world @ pb_pole.head).copy() if (pb_pole is not None and f_r in solved_p) else None
+        p_src = solved_p.get(f_r)
+        c_post = _run_transition(range(f_r + 1, f_b1 + 1), solved_w[f_r], w_post, p_src, p_post, f_r, f_b1 - f_r)
+        if lock_approach_retreat and len(c_post) == (f_b1 - f_r) and c_post:
+            locked_ranges.append((f_r + 1, f_b1))
+        elif lock_approach_retreat and c_post:
+            r0 = r1 = c_post[0]
+            for cf in c_post[1:]:
+                if cf == r1 + 1:
+                    r1 = cf
+                else:
+                    locked_ranges.append((r0, r1))
+                    r0 = r1 = cf
+            locked_ranges.append((r0, r1))
 
     if lock_for_solver:
-        _register_locked_arm_range(arm_obj, side, f_g, f_r)
+        for lr0, lr1 in sorted(locked_ranges):
+            _register_locked_arm_range(arm_obj, side, lr0, lr1)
 
     info = {
         "prop": prop_obj.name,
         "hand": hand_obj.name,
         "grasp_frames": [f_g, f_r],
+        "locked_ranges": sorted(locked_ranges) if lock_for_solver else [],
         "worst_gap_cm": round(worst_gap_cm, 3),
     }
     print(f"[bind_prop_to_ball_hand_curve] DONE: {info}", flush=True)

@@ -134,7 +134,7 @@ def find_blender():
 def probe_video(ffmpeg_exe, video_path):
     """Probe exact stream specs AND count every decoded video frame from start to finish."""
     res = subprocess.run(
-        [ffmpeg_exe, "-hide_banner", "-i", video_path],
+        [ffmpeg_exe, "-nostdin", "-hide_banner", "-i", video_path],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -175,7 +175,7 @@ def probe_video(ffmpeg_exe, video_path):
     }
 
     dec = subprocess.run(
-        [ffmpeg_exe, "-v", "error", "-stats", "-i", video_path, "-f", "null", "-"],
+        [ffmpeg_exe, "-nostdin", "-v", "error", "-stats", "-i", video_path, "-f", "null", "-"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -278,7 +278,7 @@ def generate_preview_grid(ff, blender_exe, source_video, blend_path, out_png, sr
             # 0-based frame index for ffmpeg select='eq(n\,idx)'
             subprocess.run(
                 [
-                    ff, "-y", "-i", source_video,
+                    ff, "-nostdin", "-y", "-i", source_video,
                     "-vf", f"select='eq(n\\,{fno - 1})',scale={even_w // 2}:{even_h // 2}",
                     "-frames:v", "1", orig_png,
                 ],
@@ -287,7 +287,7 @@ def generate_preview_grid(ff, blender_exe, source_video, blend_path, out_png, sr
             )
             subprocess.run(
                 [
-                    ff, "-y", "-i", orig_png, "-i", wm_png,
+                    ff, "-nostdin", "-y", "-i", orig_png, "-i", wm_png,
                     "-filter_complex",
                     f"[0:v][1:v]vstack=inputs=2,drawtext=text='Frame {fno}/{n}':x=16:y=16:fontsize=28:fontcolor=yellow:box=1:boxcolor=black@0.65[v]",
                     "-map", "[v]", "-frames:v", "1", pair_png,
@@ -308,7 +308,7 @@ def generate_preview_grid(ff, blender_exe, source_video, blend_path, out_png, sr
             pair_paths.append(pair_paths[-1])
         in_tags = "".join(f"[{i}:v]" for i in range(len(pair_paths)))
         subprocess.run(
-            [ff, "-y"] + inputs + [
+            [ff, "-nostdin", "-y"] + inputs + [
                 "-filter_complex", f"{in_tags}xstack=inputs={len(pair_paths)}:layout=" + "|".join(
                     f"{'0' if c == 0 else '+'.join(['w0'] * c)}_{'0' if r == 0 else '+'.join(['h0'] * r)}"
                     for r in range(rows) for c in range(cols)
@@ -328,7 +328,7 @@ def detect_letterbox_box(ffmpeg_exe: str, video_path: str, w: int, h: int) -> di
     """
     res = subprocess.run(
         [
-            ffmpeg_exe, "-hide_banner", "-i", video_path,
+            ffmpeg_exe, "-nostdin", "-hide_banner", "-i", video_path,
             "-vf", "fps=4,cropdetect=limit=16:round=2:reset=0:skip=0",
             "-f", "null", "-",
         ],
@@ -430,7 +430,7 @@ def main():
             os.chmod(orig_out, 0o666)
     else:
         cmd_norm = [
-            ff, "-y", "-i", args.source,
+            ff, "-nostdin", "-y", "-i", args.source,
             "-vf", f"scale={even_w}:{even_h}",
             "-c:v", "libx264", "-crf", "16", "-preset", "medium",
             "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -440,7 +440,7 @@ def main():
         else:
             cmd_norm += ["-an"]
         cmd_norm += ["-movflags", "+faststart", orig_out]
-        subprocess.run(cmd_norm, check=True)
+        subprocess.run(cmd_norm, check=True, stdin=subprocess.DEVNULL)
         src_info = probe_video(ff, orig_out)
         even_w, even_h = src_info["width"], src_info["height"]
 
@@ -529,14 +529,14 @@ def main():
             raise RuntimeError(
                 f"Lossless intermediate frame count mismatch in {inter_mp4}: expected {total_frames}, got {inter_info['frames']}"
             )
-        cmd_wm = [ff, "-y", "-i", inter_mp4]
+        cmd_wm = [ff, "-nostdin", "-y", "-i", inter_mp4]
     else:
         rendered_pngs = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
         if len(rendered_pngs) != total_frames:
             raise RuntimeError(f"Expected {total_frames} rendered PNGs in {frames_dir}, got {len(rendered_pngs)}")
         input_seq = os.path.join(frames_dir, "frame_%04d.png")
         cmd_wm = [
-            ff, "-y",
+            ff, "-nostdin", "-y",
             "-framerate", r_rate,
             "-start_number", "1",
             "-i", input_seq,
@@ -564,7 +564,7 @@ def main():
         wm_out,
     ]
     print(f"[compose_videos] Encoding white_model/blendervid.mp4 ({ren_w}x{ren_h})...", flush=True)
-    subprocess.run(cmd_wm, check=True)
+    subprocess.run(cmd_wm, check=True, stdin=subprocess.DEVNULL)
     # Free intermediate render immediately before encoding comparison.mp4 to keep peak disk usage minimal
     if use_ff_lossless and os.path.abspath(frames_dir).startswith(pkg_root) and os.path.isfile(inter_mp4):
         os.remove(inter_mp4)
@@ -599,7 +599,7 @@ def main():
             )
 
     cmd_comp = [
-        ff, "-y",
+        ff, "-nostdin", "-y",
         "-i", orig_out,
         "-i", wm_out,
         "-filter_complex", vf_filter,
@@ -618,7 +618,7 @@ def main():
         comp_out,
     ]
     print("[compose_videos] Encoding comparison/comparison.mp4...")
-    subprocess.run(cmd_comp, check=True)
+    subprocess.run(cmd_comp, check=True, stdin=subprocess.DEVNULL)
 
     if os.path.abspath(frames_dir).startswith(pkg_root):
         shutil.rmtree(frames_dir, ignore_errors=True)

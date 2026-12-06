@@ -1223,6 +1223,98 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, float(v_prev.dot(v_cur))))))
                         if ang_deg > 18.0:
                             twitch_frames[f"{p}.head_rot_snap"].append(f)
+            # 2e. V12.7 Guard J3: Low-frequency accordion / back-and-forth root depth wobble detector
+            # Catches noisy 2D-scale depth pumping (e.g. old 2-2 S01: Y reversed +-0.19/-0.48/+0.12/-0.43m, 8.67cm/f)
+            # that escaped single-frame spike checks (>16cm/f) because each reversal spanned 6-25 frames!
+            if len(rpts) == len(frame_seq) and len(frame_seq) >= 40:
+                _segs = []
+                _cur = []
+                for idx in range(len(frame_seq)):
+                    f = frame_seq[idx]
+                    is_vis = (not vis_seq) or bool(vis_seq[idx])
+                    if f in cut_frames and _cur:
+                        _segs.append(_cur)
+                        _cur = []
+                    if is_vis:
+                        _cur.append(idx)
+                    elif _cur:
+                        _segs.append(_cur)
+                        _cur = []
+                if _cur:
+                    _segs.append(_cur)
+                for _seg in _segs:
+                    if len(_seg) < 40:
+                        continue
+                    if cdists:
+                        _sc = sorted(cdists[i] for i in _seg)
+                        if _sc[len(_sc) // 2] >= 8.0:
+                            continue
+                    for _ax_nm, _ax_i in (("X", 0), ("Y", 1)):
+                        _raw = [float(rpts[i][_ax_i]) for i in _seg]
+                        # 5-frame moving average removes micro-jitter already handled by root_jitter
+                        _sm = []
+                        _n = len(_raw)
+                        for k in range(_n):
+                            a0, a1 = max(0, k - 2), min(_n, k + 3)
+                            _sm.append(sum(_raw[a0:a1]) / (a1 - a0))
+                        # Hysteresis peak/trough extractor (ignores tiny <8cm breathing/walk sway)
+                        _MIN_SWING = 0.08
+                        _dir = 0
+                        _ext_v = _sm[0]
+                        _ext_k = 0
+                        _turns = [(0, _sm[0])]
+                        for k in range(1, _n):
+                            v = _sm[k]
+                            if _dir == 0:
+                                if v - _ext_v >= _MIN_SWING:
+                                    _dir = 1
+                                    _ext_v, _ext_k = v, k
+                                elif _ext_v - v >= _MIN_SWING:
+                                    _dir = -1
+                                    _ext_v, _ext_k = v, k
+                            elif _dir == 1:
+                                if v > _ext_v:
+                                    _ext_v, _ext_k = v, k
+                                elif _ext_v - v >= _MIN_SWING:
+                                    _turns.append((_ext_k, _ext_v))
+                                    _dir = -1
+                                    _ext_v, _ext_k = v, k
+                            else:
+                                if v < _ext_v:
+                                    _ext_v, _ext_k = v, k
+                                elif v - _ext_v >= _MIN_SWING:
+                                    _turns.append((_ext_k, _ext_v))
+                                    _dir = 1
+                                    _ext_v, _ext_k = v, k
+                        if _turns[-1][0] != _ext_k:
+                            _turns.append((_ext_k, _ext_v))
+                        # Slide over consecutive 4-point (3-reversal) zig-zags within <=220 frames:
+                        # short accordion reversals (each leg 0.08..0.95m, rapid peak step >= 0.028 m/f)
+                        # while exempting normal long pacing/room runs!
+                        _revs = []
+                        for ti in range(1, len(_turns) - 1):
+                            k_prev, v_prev = _turns[ti - 1]
+                            k_cur, v_cur = _turns[ti]
+                            k_next, v_next = _turns[ti + 1]
+                            leg1 = abs(v_cur - v_prev)
+                            leg2 = abs(v_next - v_cur)
+                            dt1 = max(1, k_cur - k_prev)
+                            dt2 = max(1, k_next - k_cur)
+                            if min(leg1, leg2) >= _MIN_SWING and max(leg1, leg2) <= 1.25 and min(dt1, dt2) <= 75:
+                                _revs.append((k_cur, min(leg1, leg2)))
+                        if len(_revs) >= 3:
+                            for ri in range(len(_revs) - 2):
+                                k0 = _revs[ri][0]
+                                k2 = _revs[ri + 2][0]
+                                if k2 - k0 <= 220:
+                                    w_lo = max(1, k0 - 15)
+                                    w_hi = min(_n - 1, k2 + 15)
+                                    pk_step = max(abs(_raw[j] - _raw[j - 1]) for j in range(w_lo, w_hi + 1))
+                                    if pk_step >= 0.028:
+                                        wob_fs = [frame_seq[_seg[rk]] for rk, _ in _revs[ri:ri + 3]]
+                                        for wf in wob_fs:
+                                            if wf not in twitch_frames[f"{p}.root_depth_wobble_{_ax_nm}"]:
+                                                twitch_frames[f"{p}.root_depth_wobble_{_ax_nm}"].append(wf)
             # 3. Single-frame wrist / upper-arm Euler flip (catches 180-deg gimbal & elbow-pole snaps!)
             for key, rots in traj_rot[p].items():
                 if len(rots) != len(frame_seq):
@@ -1264,7 +1356,13 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     for (p1, p2), flist in sorted(xy_collapse.items()):
         errors.append(f"[红线4-站位重叠] '{p1}' 与 '{p2}' 水平坐标重叠 <24cm ({len(flist)} 帧): {compress_ranges(flist)}")
     for k, flist in sorted(twitch_frames.items()):
-        errors.append(f"[流畅度-防抽搐] '{k}' 帧间剧烈抽搐/翻转 ({len(flist)} 帧): {compress_ranges(flist)}")
+        if ".root_depth_wobble_" in k:
+            errors.append(
+                f"[流畅度-前后深度来回晃动] '{k}' 同镜内根骨出现高频手风琴式往复折返 ({len(flist)} 拐点): {compress_ranges(flist)}！"
+                "严禁把带噪 2D 框高直接映射为角色 Y 深度！请用平滑单调匀速轨迹/Savitzky-Golay 滤波替换！"
+            )
+        else:
+            errors.append(f"[流畅度-防抽搐] '{k}' 帧间剧烈抽搐/翻转 ({len(flist)} 帧): {compress_ranges(flist)}")
     for k, flist in sorted(cup_tilt_errors.items()):
         errors.append(
             f"[道具朝向-杯口反向倾倒] '{k}' 靠近人物嘴部饮用时杯口(+Z)背离人物头部方向倾倒 ({len(flist)} 帧): {compress_ranges(flist)}！请改用 previs_props.orient_cup_for_drink()！"

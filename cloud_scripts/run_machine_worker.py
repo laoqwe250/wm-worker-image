@@ -645,7 +645,79 @@ def process_one_shot(
                     )
                     timed_out_exc = _te
                 else:
-                    raise
+                    # V12.7 Deterministic 0-Error Auto-Pack Rescue:
+                    # If the agent ALREADY produced a fresh 0-error .blend (e.g. 2-1 burned timeout polishing
+                    # preview images after AUDIT_REDLINES_OK!), deterministically render + export + pack
+                    # in ~60-90s on GPU instead of discarding it into another 30-min LLM retry!
+                    _bl = staging_dir / "model_3d" / f"{shot_id}.blend"
+                    _aj = scratch_dir / "audit_report.json"
+                    _zero_err_ok = False
+                    if _bl.is_file() and _bl.stat().st_size > 200_000 and _aj.is_file() and _aj.stat().st_mtime >= attempt_start_ts:
+                        try:
+                            _ar = json.loads(_aj.read_text(encoding="utf-8"))
+                            _zero_err_ok = (
+                                int(_ar.get("error_count", -1)) == 0
+                                and int(_ar.get("floating_prop_error_count", 0)) == 0
+                                and _aj.stat().st_mtime >= (_bl.stat().st_mtime - 1.0)
+                            )
+                        except Exception:
+                            _zero_err_ok = False
+                    if _zero_err_ok:
+                        _blender_bin = (
+                            worker_env.get("WM_BLENDER")
+                            or shutil.which("blender")
+                            or "/usr/local/bin/blender"
+                        )
+                        _sk_scripts = skill_dir / "scripts"
+                        _sw = int(vspec.get("width") or 1920)
+                        _sh = int(vspec.get("height") or 1080)
+                        print(
+                            f"[{shot_id}] NOTE: {engine} timed out after {tier_timeout_sec}s, "
+                            f"but fresh audit_report.json already has 0 errors -> deterministic auto-render & pack!",
+                            flush=True,
+                        )
+                        try:
+                            subprocess.run(
+                                [
+                                    sys.executable, "-u", str(_sk_scripts / "compose_videos.py"),
+                                    "--blend", str(_bl),
+                                    "--source", str(local_src),
+                                    "--package-root", str(staging_dir),
+                                    "--comparison-mode", "vstack_2h",
+                                ],
+                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=600,
+                            )
+                            subprocess.run(
+                                [
+                                    _blender_bin, "--background", "--python-exit-code", "1", str(_bl),
+                                    "--python", str(_sk_scripts / "export_scene_json.py"), "--",
+                                    "--package-root", str(staging_dir),
+                                    "--id", shot_id,
+                                    "--source-width", str(_sw),
+                                    "--source-height", str(_sh),
+                                ],
+                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=240,
+                            )
+                            _pack_cmd = [
+                                sys.executable, "-u", str(_sk_scripts / "build_and_check_package.py"),
+                                "--staging", str(staging_dir),
+                                "--output-dir", str(delivery_dir),
+                                "--id", shot_id,
+                                "--comparison-mode", "vstack_2h",
+                                "--verified-audit-json", str(_aj),
+                            ]
+                            if repair:
+                                _pack_cmd.append("--repair")
+                            subprocess.run(
+                                _pack_cmd,
+                                check=True, stdin=subprocess.DEVNULL, env=worker_env, timeout=240,
+                            )
+                            timed_out_exc = _te
+                        except Exception as _ap_err:
+                            print(f"[{shot_id}] WARN: deterministic 0-err auto-pack failed: {_ap_err}", flush=True)
+                            raise _te from _ap_err
+                    else:
+                        raise
 
             try:
                 verified = verify_delivery_trio(
