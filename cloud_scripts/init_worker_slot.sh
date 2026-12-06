@@ -26,6 +26,7 @@ ANTHROPIC_BASE_URL=""
 OPENAI_KEY=""
 OPENAI_BASE_URL=""
 SKILL_SRC="/opt/wm_cluster/cloud_skill/blender-white-model-delivery"
+RESET_AUTH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --openai-api-key)     OPENAI_KEY="$2"; shift 2 ;;
     --openai-base-url)    OPENAI_BASE_URL="$2"; shift 2 ;;
     --skill-src)          SKILL_SRC="$2"; shift 2 ;;
+    --reset-auth)         RESET_AUTH=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -65,6 +67,13 @@ hostname "$FIXED_HOSTNAME" 2>/dev/null || echo "WARN: Container lacks CAP_SYS_AD
 export HOSTNAME="$FIXED_HOSTNAME"
 
 SLOT_DIR="${PERSIST_ROOT}/slots/${SLOT}"
+if [[ "$RESET_AUTH" -eq 1 ]]; then
+  echo "=== [1b/5] --reset-auth requested: purging cached OAuth tokens & keyring for ${SLOT} (preserving skills) ==="
+  pkill -x gnome-keyring-d 2>/dev/null || true
+  rm -rf "${SLOT_DIR}/keyrings" "${SLOT_DIR}/dot_gemini/antigravity-cli" \
+         "${SLOT_DIR}/dot_claude/.credentials.json" "${SLOT_DIR}/dot_codex/auth.json" \
+         "/tmp/wm_dbus_${SLOT}.env"
+fi
 mkdir -p "${SLOT_DIR}/dot_gemini/antigravity-cli" \
          "${SLOT_DIR}/dot_gemini/config/skills" \
          "${SLOT_DIR}/dot_claude" \
@@ -342,9 +351,9 @@ fi
 
 # Auto-heal NumPy 1.x + SciPy >=1.16 ABI mismatch & missing GVHMR demo.py runtime packages (`wis3d`/`cherrypy`/`chumpy`)
 if command -v python3 >/dev/null 2>&1; then
-  if ! python3 -c "import scipy.sparse" >/dev/null 2>&1; then
-    echo "=== [3b] Auto-healing scipy ABI mismatch (pinning scipy==1.14.1 for NumPy 1.x) ==="
-    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "scipy==1.14.1" || true
+  if ! python3 -c "import numpy as np, scipy.sparse; assert int(np.__version__.split('.')[0]) < 2" >/dev/null 2>&1; then
+    echo "=== [3b] Auto-healing NumPy/SciPy ABI mismatch (pinning numpy==1.26.4 scipy==1.14.1) ==="
+    python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" || true
   fi
   if [[ -f /opt/GVHMR/hmr4d/utils/body_model/body_model.py ]]; then
     sed -i '/^from turtle import forward$/d' /opt/GVHMR/hmr4d/utils/body_model/body_model.py || true
@@ -359,16 +368,23 @@ if "getattr(answer" not in t and old in t:
     open(p, "w", encoding="utf-8").write(t.replace(old, new, 1))
 PYGV
   fi
-  if [[ -f /usr/local/lib/python3.12/dist-packages/chumpy/ch.py ]]; then
-    sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py || true
-  fi
   if [[ -d /opt/GVHMR ]] && ! python3 -c "import wis3d, chumpy, cherrypy, pycolmap" >/dev/null 2>&1; then
     echo "=== [3c] Auto-installing missing GVHMR demo.py helpers (wis3d, cherrypy, chumpy, pycolmap) ==="
-    python3 -m pip install -q --no-cache-dir --break-system-packages cherrypy tensorboardX matplotlib pycolmap || true
+    python3 -m pip install -q --no-cache-dir --break-system-packages --ignore-installed blinker cherrypy tensorboardX matplotlib pycolmap || true
     python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --no-build-isolation wis3d chumpy || true
-    sed -i 's/inspect\.getargspec/inspect.getfullargspec/g' /usr/local/lib/python3.12/dist-packages/chumpy/ch.py 2>/dev/null || true
     python3 -m pip install -q --no-cache-dir --break-system-packages --no-deps --force-reinstall "numpy==1.26.4" "scipy==1.14.1" || true
   fi
+  # Patch legacy chumpy inspect.getargspec across ANY Python 3.11+ dist-packages/site-packages path
+  python3 - <<'PYCH' || true
+import importlib.util, pathlib
+spec = importlib.util.find_spec("chumpy")
+if spec and spec.submodule_search_locations:
+    ch_py = pathlib.Path(list(spec.submodule_search_locations)[0]) / "ch.py"
+    if ch_py.is_file():
+        txt = ch_py.read_text(encoding="utf-8", errors="replace")
+        if "inspect.getargspec" in txt:
+            ch_py.write_text(txt.replace("inspect.getargspec", "inspect.getfullargspec"), encoding="utf-8")
+PYCH
 fi
 
 echo "INIT_WORKER_SLOT_OK slot=${SLOT}"

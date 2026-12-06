@@ -109,10 +109,20 @@ if [[ ! -x /opt/blender/blender ]] || ! /opt/blender/blender --version | grep -q
   mkdir -p /tmp/blender_dl /opt/blender
   cd /tmp/blender_dl
   if [[ ! -f "$TARBALL" ]]; then
-    for BASE_URL in \
-      "https://mirrors.aliyun.com/blender/release/Blender${BLENDER_MAJOR_MINOR}" \
-      "https://mirrors.tuna.tsinghua.edu.cn/blender/release/Blender${BLENDER_MAJOR_MINOR}" \
-      "https://download.blender.org/release/Blender${BLENDER_MAJOR_MINOR}"; do
+    if [[ -n "$INSTALL_PROXY" ]]; then
+      BLENDER_URLS=(
+        "https://mirrors.aliyun.com/blender/release/Blender${BLENDER_MAJOR_MINOR}"
+        "https://mirrors.tuna.tsinghua.edu.cn/blender/release/Blender${BLENDER_MAJOR_MINOR}"
+        "https://download.blender.org/release/Blender${BLENDER_MAJOR_MINOR}"
+      )
+    else
+      BLENDER_URLS=(
+        "https://download.blender.org/release/Blender${BLENDER_MAJOR_MINOR}"
+        "https://mirrors.aliyun.com/blender/release/Blender${BLENDER_MAJOR_MINOR}"
+        "https://mirrors.tuna.tsinghua.edu.cn/blender/release/Blender${BLENDER_MAJOR_MINOR}"
+      )
+    fi
+    for BASE_URL in "${BLENDER_URLS[@]}"; do
       echo "Trying ${BASE_URL}/${TARBALL} ..."
       if wget -q --show-progress --timeout=20 -O "$TARBALL" "${BASE_URL}/${TARBALL}"; then
         break

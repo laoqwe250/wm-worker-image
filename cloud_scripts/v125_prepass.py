@@ -170,6 +170,11 @@ def main() -> int:
         raise SystemExit(f"v125_prepass: Blender not found ({a.blender}); pass --blender or set WM_BLENDER")
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # Never route multi-GB model downloads (VGGT/MoGe-2/OSNet/GVHMR) through metered Static ISP proxies
+    # when invoked manually inside agy-worker/claude-worker (opt out via WM_KEEP_PROXY=1).
+    if env.get("WM_KEEP_PROXY") != "1":
+        for _pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(_pk, None)
     commercial = a.license_mode == "commercial"
     mocap_backend = a.mocap_backend or ("rtmw3d" if commercial else "auto")
     py = a.python

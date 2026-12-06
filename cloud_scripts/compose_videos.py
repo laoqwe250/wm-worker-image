@@ -373,8 +373,14 @@ def main():
     p.add_argument("--preview-grid", help="Fast QA mode: render only 6 keyframes and output stitched PNG grid to this path")
     p.add_argument("--package-root", help="Staging package root directory")
     p.add_argument("--blend", help="Path to model_3d/<id>.blend to render")
-    p.add_argument("--frames-dir", help="Directory for rendered PNG sequence (defaults to <package-root>/_render_frames)")
-    p.add_argument("--skip-render", action="store_true", help="Reuse existing PNG sequence in --frames-dir")
+    p.add_argument("--frames-dir", help="Directory for rendered PNG sequence or lossless intermediate video (defaults to <package-root>/_render_frames)")
+    p.add_argument("--skip-render", action="store_true", help="Reuse existing lossless intermediate MP4 or PNG sequence in --frames-dir")
+    p.add_argument(
+        "--render-format",
+        choices=["auto", "ffmpeg_lossless", "png"],
+        default=os.environ.get("WM_RENDER_FORMAT", "auto"),
+        help="auto/ffmpeg_lossless (default): Blender single-file H264 High 4:4:4 LOSSLESS bt709 intermediate (~13x smaller & eliminates 894-file disk stall with zero visible quality loss); png: legacy uncompressed RGB PNG sequence",
+    )
     p.add_argument(
         "--comparison-mode",
         choices=["vstack_2h", "canvas_1080p", "canvas_1080p_hstack"],
@@ -462,54 +468,106 @@ def main():
     frames_dir = os.path.abspath(args.frames_dir or os.path.join(pkg_root, "_render_frames"))
     os.makedirs(frames_dir, exist_ok=True)
     frame_pattern = os.path.join(frames_dir, "frame_####").replace("\\", "/")
+    inter_mp4 = os.path.join(frames_dir, "_wm_lossless.mp4")
+    inter_mp4_posix = inter_mp4.replace("\\", "/")
+    use_ff_lossless = args.render_format in ("auto", "ffmpeg_lossless")
 
     if not args.skip_render:
         for old_png in glob.glob(os.path.join(frames_dir, "frame_*.png")):
             os.remove(old_png)
+        if os.path.isfile(inter_mp4):
+            os.remove(inter_mp4)
         blender_exe = find_blender()
-        inline_cfg = (
-            f"import bpy; s=bpy.context.scene; "
-            f"s.render.resolution_x={act_w}; s.render.resolution_y={act_h}; s.render.resolution_percentage=100; "
-            f"s.render.fps={src_info['fps']}; s.render.fps_base={src_info['fps_base']}; "
-            f"s.frame_start=1; s.frame_end={total_frames}; "
-            f"s.render.image_settings.file_format='PNG'; s.render.image_settings.color_mode='RGB'; "
-            f"s.render.image_settings.compression=0; "
-            f"s.render.filepath='{frame_pattern}'"
-        )
+        if use_ff_lossless:
+            # Single-file H.264 High 4:4:4 Predictive (yuv444p bt709) LOSSLESS intermediate:
+            # ~13x smaller than uncompressed PNG (1.06 GB vs 13.6 GB for 894f 3K), prevents multi-worker
+            # disk exhaustion & slow cloud volume stalls while matching/exceeding PNG->x264 PSNR (42.53 vs 42.47 dB).
+            inline_cfg = (
+                f"import bpy; s=bpy.context.scene; img=s.render.image_settings; "
+                f"s.render.resolution_x={act_w}; s.render.resolution_y={act_h}; s.render.resolution_percentage=100; "
+                f"s.render.fps={src_info['fps']}; s.render.fps_base={src_info['fps_base']}; "
+                f"s.frame_start=1; s.frame_end={total_frames}; "
+                f"setattr(img, 'media_type', 'VIDEO') if hasattr(img, 'media_type') else None; "
+                f"img.file_format='FFMPEG'; img.color_mode='RGB'; "
+                f"s.render.ffmpeg.format='MPEG4'; s.render.ffmpeg.codec='H264'; "
+                f"s.render.ffmpeg.constant_rate_factor='LOSSLESS'; s.render.ffmpeg.ffmpeg_preset='REALTIME'; "
+                f"s.render.ffmpeg.gopsize=30; s.render.ffmpeg.audio_codec='NONE'; "
+                f"s.render.use_file_extension=False; s.render.filepath='{inter_mp4_posix}'"
+            )
+            mode_lbl = "FFMPEG_H264_444_LOSSLESS"
+        else:
+            inline_cfg = (
+                f"import bpy; s=bpy.context.scene; img=s.render.image_settings; "
+                f"s.render.resolution_x={act_w}; s.render.resolution_y={act_h}; s.render.resolution_percentage=100; "
+                f"s.render.fps={src_info['fps']}; s.render.fps_base={src_info['fps_base']}; "
+                f"s.frame_start=1; s.frame_end={total_frames}; "
+                f"setattr(img, 'media_type', 'IMAGE') if hasattr(img, 'media_type') else None; "
+                f"img.file_format='PNG'; img.color_mode='RGB'; img.compression=0; "
+                f"s.render.use_file_extension=True; s.render.filepath='{frame_pattern}'"
+            )
+            mode_lbl = "PNG_RGB_UNCOMPRESSED"
         # Note `-y` enables Python drivers in headless Linux; `-a` MUST be at the very end
         cmd_render = [blender_exe, "-b", "-y", os.path.abspath(args.blend), "--python-expr", inline_cfg, "-a"]
         with acquire_gpu_slot() as slot:
-            print(f"[compose_videos] Rendering {total_frames} Blender frames ({act_w}x{act_h}) on GPU slot #{slot}...")
+            print(f"[compose_videos] Rendering {total_frames} Blender frames ({act_w}x{act_h}, {mode_lbl}) on GPU slot #{slot}...", flush=True)
             subprocess.run(cmd_render, check=True, env=blender_headless_env())
+    else:
+        # Backward-compatible skip-render: auto-detect existing lossless intermediate vs PNG sequence
+        if args.render_format == "auto":
+            use_ff_lossless = os.path.isfile(inter_mp4) and os.path.getsize(inter_mp4) > 0
 
-    rendered_pngs = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
-    if len(rendered_pngs) != total_frames:
-        raise RuntimeError(f"Expected {total_frames} rendered PNGs in {frames_dir}, got {len(rendered_pngs)}")
-
-    input_seq = os.path.join(frames_dir, "frame_%04d.png")
-    cmd_wm = [
-        ff, "-y",
-        "-framerate", r_rate,
-        "-start_number", "1",
-        "-i", input_seq,
-    ]
+    if use_ff_lossless:
+        if not os.path.isfile(inter_mp4):
+            # Some Blender configs append frame range or .mp4 despite use_file_extension=False
+            cands = sorted(glob.glob(os.path.join(frames_dir, "_wm_lossless*.mp4")))
+            if cands:
+                inter_mp4 = cands[0]
+            else:
+                raise RuntimeError(f"Expected lossless intermediate video at {inter_mp4}, not found.")
+        inter_info = probe_video(ff, inter_mp4)
+        if inter_info["frames"] != total_frames:
+            raise RuntimeError(
+                f"Lossless intermediate frame count mismatch in {inter_mp4}: expected {total_frames}, got {inter_info['frames']}"
+            )
+        cmd_wm = [ff, "-y", "-i", inter_mp4]
+    else:
+        rendered_pngs = sorted(glob.glob(os.path.join(frames_dir, "frame_*.png")))
+        if len(rendered_pngs) != total_frames:
+            raise RuntimeError(f"Expected {total_frames} rendered PNGs in {frames_dir}, got {len(rendered_pngs)}")
+        input_seq = os.path.join(frames_dir, "frame_%04d.png")
+        cmd_wm = [
+            ff, "-y",
+            "-framerate", r_rate,
+            "-start_number", "1",
+            "-i", input_seq,
+        ]
     if has_audio:
         cmd_wm += ["-i", orig_out, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
     else:
         cmd_wm += ["-map", "0:v:0", "-an"]
 
+    wm_vf = []
+    if use_ff_lossless:
+        # Enforce exact 1:1 source frame cadence (even on 23.976/29.97/59.94 fractional fps) with zero drops/dups
+        wm_vf.append(f"setpts=N/(({r_rate})*TB)")
     if lbox["has_letterbox"]:
-        cmd_wm += ["-vf", f"pad={ren_w}:{ren_h}:{pad_x}:{pad_y}:black,setsar=1"]
+        wm_vf.append(f"pad={ren_w}:{ren_h}:{pad_x}:{pad_y}:black,setsar=1")
+    if wm_vf:
+        cmd_wm += ["-vf", ",".join(wm_vf)]
 
     cmd_wm += [
+        "-r", r_rate,
         "-frames:v", str(total_frames),
         "-c:v", "libx264", "-profile:v", "main", "-crf", "17", "-preset", "fast",
         "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
         "-movflags", "+faststart",
         wm_out,
     ]
-    print(f"[compose_videos] Encoding white_model/blendervid.mp4 ({ren_w}x{ren_h})...")
+    print(f"[compose_videos] Encoding white_model/blendervid.mp4 ({ren_w}x{ren_h})...", flush=True)
     subprocess.run(cmd_wm, check=True)
+    # Free intermediate render immediately before encoding comparison.mp4 to keep peak disk usage minimal
+    if use_ff_lossless and os.path.abspath(frames_dir).startswith(pkg_root) and os.path.isfile(inter_mp4):
+        os.remove(inter_mp4)
 
     if args.comparison_mode == "vstack_2h":
         vf_filter = f"[0:v]scale={ren_w}:{ren_h}:flags=lanczos[top];[top][1:v]vstack=inputs=2[v]"

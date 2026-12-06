@@ -177,7 +177,7 @@ def stream_upload_trio(delivery_dir: Path, shot_id: str, rclone_dest: str, repai
         if not fp.is_file():
             raise FileNotFoundError(f"Missing expected delivery file before upload: {fp}")
         subprocess.run(
-            ["rclone", "copyto", str(fp), f"{remote_dir}/{fp.name}", "--transfers", "4"],
+            ["rclone", "copyto", str(fp), f"{remote_dir}/{fp.name}", "--transfers", "4", "--retries", "5", "--low-level-retries", "10"],
             check=True,
             env=direct_network_env(),
         )
@@ -398,6 +398,7 @@ def process_one_shot(
     critic_rounds: int = 2,
     critic_engine: str = "",
     critic_model: str = "",
+    default_license_mode: str = "noncommercial",
 ) -> dict:
     shot_id = task["shot_id"]
     repair = bool(task.get("repair", False))
@@ -487,13 +488,16 @@ def process_one_shot(
                 v125 = run_v125_prepass(
                     shot_id, skill_dir, local_src, scratch_dir / "v125",
                     ctx.get("detected_cut_start_frames") or [1],
-                    str(task.get("license_mode") or "noncommercial"), worker_env,
+                    str(task.get("license_mode") or default_license_mode), worker_env,
                     shot_ws / "v125_prepass.log",
                 )
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
             tier_timeout_sec = {"G1": 720, "G2": 720, "G3": 900, "G4": 1200}.get(tier_code, 900)
+            vspec = ctx.get("video_spec") or {}
+            if max(int(vspec.get("width") or 0), int(vspec.get("height") or 0)) > 1920 or int(vspec.get("frames") or 0) > 600:
+                tier_timeout_sec = int(tier_timeout_sec * 1.5)
             critic_min_score = 80 if tier_code in ("G1", "G2") else 85
 
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125)
@@ -583,6 +587,14 @@ def process_one_shot(
             if rclone_dest:
                 stream_upload_trio(delivery_dir, shot_id, rclone_dest, repair=repair)
                 verified["uploaded_to"] = rclone_dest
+                # Reclaim bulky intermediate files after verified R2 upload so long multi-clip queues never fill disk!
+                for _clean_dir in (staging_dir, scratch_dir / "v125" / "_gvhmr_tmp", shot_tmp):
+                    shutil.rmtree(_clean_dir, ignore_errors=True)
+                if local_src.is_file():
+                    local_src.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(scratch_dir / "v125" / "_gvhmr_tmp", ignore_errors=True)
+                shutil.rmtree(shot_tmp, ignore_errors=True)
 
             verified["status"] = "SUCCESS"
             verified["engine"] = engine
@@ -636,6 +648,7 @@ def main():
     ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.4 MANDATORY Post-Render Visual Inspection + hard-capped rework rounds (-1 = 2 rework rounds / max 3 renders total, then auto-quarantine; NEVER skipped!)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic (e.g. Builder=agy, Critic=claude!)")
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
+    ap.add_argument("--license-mode", choices=["noncommercial", "commercial"], default=os.environ.get("WM_LICENSE_MODE", "noncommercial"), help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")
     args = ap.parse_args()
 
@@ -690,6 +703,7 @@ def main():
                 args.critic_rounds,
                 args.critic_engine,
                 args.critic_model,
+                args.license_mode,
             )
             fut_map[fut] = task["shot_id"]
 

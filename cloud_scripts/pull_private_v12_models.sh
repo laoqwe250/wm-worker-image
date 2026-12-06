@@ -12,18 +12,27 @@
 # ==============================================================================
 set -euo pipefail
 
+# Never route multi-GB private R2 / HuggingFace datacenter model pulls through metered Static ISP proxies!
+if [[ "${WM_KEEP_PROXY:-0}" != "1" ]]; then
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
+fi
+
 REMOTE="${WM_R2_GVHMR_PREFIX:-r2:wm-deliveries/private_models/gvhmr}"
 DEST="${WM_GVHMR_MODELS:-/workspace/wm_cluster/private_models/gvhmr}"
+VGGT_REMOTE="${WM_R2_VGGT_PREFIX:-r2:wm-deliveries/private_models/vggt}"
+VGGT_DEST="${WM_VGGT_MODELS:-$(dirname "$DEST")/vggt}"
 GVHMR_DIR="${WM_GVHMR_DIR:-/opt/GVHMR}"
 RCLONE_CONF="${RCLONE_CONFIG:-/root/.config/rclone/rclone.conf}"
 STRICT=0
+SKIP_VGGT=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --remote) REMOTE="$2"; shift 2 ;;
-    --dest) DEST="$2"; shift 2 ;;
+    --dest) DEST="$2"; VGGT_DEST="$(dirname "$2")/vggt"; shift 2 ;;
     --gvhmr-dir) GVHMR_DIR="$2"; shift 2 ;;
     --strict) STRICT=1; shift ;;
+    --skip-vggt) SKIP_VGGT=1; shift ;;
     *) echo "[v12_models] Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -54,7 +63,19 @@ fi
 mkdir -p "$DEST"
 echo "[v12_models] Syncing ${FILE_CNT} private file(s) from $REMOTE -> $DEST (direct datacenter link, 0 proxy traffic)..."
 rclone --config "$RCLONE_CONF" copy "$REMOTE" "$DEST" \
-  --transfers 8 --checkers 16 --fast-list --stats-one-line --stats 10s
+  --transfers 8 --checkers 16 --fast-list --retries 5 --low-level-retries 10 --stats-one-line --stats 10s
+
+# Optional non-commercial VGGT-1B mirror in private R2 (avoids HuggingFace HTTP 429 when 50-120 pods boot at once!)
+if [[ "$SKIP_VGGT" -eq 0 && "${WM_LICENSE_MODE:-noncommercial}" != "commercial" ]]; then
+  VGGT_CNT="$(rclone --config "$RCLONE_CONF" ls "$VGGT_REMOTE" 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
+  if [[ "${VGGT_CNT:-0}" -gt 0 ]]; then
+    mkdir -p "$VGGT_DEST"
+    echo "[v12_models] Syncing VGGT-1B from private R2 mirror ($VGGT_REMOTE -> $VGGT_DEST)..."
+    rclone --config "$RCLONE_CONF" copy "$VGGT_REMOTE" "$VGGT_DEST" \
+      --transfers 4 --checkers 8 --retries 5 --low-level-retries 10 --stats-one-line --stats 10s || \
+      echo "[v12_models] WARN: VGGT R2 sync failed; camera_solver_v12 will pull from HuggingFace on demand."
+  fi
+fi
 
 # Public (non-gated) GVHMR pretrained checkpoints: fetch from HuggingFace inside the datacenter when missing,
 # verify SHA-256, then mirror back into private R2 so later pods pull everything in one rclone pass.

@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -124,6 +125,7 @@ def run_slice_on_machine(
     critic_engine: str = "",
     r2_direct: bool = False,
     no_pull_media: bool = False,
+    license_mode: str = "noncommercial",
 ) -> list[dict]:
     name = m["name"]
     if not slice_shots:
@@ -193,6 +195,7 @@ def run_slice_on_machine(
         if codex_model.strip():
             worker_cmd += ["--codex-model", shlex.quote(codex_model.strip())]
         worker_cmd += ["--critic-rounds", str(int(critic_rounds))]
+        worker_cmd += ["--license-mode", shlex.quote(license_mode)]
         if critic_engine.strip():
             worker_cmd += ["--critic-engine", shlex.quote(critic_engine.strip())]
         if cfg.get("dual_model_pool"):
@@ -285,6 +288,9 @@ def main():
     ap.add_argument("--codex-model", default="", help="Optional Codex model override")
     ap.add_argument("--critic-rounds", type=int, default=-1, help="V11.4 MANDATORY Post-Render Visual Inspection + hard-capped rework rounds (-1 = max 2 reworks / 3 renders total, then auto-quarantine; NEVER skipped!)")
     ap.add_argument("--critic-engine", default="", choices=["", "agy", "claude", "codex"], help="Optional cross-engine visual critic")
+    ap.add_argument("--license-mode", default="noncommercial", choices=["noncommercial", "commercial"], help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
+    ap.add_argument("--auto-down", action="store_true", help="Automatically backup slots & Terminate ALL RunPod GPU pods to $0.00/hr the instant batch finishes uploading to R2!")
+    ap.add_argument("--pull-r2-mode", default="none", choices=["none", "comparisons", "full", "quarantine"], help="After batch (and --auto-down), automatically pull finished deliveries from Cloudflare R2 via 16-stream rclone & verify SHA-256!")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -355,7 +361,7 @@ def main():
                     run_slice_on_machine,
                     m, slices[i], cfg, out_dir, args.pull_full_trio,
                     args.engine, args.engines, args.claude_model, args.codex_model,
-                    args.critic_rounds, args.critic_engine, r2_direct, no_pull,
+                    args.critic_rounds, args.critic_engine, r2_direct, no_pull, args.license_mode,
                 ): m["name"]
                 for i, m in enumerate(active_machines)
             }
@@ -388,6 +394,21 @@ def main():
             f"  Local QA & CSV directory: {out_dir}\n"
             f"  Generated: {out_dir / 'manifest_v1.csv'} & {out_dir / 'movie_titles_v1.csv'}"
         )
+
+        # Optional unattended billing zero-out: backup slots & Terminate ALL cloud GPU pods immediately!
+        if args.auto_down:
+            print("\n[--auto-down] Backing up slots & terminating ALL RunPod GPU pods to $0.00/hr...", flush=True)
+            mgr = Path(__file__).resolve().parent / "manage_runpod_pods.py"
+            subprocess.run([sys.executable, str(mgr), "--config", str(args.config), "--down"], check=False)
+
+        # Optional zero-egress-fee 16-stream R2 pull + local SHA-256 verification (runs AFTER GPUs are shut down!)
+        if args.pull_r2_mode != "none" and rclone_dest and RCLONE_CONF.is_file():
+            print(f"\n[--pull-r2-mode {args.pull_r2_mode}] Pulling verified deliveries from {rclone_dest} -> {out_dir}...", flush=True)
+            puller = Path(__file__).resolve().parent / "pull_r2_deliveries.py"
+            subprocess.run(
+                [sys.executable, str(puller), "--config", str(args.config), "--mode", args.pull_r2_mode, "--out-dir", str(out_dir)],
+                check=True,
+            )
     finally:
         if temp_extract:
             temp_extract.cleanup()

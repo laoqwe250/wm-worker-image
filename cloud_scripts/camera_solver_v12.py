@@ -934,19 +934,76 @@ class VGGTRunner:
         self.device = "cuda"
         self.dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
         t0 = time.time()
-        try:
-            model = VGGT.from_pretrained(model_id)
-        except Exception as e:  # noqa: BLE001 - loud, then explicit second documented path
-            _log(f"VGGT.from_pretrained({model_id!r}) failed: {e!r}; trying hf_hub_download(model.pt) "
-                 f"+ load_state_dict (README manual path)")
-            from huggingface_hub import hf_hub_download
+
+        def _load_state_dict_safe(ckpt_path: str):
             try:
-                ckpt = hf_hub_download(model_id, "model.pt")
-            except Exception as e2:  # noqa: BLE001
-                raise RuntimeError(f"cannot load VGGT checkpoint {model_id}: from_pretrained -> {e!r}; "
-                                   f"hf_hub_download -> {e2!r} (gated repo? set HF_TOKEN)") from e2
-            model = VGGT()
-            model.load_state_dict(torch.load(ckpt, map_location="cpu"))
+                return torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            except Exception as _wl_err:
+                _log(f"torch.load(weights_only=True) on {ckpt_path} failed ({type(_wl_err).__name__}); retrying trusted weights_only=False")
+                return torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+        # Prefer pre-synced private R2 local checkpoint if present (0 HuggingFace traffic across 100+ pods!)
+        local_ckpt = os.environ.get("WM_VGGT_LOCAL_CKPT", "").strip()
+        if not local_ckpt and model_id == "facebook/VGGT-1B":
+            default_r2_ckpt = "/workspace/wm_cluster/private_models/vggt/model.pt"
+            if os.path.isfile(default_r2_ckpt) and os.path.getsize(default_r2_ckpt) > 100_000_000:
+                local_ckpt = default_r2_ckpt
+
+        # Serialize first-time HF cache writes across concurrent workers on 32GB/48GB GPUs (POSIX flock)
+        lock_fh = None
+        if os.name == "posix" and not local_ckpt:
+            try:
+                import fcntl
+                lock_fh = open("/tmp/wm_vggt_download.lock", "a+", encoding="utf-8")
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                lock_fh = None
+
+        model = None
+        try:
+            if local_ckpt and os.path.isfile(local_ckpt):
+                _log(f"Loading VGGT from local pre-synced checkpoint: {local_ckpt}")
+                model = VGGT()
+                model.load_state_dict(_load_state_dict_safe(local_ckpt))
+            else:
+                last_err = None
+                for attempt in range(1, 4):
+                    try:
+                        model = VGGT.from_pretrained(model_id)
+                        break
+                    except Exception as e:  # noqa: BLE001 - loud, then explicit retry + documented manual path
+                        last_err = e
+                        _log(f"VGGT.from_pretrained({model_id!r}) attempt {attempt}/3 failed: {e!r}")
+                        if attempt < 3:
+                            time.sleep(2.0 * (3 ** (attempt - 1)))
+                if model is None:
+                    _log(f"Trying hf_hub_download({model_id!r}, 'model.pt') + load_state_dict (README manual path)")
+                    from huggingface_hub import hf_hub_download
+                    ckpt = None
+                    last_err2 = None
+                    for attempt in range(1, 4):
+                        try:
+                            ckpt = hf_hub_download(model_id, "model.pt")
+                            break
+                        except Exception as e2:  # noqa: BLE001
+                            last_err2 = e2
+                            if attempt < 3:
+                                time.sleep(2.0 * (3 ** (attempt - 1)))
+                    if ckpt is None:
+                        raise RuntimeError(
+                            f"cannot load VGGT checkpoint {model_id}: from_pretrained -> {last_err!r}; "
+                            f"hf_hub_download -> {last_err2!r} (gated repo? set HF_TOKEN or mirror to R2)"
+                        ) from last_err2
+                    model = VGGT()
+                    model.load_state_dict(_load_state_dict_safe(ckpt))
+        finally:
+            if lock_fh is not None:
+                try:
+                    import fcntl
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_fh.close()
         self.model = model.to(self.device).eval()
         _log(f"VGGT loaded {model_id} in {time.time() - t0:.1f}s dtype={self.dtype}")
 

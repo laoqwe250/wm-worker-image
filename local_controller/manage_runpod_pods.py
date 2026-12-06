@@ -337,6 +337,22 @@ def cmd_up(
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Updated {cfg_path} with {live_count} live SSH endpoint(s).")
 
+    unproxied_agy = [
+        f"{m['name']}({m['slot']})"
+        for m in cfg["machines"][:len(launched_ids)]
+        if m.get("ssh_host")
+        and (m.get("engine") or cfg.get("default_engine") or "agy") == "agy"
+        and not m.get("gemini_api_key", "").strip()
+        and not m.get("static_isp_proxy", "").strip()
+    ]
+    if unproxied_agy:
+        print(
+            f"[ANTI-BAN WARN] {len(unproxied_agy)} live agy OAuth slot(s) have NO static_isp_proxy configured: "
+            f"{', '.join(unproxied_agy[:8])}{'...' if len(unproxied_agy) > 8 else ''}. "
+            "Import dedicated 1:1 Static Residential ISP proxies via fingerprint_browser/bulk_import_accounts.py before signing in Google AI Ultra accounts!",
+            flush=True,
+        )
+
     if not skip_deploy and live_count > 0:
         time.sleep(6.0)
         deployer = cfg_path.parent / "local_controller" / "deploy_two_machines.py"

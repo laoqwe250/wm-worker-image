@@ -55,17 +55,18 @@ fi
 
 echo "=== [V8.0 Worker 3/4] Lean GPU RTMW3D-X Mocap & QA Python Stack ==="
 NEED_PIP=0
-python3 -c "import rtmlib, onnxruntime as ort, cv2, PIL, numpy, scipy, zstandard; assert 'CUDAExecutionProvider' in ort.get_available_providers()" 2>/dev/null || NEED_PIP=1
+python3 -c "import rtmlib, onnxruntime as ort, cv2, PIL, numpy as np, scipy.sparse, zstandard; assert int(np.__version__.split('.')[0]) < 2 and 'CUDAExecutionProvider' in ort.get_available_providers()" 2>/dev/null || NEED_PIP=1
 if [[ "$NEED_PIP" -eq 1 ]]; then
   python3 -m pip install --no-cache-dir --upgrade --break-system-packages \
-    rtmlib opencv-python-headless pillow numpy scipy zstandard 2>/dev/null \
+    rtmlib opencv-python-headless pillow "numpy==1.26.4" "scipy==1.14.1" zstandard 2>/dev/null \
     || python3 -m pip install --no-cache-dir --upgrade \
-    rtmlib opencv-python-headless pillow numpy scipy zstandard
+    rtmlib opencv-python-headless pillow "numpy==1.26.4" "scipy==1.14.1" zstandard
   # CRITICAL: rtmlib installs CPU-only `onnxruntime` which shadows `onnxruntime-gpu`!
   # Always uninstall CPU onnxruntime and force-install onnxruntime-gpu so CUDAExecutionProvider is guaranteed!
   python3 -m pip uninstall -y --break-system-packages onnxruntime 2>/dev/null || python3 -m pip uninstall -y onnxruntime || true
   python3 -m pip install --no-cache-dir --force-reinstall --no-deps --break-system-packages onnxruntime-gpu 2>/dev/null \
     || python3 -m pip install --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu
+  python3 -m pip install --no-cache-dir --force-reinstall --no-deps --break-system-packages "numpy==1.26.4" "scipy==1.14.1" 2>/dev/null || true
 fi
 
 echo "=== [V8.0 Worker 4/4] GPU CUDA + Fast ONNX Prefetch + Headless Blender EGL Smoke Verification ==="

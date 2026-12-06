@@ -15,7 +15,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-EXPECTED_KEYRING_SHA = "402bb0ec46f5ca5b02f009a7e5ecd5603287c4c47530e5dfeafa7a85c345786e"
+# Empty gnome-keyring template is ~100 bytes; real OAuth-authenticated keyrings are larger
+EMPTY_KEYRING_MAX_BYTES = 180
 LOCAL_SKILLS = Path(r"C:\Users\111\.gemini\config\skills")
 CLUSTER = Path(r"C:\Users\111\.gemini\antigravity\scratch\white-model-cloud-cluster")
 CLOUD_SKILL = CLUSTER / "cloud_skill"
@@ -76,9 +77,21 @@ def main():
                 tf.extractall(tmp_p, filter="fully_trusted")
             kr_fp = tmp_p / slot_name / "keyrings" / "login.keyring"
             assert kr_fp.is_file(), f"login.keyring missing in {s_tar}"
-            pre_sha = hashlib.sha256(kr_fp.read_bytes()).hexdigest().lower()
-            if slot_name == "slot_01":
-                assert pre_sha == EXPECTED_KEYRING_SHA, f"Pre-repack slot_01 keyring mismatch: {pre_sha}"
+            kr_bytes = kr_fp.read_bytes()
+            assert len(kr_bytes) > 0, f"login.keyring is 0 bytes in {s_tar}"
+            pre_sha = hashlib.sha256(kr_bytes).hexdigest().lower()
+            # Never pin one hardcoded SHA (breaks whenever the user switches accounts or refreshes OAuth tokens!).
+            # Instead, enforce exact post_sha == pre_sha across EVERY slot_01..slot_150 and warn only if NO auth files exist.
+            jetski_p = tmp_p / slot_name / "dot_gemini" / "antigravity-cli" / "jetski_state.pbtxt"
+            claude_cred = tmp_p / slot_name / "dot_claude" / ".credentials.json"
+            codex_cred = tmp_p / slot_name / "dot_codex" / "auth.json"
+            has_any_auth = (
+                len(kr_bytes) > EMPTY_KEYRING_MAX_BYTES
+                or (jetski_p.is_file() and jetski_p.stat().st_size > 150)
+                or (claude_cred.is_file() and claude_cred.stat().st_size > 10)
+                or (codex_cred.is_file() and codex_cred.stat().st_size > 10)
+            )
+            auth_note = "" if has_any_auth else " [WARN: no cached OAuth creds — sign in with one_click_oauth_bind.py]"
 
             slot_skills = tmp_p / slot_name / "dot_gemini" / "config" / "skills"
             slot_skills.mkdir(parents=True, exist_ok=True)
@@ -107,7 +120,7 @@ def main():
                 names = tf_chk.getnames()
                 assert any(n.endswith("fast_preview.py") for n in names), f"fast_preview.py missing from {s_tar.name}!"
             shutil.copy2(new_tar, s_tar)
-            print(f"[4/5] Repacked {s_tar.name} ({s_tar.stat().st_size} bytes) | login.keyring SHA-256 VERIFIED: {post_sha} ({len(kr_member)}B)")
+            print(f"[4/5] Repacked {s_tar.name} ({s_tar.stat().st_size} bytes) | login.keyring SHA-256 VERIFIED: {post_sha} ({len(kr_member)}B){auth_note}")
 
     # 4b. Also export account-agnostic V11 portable worker bundle (zero OAuth/slot/user-path coupling!)
     portable_tar = CLUSTER / "persisted_slots" / "v8_portable_worker_kit.tar.gz"

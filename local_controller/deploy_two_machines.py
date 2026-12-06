@@ -101,6 +101,47 @@ def run_remote(client: paramiko.SSHClient, cmd: str, prefix: str) -> tuple[int, 
     return rc, "\n".join(out_lines)
 
 
+def _tar_auth_score(tar_path: Path, slot: str) -> tuple[int, bool]:
+    """Return (keyring_bytes, has_cli_creds) inside a slot_XX.tar.gz so --backup-slots never clobbers a signed-in slot with an empty one."""
+    if not tar_path.is_file() or tar_path.stat().st_size == 0:
+        return 0, False
+    kr_len = 0
+    has_creds = False
+    try:
+        with tarfile.open(tar_path, "r:gz") as tf:
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                nm = m.name.lstrip("./")
+                if nm == f"{slot}/keyrings/login.keyring":
+                    kr_len = int(m.size)
+                elif nm in (f"{slot}/dot_claude/.credentials.json", f"{slot}/dot_codex/auth.json") and m.size > 10:
+                    has_creds = True
+                elif nm == f"{slot}/dot_gemini/antigravity-cli/jetski_state.pbtxt" and m.size > 150:
+                    has_creds = True
+                elif nm == f"{slot}/dot_claude/.claude.json" and m.size > 400:
+                    has_creds = True
+    except Exception:
+        return 0, False
+    return kr_len, (kr_len > 180 or has_creds)
+
+
+def _is_agy_auth_ready(out: str) -> bool:
+    """Detect real agy-worker auth success without false-positiving on the echoed prompt word 'READY'."""
+    compact = out.replace(" ", "")
+    if '"status":"SUCCESS"' in compact:
+        return True
+    low = out.lower()
+    bad_markers = (
+        "select login", "authorization code", "accounts.google.com/o/oauth2",
+        "please login", "not authenticated", "unauthenticated", "unauthorized",
+        "invalid api key", "login required",
+    )
+    if any(b in low for b in bad_markers):
+        return False
+    return any(ln.strip() == "READY" for ln in out.splitlines())
+
+
 def provision_one_machine(
     m: dict,
     bundle_bytes: bytes,
@@ -108,6 +149,8 @@ def provision_one_machine(
     skip_bootstrap: bool,
     seal_image: bool,
     backup_slots_only: bool,
+    force_backup: bool = False,
+    reset_auth: bool = False,
 ) -> dict:
     name = m["name"]
     slot = m["slot"]
@@ -130,11 +173,41 @@ def provision_one_machine(
             )
             if rc != 0:
                 raise RuntimeError(f"Failed to pack remote slot {persist_root}/slots/{slot}")
+            tmp_local_tar = local_slot_dir / f"{slot}.tar.gz.downloading"
             sftp = client.open_sftp()
-            sftp.get(remote_tar, str(local_slot_tar))
+            sftp.get(remote_tar, str(tmp_local_tar))
             sftp.close()
             run_remote(client, f"rm -f {remote_tar}", name)
-            return {"name": name, "slot": slot, "status": "SLOT_BACKED_UP", "local_backup": str(local_slot_tar)}
+            old_kr, old_auth = _tar_auth_score(local_slot_tar, slot)
+            new_kr, new_auth = _tar_auth_score(tmp_local_tar, slot)
+            if old_auth and (not new_auth) and (not force_backup):
+                tmp_local_tar.unlink(missing_ok=True)
+                print(
+                    f"[{name}] [ANTI-CLOBBER] Refusing to overwrite signed-in {local_slot_tar.name} "
+                    f"(local keyring={old_kr}B) with unauthenticated remote slot (remote keyring={new_kr}B). "
+                    f"Pass --force-backup to override.",
+                    flush=True,
+                )
+                return {
+                    "name": name,
+                    "slot": slot,
+                    "status": "SKIP_EMPTY_OVERWRITE",
+                    "local_keyring_bytes": old_kr,
+                    "remote_keyring_bytes": new_kr,
+                }
+            if local_slot_tar.is_file():
+                bak_tar = local_slot_dir / f"{slot}.tar.gz.bak"
+                import shutil
+                shutil.copy2(local_slot_tar, bak_tar)
+            tmp_local_tar.replace(local_slot_tar)
+            return {
+                "name": name,
+                "slot": slot,
+                "status": "SLOT_BACKED_UP",
+                "local_backup": str(local_slot_tar),
+                "keyring_bytes": new_kr,
+                "authenticated": new_auth,
+            }
 
         sftp = client.open_sftp()
         try:
@@ -222,18 +295,31 @@ def provision_one_machine(
             slot_cmd_parts += ["--openai-api-key", shlex.quote(m["openai_api_key"].strip())]
         if m.get("openai_base_url", "").strip():
             slot_cmd_parts += ["--openai-base-url", shlex.quote(m["openai_base_url"].strip())]
+        if reset_auth:
+            slot_cmd_parts.append("--reset-auth")
 
         rc, slot_out = run_remote(client, " ".join(slot_cmd_parts), name)
         if rc != 0:
             raise RuntimeError("init_worker_slot.sh failed")
 
+        # Pull private gated V12 SMPL/SMPL-X + GVHMR checkpoints from private Cloudflare R2 (0 proxy traffic, non-fatal if pending!)
+        v12_models_ready = False
+        if has_rclone_conf:
+            _, v12_out = run_remote(
+                client,
+                f"[ -f /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh ] && "
+                f"bash /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh --dest {shlex.quote(persist_root + '/private_models/gvhmr')} || true",
+                name,
+            )
+            v12_models_ready = "V12_PRIVATE_MODELS_READY" in v12_out
+
         # Check headless auth readiness across ALL 3 engines (agy + claude + codex)
         _, agy_out = run_remote(
             client,
-            '/usr/local/bin/agy-worker -p "Reply with exactly READY" --output-format json 2>&1 || true',
+            'timeout 25 /usr/local/bin/agy-worker -p "Reply with exactly READY" --output-format json 2>&1 || true',
             name,
         )
-        agy_ready = '"status":"SUCCESS"' in agy_out.replace(" ", "") or "READY" in agy_out
+        agy_ready = _is_agy_auth_ready(agy_out)
 
         _, claude_out = run_remote(
             client,
@@ -258,6 +344,7 @@ def provision_one_machine(
             "ssh": f"ssh -p {m.get('ssh_port', 22)} {m.get('ssh_user', 'root')}@{m['ssh_host']}",
             "status": "READY" if any_ready else "NEEDS_ONE_TIME_OAUTH",
             "auth_ready": any_ready,
+            "v12_gvhmr_models": v12_models_ready,
             "engines_ready": {
                 "agy": agy_ready,
                 "claude": claude_ready,
@@ -275,6 +362,8 @@ def main():
     ap.add_argument("--skip-bootstrap", action="store_true", help="Skip base software install (when booting from saved custom image)")
     ap.add_argument("--seal-image", action="store_true", help="Purge auth tokens before saving template image")
     ap.add_argument("--backup-slots", action="store_true", help="Pull Linux encrypted slot_XX auth folder before terminating non-Network-Volume pods")
+    ap.add_argument("--force-backup", action="store_true", help="Allow --backup-slots to overwrite a signed-in local slot with an unauthenticated remote one")
+    ap.add_argument("--reset-auth", action="store_true", help="Purge cached remote OAuth/keyring tokens before re-binding a new account on the target slot")
     args = ap.parse_args()
 
     project_root = Path(__file__).resolve().parent.parent
@@ -296,6 +385,8 @@ def main():
                 eff_skip_bootstrap,
                 args.seal_image,
                 args.backup_slots,
+                args.force_backup,
+                args.reset_auth,
             ): m["name"]
             for m in machines
         }
@@ -309,7 +400,7 @@ def main():
     print("\n=== DEPLOYMENT SUMMARY ===")
     print(json.dumps(results, ensure_ascii=False, indent=2))
     for r in results:
-        if r.get("status") in ("SKIPPED", "ERROR", "SLOT_BACKED_UP") or not r.get("slot") or not r.get("ssh"):
+        if r.get("status") in ("SKIPPED", "ERROR", "SLOT_BACKED_UP", "SKIP_EMPTY_OVERWRITE") or not r.get("slot") or not r.get("ssh"):
             continue
         eng_map = r.get("engines_ready") or {}
         missing = [k for k in ("agy", "claude", "codex") if not eng_map.get(k)]
