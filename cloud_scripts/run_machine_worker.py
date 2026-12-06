@@ -435,7 +435,7 @@ def process_one_shot(
     #   - Separate crash budget (max 1 transient crash retry) so total attempts NEVER exceed 4!
     #   - Per-attempt hard timeout by tier (G1/G2: 12m, G3: 15m, G4: 20m) prevents inner agent thrashing!
     #   - If STILL rejected after 2 visual rework rounds -> immediately QUARANTINE (never block other clips or loop!)
-    max_rework_rounds = 2 if critic_rounds < 0 else min(2, max(1, critic_rounds))
+    max_rework_rounds = 2 if critic_rounds < 0 else min(2, max(0, critic_rounds))
     max_crash_retries = min(1, max(0, max_retries))
     rework_used = 0
     crash_used = 0
@@ -448,38 +448,74 @@ def process_one_shot(
     worker_env["TMPDIR"] = str(shot_tmp)
     worker_env["TEMP"] = str(shot_tmp)
     worker_env["TMP"] = str(shot_tmp)
+    # Cap OpenMP/OpenBLAS/Torch CPU threads to real container cgroup quota (prevents 120-thread spinlock thrashing on RunPod)
+    _cg_cpus = float(os.cpu_count() or 4)
+    try:
+        _cm = Path("/sys/fs/cgroup/cpu.max")
+        _cq = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        _cp = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if _cm.is_file():
+            _parts = _cm.read_text(encoding="utf-8").strip().split()
+            if len(_parts) >= 2 and _parts[0] != "max" and int(_parts[1]) > 0:
+                _cg_cpus = min(_cg_cpus, int(_parts[0]) / float(int(_parts[1])))
+        elif _cq.is_file() and _cp.is_file():
+            _q, _p = int(_cq.read_text(encoding="utf-8").strip()), int(_cp.read_text(encoding="utf-8").strip())
+            if _q > 0 and _p > 0:
+                _cg_cpus = min(_cg_cpus, _q / float(_p))
+    except (OSError, ValueError):
+        pass
+    _tcap = str(max(2, min(6, int(round(_cg_cpus * 0.45)))))
+    for _tk in (
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
+        "OPENCV_NUM_THREADS", "RAYON_NUM_THREADS", "TORCH_NUM_THREADS",
+    ):
+        worker_env.setdefault(_tk, _tcap)
+    worker_env.setdefault("WM_BLENDER_THREADS", str(max(2, min(4, int(round(_cg_cpus / 3.0))))))
 
     while True:
         attempt += 1
         try:
             if not repair_feedback:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                for d in ("comparison", "target", "white_model", "model_3d", "meta"):
-                    (staging_dir / d).mkdir(parents=True, exist_ok=True)
-                scratch_dir.mkdir(parents=True, exist_ok=True)
-                delivery_dir.mkdir(parents=True, exist_ok=True)
+                _existing_blend = staging_dir / "model_3d" / f"{shot_id}.blend"
+                _has_built_blend = _existing_blend.is_file() and _existing_blend.stat().st_size > 200_000
+                _has_prep = (scratch_dir / "shot_context.json").is_file() and (staging_dir / "target" / "original.mp4").is_file()
+                if _has_built_blend and _has_prep:
+                    for d in ("comparison", "target", "white_model", "model_3d", "meta"):
+                        (staging_dir / d).mkdir(parents=True, exist_ok=True)
+                    delivery_dir.mkdir(parents=True, exist_ok=True)
+                    local_src = scratch_dir / f"input{source_video.suffix.lower()}"
+                    if not local_src.is_file():
+                        shutil.copy2(source_video, local_src)
+                    print(f"[{shot_id}] Preserving existing built .blend ({_existing_blend.stat().st_size} B) on resume/retry", flush=True)
+                else:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    for d in ("comparison", "target", "white_model", "model_3d", "meta"):
+                        (staging_dir / d).mkdir(parents=True, exist_ok=True)
+                    scratch_dir.mkdir(parents=True, exist_ok=True)
+                    delivery_dir.mkdir(parents=True, exist_ok=True)
 
-                local_src = scratch_dir / f"input{source_video.suffix.lower()}"
-                if not local_src.is_file():
-                    shutil.copy2(source_video, local_src)
+                    local_src = scratch_dir / f"input{source_video.suffix.lower()}"
+                    if not local_src.is_file():
+                        shutil.copy2(source_video, local_src)
 
-                prep_script = skill_dir / "scripts" / "prep_shot.py"
-                prep_cmd = [
-                    sys.executable, str(prep_script),
-                    "--source", str(local_src),
-                    "--staging", str(staging_dir),
-                    "--scratch", str(scratch_dir),
-                    "--id", shot_id,
-                ]
-                if task.get("tier"):
-                    prep_cmd += ["--tier", str(task["tier"])]
-                subprocess.run(
-                    prep_cmd,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    env=worker_env,
-                )
+                    prep_script = skill_dir / "scripts" / "prep_shot.py"
+                    prep_cmd = [
+                        sys.executable, str(prep_script),
+                        "--source", str(local_src),
+                        "--staging", str(staging_dir),
+                        "--scratch", str(scratch_dir),
+                        "--id", shot_id,
+                    ]
+                    if task.get("tier"):
+                        prep_cmd += ["--tier", str(task["tier"])]
+                    subprocess.run(
+                        prep_cmd,
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=worker_env,
+                    )
             else:
                 local_src = scratch_dir / f"input{source_video.suffix.lower()}"
             ctx = json.loads((scratch_dir / "shot_context.json").read_text(encoding="utf-8"))
@@ -494,13 +530,26 @@ def process_one_shot(
             tier_prof = ctx.get("tier_profile") or {}
             tier_code = tier_prof.get("tier_code", "G2")
             qa_sheets = int((tier_prof.get("strategy") or {}).get("qa_max_sheets", 3))
-            tier_timeout_sec = {"G1": 720, "G2": 720, "G3": 900, "G4": 1200}.get(tier_code, 900)
+            tier_timeout_sec = {"G1": 1200, "G2": 1500, "G3": 1800, "G4": 2400}.get(tier_code, 1500)
             vspec = ctx.get("video_spec") or {}
             if max(int(vspec.get("width") or 0), int(vspec.get("height") or 0)) > 1920 or int(vspec.get("frames") or 0) > 600:
                 tier_timeout_sec = int(tier_timeout_sec * 1.5)
             critic_min_score = 80 if tier_code in ("G1", "G2") else 85
 
             prompt = build_agent_prompt(shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125)
+            if not repair_feedback:
+                _prev_scripts = sorted(
+                    [p.name for p in scratch_dir.glob("*.py") if p.stat().st_size > 2000]
+                )
+                _prev_blend = staging_dir / "model_3d" / f"{shot_id}.blend"
+                _prev_blend_ok = _prev_blend.is_file() and _prev_blend.stat().st_size > 200_000
+                if _prev_scripts or _prev_blend_ok:
+                    _bnote = f"且已有主工程 `{_prev_blend}` ({_prev_blend.stat().st_size // 1024} KB)" if _prev_blend_ok else ""
+                    prompt += (
+                        f"\n\n【断点续跑提示（第 {attempt} 次尝试）】\n"
+                        f"上一轮在 `{scratch_dir}` 已写好脚本: `{_prev_scripts}` {_bnote}。"
+                        "**禁止从零重写！** 请直接复用/执行已有 `build_*.py`（如有 `fast_preview/` 或 `audit_report.json` 先快速核查修复残留缺陷），立即推进至 `AUDIT_REDLINES_OK` → 唯一 1 次 1080p 渲染 → `export_scene_json.py` → `PACK_AND_CHECK_OK` → `QA_COMPARE_OK`！\n"
+                    )
             if repair_feedback:
                 prompt += (
                     f"\n\n【定向返工指令（第 {rework_used}/{max_rework_rounds} 轮，硬上限 {max_rework_rounds} 轮后熔断隔离！）】\n"
@@ -606,7 +655,11 @@ def process_one_shot(
             return verified
 
         except Exception as exc:
-            last_err = str(exc)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                _prog = exc.cmd[0] if isinstance(exc.cmd, (list, tuple)) and exc.cmd else str(exc.cmd)[:80]
+                last_err = f"Command '{_prog}' timed out after {exc.timeout}s"
+            else:
+                last_err = str(exc)[:600]
             print(f"[{shot_id}] Attempt #{attempt} ({engine}) crashed/timed out: {last_err}", file=sys.stderr, flush=True)
             if crash_used < max_crash_retries:
                 crash_used += 1

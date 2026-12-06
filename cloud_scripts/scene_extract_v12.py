@@ -36,6 +36,15 @@ import sys
 import time
 from pathlib import Path
 
+# Prevent 120-thread OpenBLAS/OpenMP futex spinlocks on cgroup-throttled cloud hosts (must run before numpy/cv2/torch)
+if (os.cpu_count() or 0) > 16:
+    for _tk in (
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
+        "OPENCV_NUM_THREADS", "TORCH_NUM_THREADS",
+    ):
+        os.environ.setdefault(_tk, "6")
+
 import numpy as np
 
 SCRIPT_DIR = Path(__file__).resolve().parent

@@ -171,6 +171,30 @@ def main() -> int:
         raise SystemExit(f"v125_prepass: Blender not found ({a.blender}); pass --blender or set WM_BLENDER")
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # Prevent 120-thread OpenMP/OpenBLAS futex spinlock storms inside cgroup-throttled cloud containers
+    # (e.g. RunPod 120-thread host with 12-vCPU cgroup quota -> 10x slowdown on VGGT/SVD/GVHMR!).
+    _cg_cpus = float(os.cpu_count() or 4)
+    try:
+        _cm = Path("/sys/fs/cgroup/cpu.max")
+        _cq = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        _cp = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if _cm.is_file():
+            _parts = _cm.read_text(encoding="utf-8").strip().split()
+            if len(_parts) >= 2 and _parts[0] != "max" and int(_parts[1]) > 0:
+                _cg_cpus = min(_cg_cpus, int(_parts[0]) / float(int(_parts[1])))
+        elif _cq.is_file() and _cp.is_file():
+            _q, _p = int(_cq.read_text(encoding="utf-8").strip()), int(_cp.read_text(encoding="utf-8").strip())
+            if _q > 0 and _p > 0:
+                _cg_cpus = min(_cg_cpus, _q / float(_p))
+    except (OSError, ValueError):
+        pass
+    _tcap = str(max(2, min(6, int(round(_cg_cpus * 0.5)))))
+    for _tk in (
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
+        "OPENCV_NUM_THREADS", "RAYON_NUM_THREADS", "TORCH_NUM_THREADS",
+    ):
+        env.setdefault(_tk, _tcap)
     # Never route multi-GB model downloads (VGGT/MoGe-2/OSNet/GVHMR) through metered Static ISP proxies
     # when invoked manually inside agy-worker/claude-worker (opt out via WM_KEEP_PROXY=1).
     if env.get("WM_KEEP_PROXY") != "1":

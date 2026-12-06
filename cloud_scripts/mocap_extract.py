@@ -35,6 +35,15 @@ import sys
 import time
 import urllib.request
 
+# Prevent 120-thread OpenMP/OpenBLAS futex spinlocks on cgroup-throttled cloud hosts (must run before cv2/numpy/torch)
+if (os.cpu_count() or 0) > 16:
+    for _tk in (
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS",
+        "OPENCV_NUM_THREADS", "TORCH_NUM_THREADS",
+    ):
+        os.environ.setdefault(_tk, "6")
+
 from contextlib import nullcontext
 import cv2
 import numpy as np
@@ -795,13 +804,45 @@ def main():
         moge_lens = scene_geometry.get("estimated_lens_mm_36") if isinstance(scene_geometry, dict) else None
         gv_ctx = acquire_gpu_slot() if args.device == "cuda" else nullcontext(0)
         with gv_ctx:
-            gvhmr_by_track, camera_world_track = mv12.run_gvhmr_fusion_pass(
-                args.video, out_dir=out_dir, ranked_tracks=ranked, meta=meta,
-                gvhmr_dir=args.gvhmr_dir, models_dir=args.gvhmr_models,
-                max_tracks=args.gvhmr_max_tracks, static_cam=args.static_cam,
-                focal_mm=moge_lens, device=args.device,
-            )
-        mocap_backend_used = "gvhmr+rtmw3d"
+            try:
+                gvhmr_by_track, camera_world_track = mv12.run_gvhmr_fusion_pass(
+                    args.video, out_dir=out_dir, ranked_tracks=ranked, meta=meta,
+                    gvhmr_dir=args.gvhmr_dir, models_dir=args.gvhmr_models,
+                    max_tracks=args.gvhmr_max_tracks, static_cam=args.static_cam,
+                    focal_mm=moge_lens, device=args.device,
+                )
+                mocap_backend_used = "gvhmr+rtmw3d"
+            except RuntimeError as gv_err:
+                err_txt = str(gv_err)
+                vo_crash = any(k in err_txt for k in ("simple_vo", "cv2_matcher", "knnMatch", "miniflann", "dpvo"))
+                recovered = False
+                if vo_crash and not args.static_cam:
+                    print(
+                        f"[mocap_extract] WARNING: GVHMR VO failed (e.g. dark/low-texture frame); "
+                        f"retrying GVHMR with static_cam=True (-s) to preserve SMPL betas & foot contacts...",
+                        flush=True,
+                    )
+                    try:
+                        gvhmr_by_track, camera_world_track = mv12.run_gvhmr_fusion_pass(
+                            args.video, out_dir=out_dir, ranked_tracks=ranked, meta=meta,
+                            gvhmr_dir=args.gvhmr_dir, models_dir=args.gvhmr_models,
+                            max_tracks=args.gvhmr_max_tracks, static_cam=True,
+                            focal_mm=moge_lens, device=args.device,
+                        )
+                        mocap_backend_used = "gvhmr_static_vo_fallback+rtmw3d"
+                        recovered = True
+                    except RuntimeError as gv_err2:
+                        gv_err = gv_err2
+                if not recovered:
+                    if args.mocap_backend == "gvhmr":
+                        raise
+                    print(
+                        f"[mocap_extract] WARNING: GVHMR fusion failed in auto mode "
+                        f"({str(gv_err).splitlines()[0]}); preserving RTMW3D-X + BoT-SORT + MoGe-2 output!",
+                        flush=True,
+                    )
+                    gvhmr_by_track, camera_world_track = {}, None
+                    mocap_backend_used = "rtmw3d"
 
     # Build smoothed per-track output (keep top 28 tracks so ALL close-up S1 & S2 crowd guests are preserved!)
     FACE_KEY_IDXS = (31, 50, 23, 39, 71, 77)  # chin, nose_bridge, r_jaw, l_jaw, r_mouth, l_mouth (COCO-WholeBody 23..90)

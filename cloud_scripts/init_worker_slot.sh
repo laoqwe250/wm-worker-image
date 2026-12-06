@@ -406,4 +406,48 @@ if spec and spec.submodule_search_locations:
 PYCH
 fi
 
+# Install cgroup-aware /usr/local/bin/blender wrapper (Blender uses Intel TBB and IGNORES OMP_NUM_THREADS,
+# spawning 120+ OS threads per process on EPYC hosts and triggering 58%+ Linux CFS throttling!).
+if [[ -L /usr/local/bin/blender ]]; then
+  _REAL_BL="$(readlink -f /usr/local/bin/blender)"
+  if [[ -x "${_REAL_BL}" && "${_REAL_BL}" != "/usr/local/bin/blender" ]]; then
+    cat > /usr/local/bin/blender.wrapper.tmp <<WRAP
+#!/usr/bin/env bash
+has_t=0
+for arg in "\$@"; do
+  case "\$arg" in
+    -t|--threads|-t[0-9]*|--threads=*) has_t=1; break ;;
+    --) break ;;
+  esac
+done
+if [[ "\$has_t" -eq 0 ]]; then
+  tcap="\${WM_BLENDER_THREADS:-}"
+  if [[ -z "\$tcap" ]]; then
+    cg_cpus="\$(nproc 2>/dev/null || echo 4)"
+    if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+      read -r q p _ < /sys/fs/cgroup/cpu.max
+      if [[ "\$q" != "max" ]] && [[ "\${p:-0}" -gt 0 ]] 2>/dev/null; then
+        cg_cpus=\$(( (q + p/2) / p ))
+      fi
+    elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then
+      q="\$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)"
+      p="\$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
+      if [[ "\${q:-0}" -gt 0 && "\${p:-0}" -gt 0 ]] 2>/dev/null; then
+        cg_cpus=\$(( (q + p/2) / p ))
+      fi
+    fi
+    tcap=\$(( cg_cpus / 3 ))
+    [[ "\$tcap" -lt 2 ]] && tcap=2
+    [[ "\$tcap" -gt 4 ]] && tcap=4
+  fi
+  exec "${_REAL_BL}" -t "\$tcap" "\$@"
+fi
+exec "${_REAL_BL}" "\$@"
+WRAP
+    chmod +x /usr/local/bin/blender.wrapper.tmp
+    mv -f /usr/local/bin/blender.wrapper.tmp /usr/local/bin/blender
+    echo "[blender-wrapper] Installed cgroup-aware -t wrapper -> ${_REAL_BL}"
+  fi
+fi
+
 echo "INIT_WORKER_SLOT_OK slot=${SLOT}"

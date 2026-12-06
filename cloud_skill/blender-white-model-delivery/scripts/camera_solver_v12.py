@@ -929,6 +929,13 @@ def read_video_keyframes(video_path: str, frame_ids_1b):
 class VGGTRunner:
     def __init__(self, model_id: str = "facebook/VGGT-1B"):
         import torch
+        # Prevent 120-thread OpenMP futex spinlocks during 1.2B-param VGGT init inside cgroup-throttled containers
+        try:
+            _tcap = int(os.environ.get("TORCH_NUM_THREADS") or os.environ.get("OMP_NUM_THREADS") or "6")
+            if torch.get_num_threads() > max(2, _tcap):
+                torch.set_num_threads(max(2, min(8, _tcap)))
+        except Exception:
+            pass
         from vggt.models.vggt import VGGT
         self.torch = torch
         self.device = "cuda"
@@ -970,8 +977,23 @@ class VGGTRunner:
         try:
             if local_ckpt and os.path.isfile(local_ckpt):
                 _log(f"Loading VGGT from local pre-synced checkpoint: {local_ckpt}")
-                model = VGGT()
-                model.load_state_dict(_load_state_dict_safe(local_ckpt))
+                sd = _load_state_dict_safe(local_ckpt)
+                try:
+                    # camera_solver_v12 only uses aggregator + camera_head + depth_head; skip unused point/track heads
+                    model = VGGT(enable_camera=True, enable_point=False, enable_depth=True, enable_track=False)
+                    sd_slim = {k: v for k, v in sd.items() if not k.startswith(("point_head.", "track_head."))}
+                    try:
+                        model.load_state_dict(sd_slim, strict=True, assign=True)
+                    except TypeError:
+                        model.load_state_dict(sd_slim, strict=True)
+                except Exception as _slim_err:
+                    _log(f"Slim VGGT(enable_point=False, enable_track=False, assign=True) fallback ({type(_slim_err).__name__}: {_slim_err}); loading full VGGT()")
+                    model = VGGT()
+                    try:
+                        model.load_state_dict(sd, strict=True, assign=True)
+                    except TypeError:
+                        model.load_state_dict(sd, strict=True)
+                del sd
             else:
                 last_err = None
                 for attempt in range(1, 4):
