@@ -1199,30 +1199,57 @@ def run(args) -> dict:
             best_planes = None
             for f in kfs:
                 mo = moge_infer_keyframe(moge_model, moge_dev, frames[f])
+                moge_out[f] = mo
                 Hp, Wp = mo["points"].shape[:2]
                 pm = esp.person_mask_from_boxes(pboxes[f], VW, VH, Wp, Hp, pad_x=0.12, pad_y=0.06)
                 gp_m = sg.get("ground_plane") or {}
                 prior = up_normal_from_pitch_roll(gp_m["pitch_deg"], gp_m.get("roll_deg", 0.0)) if "pitch_deg" in gp_m else None
-                pl = fit_env_planes(mo["points"], valid_mask=~pm, intrinsics_norm=mo["intrinsics_norm"], seed=f,
-                                    prior_up_cv=prior, prior_tol_deg=8.0)
-                moge_out[f] = mo
-                if best_planes is None or (pl["ground"]["inlier_ratio"] or 0) > (best_planes[1]["ground"]["inlier_ratio"] or 0):
+                pl = None
+                try:
+                    pl = fit_env_planes(mo["points"], valid_mask=~pm, intrinsics_norm=mo["intrinsics_norm"], seed=f,
+                                        prior_up_cv=prior, prior_tol_deg=8.0)
+                except ValueError as e_prior:
+                    if prior is not None:
+                        try:
+                            pl = fit_env_planes(mo["points"], valid_mask=~pm, intrinsics_norm=mo["intrinsics_norm"], seed=f,
+                                                prior_up_cv=None)
+                            _log(f"{key} f={f}: relaxed global ground prior ({e_prior}) -> per-shot RANSAC ok")
+                        except ValueError as e_free:
+                            _loud(f"[PLANES] {key} f={f}: {e_free} (close-up / occluded floor)")
+                    else:
+                        _loud(f"[PLANES] {key} f={f}: {e_prior} (close-up / occluded floor)")
+                if pl is not None and (best_planes is None or (pl["ground"]["inlier_ratio"] or 0) > (best_planes[1]["ground"]["inlier_ratio"] or 0)):
                     best_planes = (f, pl)
-            kf_geo, planes = best_planes
-            mo = moge_out[kf_geo]
-            K = mo["intrinsics_norm"]
-            if K is not None:
-                K_px_video = (float(K[0, 0]) * VW, float(K[1, 1]) * VH, float(K[0, 2]) * VW, float(K[1, 2]) * VH)
-                lens = float(K[0, 0]) * 36.0
-                lens_src = "moge2_intrinsics"
-            try:
-                terrain = build_terrain_grid(planes["_terrain_points_world"], y_max=planes["_terrain_y_max"])
-            except ValueError as e:
-                terrain = {"schema": TERRAIN_SCHEMA, "is_uneven": False, "skipped": f"terrain failed: {e}"}
-                _loud(f"[TERRAIN] {key}: {e}")
-            if not terrain.get("is_uneven", False) and "vertices" in terrain:
-                terrain = {"schema": TERRAIN_SCHEMA, "is_uneven": False, "height_std_m": terrain["height_std_m"],
-                           "skipped": "flat scene (height std/range below threshold) -> flat ground only"}
+            if best_planes is not None:
+                kf_geo, planes = best_planes
+                mo = moge_out[kf_geo]
+                K = mo["intrinsics_norm"]
+                if K is not None:
+                    K_px_video = (float(K[0, 0]) * VW, float(K[1, 1]) * VH, float(K[0, 2]) * VW, float(K[1, 2]) * VH)
+                    lens = float(K[0, 0]) * 36.0
+                    lens_src = "moge2_intrinsics"
+                try:
+                    terrain = build_terrain_grid(planes["_terrain_points_world"], y_max=planes["_terrain_y_max"])
+                except ValueError as e:
+                    terrain = {"schema": TERRAIN_SCHEMA, "is_uneven": False, "skipped": f"terrain failed: {e}"}
+                    _loud(f"[TERRAIN] {key}: {e}")
+                if not terrain.get("is_uneven", False) and "vertices" in terrain:
+                    terrain = {"schema": TERRAIN_SCHEMA, "is_uneven": False, "height_std_m": terrain["height_std_m"],
+                               "skipped": "flat scene (height std/range below threshold) -> flat ground only"}
+            else:
+                mo0 = moge_out[kfs[0]]
+                K = mo0.get("intrinsics_norm")
+                if K is not None:
+                    K_px_video = (float(K[0, 0]) * VW, float(K[1, 1]) * VH, float(K[0, 2]) * VW, float(K[1, 2]) * VH)
+                    lens = float(K[0, 0]) * 36.0
+                    lens_src = "moge2_intrinsics"
+                    K_norm = K
+                else:
+                    K_norm = np.array([[K_px_video[0] / VW, 0, 0.5], [0, K_px_video[1] / VH, 0.5], [0, 0, 1]])
+                planes = planes_from_mocap_ground(sg, intrinsics_norm=K_norm)
+                terrain = {"schema": TERRAIN_SCHEMA, "is_uneven": False,
+                           "skipped": "no visible floor below camera in keyframes -> mocap_ground_plane fallback"}
+                _loud(f"[PLANES] {key}: no visible floor in {len(kfs)} keyframe(s); using mocap_ground_plane (cam_h={planes['ground']['cam_height_m']}m)")
         else:
             K_norm = np.array([[K_px_video[0] / VW, 0, 0.5], [0, K_px_video[1] / VH, 0.5], [0, 0, 1]])
             planes = planes_from_mocap_ground(sg, intrinsics_norm=K_norm)
