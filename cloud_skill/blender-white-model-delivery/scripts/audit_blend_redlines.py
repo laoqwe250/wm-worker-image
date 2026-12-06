@@ -538,14 +538,18 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             continue
         # Must be animated (itself or any ancestor up to non-armature root) or parented to armature
         rt = _prop_group_root(mo)
+        rt_lo = rt.name.lower()
+        if any(sk in rt_lo for sk in _PROP_SKIP_TOKENS):
+            continue
         has_anim = bool((mo.animation_data and mo.animation_data.action) or (rt.animation_data and rt.animation_data.action) or (rt.parent and rt.parent.type == "ARMATURE"))
         if not has_anim:
             continue
-        if rt.get("_wm_projectile") or rt.get("_wm_skip_float_audit"):
+        if rt.get("_wm_projectile") or rt.get("_wm_skip_float_audit") or mo.get("_wm_wall_mounted") or rt.get("_wm_wall_mounted"):
             continue
         prop_groups[rt.name].append(mo)
     prev_prop_center = {}
     floating_prop_frames = defaultdict(list)
+    static_floating_prop_frames = defaultdict(list)
     prop_teleport_frames = defaultdict(list)
     # V4.0 Frozen-character static-span tracker & physical contact gap audit
     prev_pose_sig = {}
@@ -1015,10 +1019,13 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                     prop_flip_errors[po.name].append(f)
             prev_prop_axes[po.name] = (ax_p, az_p)
 
-        # V12.6 Guard K: Automatic Zero-Floating-Prop / Anti-Telekinesis Audit!
-        # Whenever an animated handheld/yellow prop is visibly MOVING (>3mm/f) on a non-cut frame,
-        # its exact 3D BVH surface distance to the nearest visible ball hand MUST be <= 1.5 cm!
+        # V12.8 Guard K1+K2: Zero-Floating-Prop / Anti-Telekinesis + Static Mid-Air Support Audit!
+        # K1: Moving handheld/yellow prop (>2mm/f) MUST touch nearest visible ball hand within <= 5.5 mm (0.0055 m)!
+        # K2: Stationary/slow handheld/yellow prop (<=2mm/f) MUST be EITHER held (<= 5.5 mm from hand) OR physically
+        #     supported from below (<= 2.5 cm above floor z=0 or any non-self static/dynamic env surface)!
         if step == 1 and prop_groups and hand_mesh_objs:
+            _HAND_GAP_LIM = 0.0060  # 6.0 mm tight lock (down from 15 mm in V12.6!)
+            _SUPP_GAP_LIM = 0.025   # 2.5 cm downward support tolerance
             vis_hands = [ho for ho in hand_mesh_objs if not ho.hide_render]
             hand_bvh_frame = {}
             for gname, plist in prop_groups.items():
@@ -1026,6 +1033,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 if not vis_parts:
                     prev_prop_center.pop(gname, None)
                     continue
+                plist_names = {po.name for po in plist}
                 # Use bbox center average across visible parts of the prop group
                 gc = Vector((0.0, 0.0, 0.0))
                 for po in vis_parts:
@@ -1035,26 +1043,34 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 prev_gc = prev_prop_center.get(gname)
                 prev_prop_center[gname] = gc.copy()
                 if prev_gc is None or f in cut_frames:
-                    continue
-                spd_m = (gc - prev_gc).length
-                if spd_m > 0.35:
-                    prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
-                    continue
-                if spd_m <= 0.003:
-                    continue  # Stationary on table/floor -> OK
+                    is_moving = False
+                else:
+                    spd_m = (gc - prev_gc).length
+                    if spd_m > 0.35:
+                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
+                        continue
+                    is_moving = spd_m > 0.002
+
                 # Measure exact min surface-to-surface gap across all parts in prop group vs visible hands
                 min_gap_m = 999.0
+                all_pvs = []
+                p_x0 = p_y0 = p_z0 = 1e9
+                p_x1 = p_y1 = p_z1 = -1e9
                 for po in vis_parts:
                     mw_p = po.matrix_world
                     pvs = [mw_p @ v.co for v in po.data.vertices]
                     pps = [tuple(poly.vertices) for poly in po.data.polygons]
                     if not pvs or not pps:
                         continue
+                    all_pvs.extend(pvs)
                     pbvh = BVHTree.FromPolygons(pvs, pps)
                     p_ab = get_aabb(po)
+                    p_x0, p_x1 = min(p_x0, p_ab[0]), max(p_x1, p_ab[1])
+                    p_y0, p_y1 = min(p_y0, p_ab[2]), max(p_y1, p_ab[3])
+                    p_z0, p_z1 = min(p_z0, p_ab[4]), max(p_z1, p_ab[5])
+                    p_step = 1 if len(pvs) <= 400 else max(1, len(pvs) // 400)
                     for ho in vis_hands:
                         h_ab = caabbs.get(ho.name) or get_aabb(ho)
-                        # Fast AABB lower-bound skip if already farther than min_gap_m
                         dx = max(0.0, p_ab[0] - h_ab[1], h_ab[0] - p_ab[1])
                         dy = max(0.0, p_ab[2] - h_ab[3], h_ab[2] - p_ab[3])
                         dz = max(0.0, p_ab[4] - h_ab[5], h_ab[4] - p_ab[5])
@@ -1073,16 +1089,84 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         if pbvh.overlap(hbvh):
                             min_gap_m = 0.0
                             break
-                        for hv in hvs[::2]:
+                        for hv in hvs:
                             _, _, _, d = pbvh.find_nearest(hv)
                             if d is not None and d < min_gap_m:
                                 min_gap_m = d
-                        if min_gap_m <= 0.015:
+                        if min_gap_m > _HAND_GAP_LIM:
+                            for pv in pvs[::p_step]:
+                                _, _, _, d = hbvh.find_nearest(pv)
+                                if d is not None and d < min_gap_m:
+                                    min_gap_m = d
+                        if min_gap_m <= _HAND_GAP_LIM:
                             break
-                    if min_gap_m <= 0.015:
+                    if min_gap_m <= _HAND_GAP_LIM:
                         break
-                if min_gap_m > 0.015:
+                if min_gap_m <= _HAND_GAP_LIM:
+                    continue
+                if is_moving:
                     floating_prop_frames[gname].append((f, round(min_gap_m * 100.0, 2)))
+                elif all_pvs and f not in cut_frames:
+                    # K2: Stationary/slow prop NOT held in hand -> check solid gravity support directly below!
+                    supported = (p_z0 <= _SUPP_GAP_LIM)
+                    if not supported:
+                        # Build candidate probe points across the prop's bottom footprint
+                        cx_p = 0.5 * (p_x0 + p_x1)
+                        cy_p = 0.5 * (p_y0 + p_y1)
+                        low_vs = [v for v in all_pvs if v.z <= p_z0 + 0.015]
+                        probes = [
+                            Vector((cx_p, cy_p, p_z0 + 0.005)),
+                            Vector((p_x0, p_y0, p_z0 + 0.005)),
+                            Vector((p_x1, p_y0, p_z0 + 0.005)),
+                            Vector((p_x0, p_y1, p_z0 + 0.005)),
+                            Vector((p_x1, p_y1, p_z0 + 0.005)),
+                        ]
+                        lstep = max(1, len(low_vs) // 8)
+                        for lv in low_vs[::lstep][:8]:
+                            probes.append(Vector((lv.x, lv.y, lv.z + 0.005)))
+                        down_v = Vector((0.0, 0.0, -1.0))
+                        # Check static env surfaces overlapping XY & right beneath p_z0
+                        for ename, eab in env_aabbs.items():
+                            if ename in plist_names:
+                                continue
+                            if eab[1] < p_x0 - 0.02 or eab[0] > p_x1 + 0.02:
+                                continue
+                            if eab[3] < p_y0 - 0.02 or eab[2] > p_y1 + 0.02:
+                                continue
+                            if eab[5] < p_z0 - _SUPP_GAP_LIM - 0.01 or eab[4] > p_z1 + 0.01:
+                                continue
+                            ebvh = env_bvhs.get(ename)
+                            if ebvh is None:
+                                continue
+                            for pt in probes:
+                                hit, _, _, hd = ebvh.ray_cast(pt, down_v, _SUPP_GAP_LIM + 0.012)
+                                if hit is not None:
+                                    supported = True
+                                    break
+                            if supported:
+                                break
+                        # Fallback check against dynamic env surfaces (e.g. moving table/tray/vehicle)
+                        if not supported and dyn_env_objs:
+                            for do in dyn_env_objs:
+                                if do.hide_render or do.name in plist_names:
+                                    continue
+                                dab = get_aabb(do)
+                                if dab[1] < p_x0 - 0.02 or dab[0] > p_x1 + 0.02 or dab[3] < p_y0 - 0.02 or dab[2] > p_y1 + 0.02:
+                                    continue
+                                if dab[5] < p_z0 - _SUPP_GAP_LIM - 0.01 or dab[4] > p_z1 + 0.01:
+                                    continue
+                                dbvh = build_bvh(do)
+                                if dbvh is None:
+                                    continue
+                                for pt in probes:
+                                    hit, _, _, hd = dbvh.ray_cast(pt, down_v, _SUPP_GAP_LIM + 0.012)
+                                    if hit is not None:
+                                        supported = True
+                                        break
+                                if supported:
+                                    break
+                    if not supported:
+                        static_floating_prop_frames[gname].append((f, round(min_gap_m * 100.0, 2)))
 
         # V5.3 Guard H: Single-Mesh Skinned-Rig Part-by-Part Self-Collision Check!
         if single_mesh_parts:
@@ -1374,10 +1458,18 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     for k, pairs in sorted(floating_prop_frames.items()):
         gaps = [g for _, g in pairs]
         flist = [fr for fr, _ in pairs]
-        if len(flist) >= 2 or (gaps and max(gaps) > 3.5):
+        if len(flist) >= 2 or (gaps and max(gaps) > 1.2):
             errors.append(
-                f"[红线6-道具浮空/意念漂移] 手持道具 '{k}' 运动时与最近球手表面间距 >1.5cm ({len(flist)} 帧, min={min(gaps):.2f}cm, max={max(gaps):.2f}cm): {compress_ranges(flist)}！"
-                "严禁独立关键帧让杯/碗/食物悬空漂移！请改用 bk.bind_prop_to_ball_hand_curve()（桌取/喝茶/放下）或 bk.attach_prop_to_hand_frames()（随手携带）锁定 ~2mm 真实贴合！"
+                f"[红线6-道具浮空/意念漂移] 手持道具 '{k}' 运动时与最近球手表面间距 >6.0mm ({len(flist)} 帧, min={min(gaps):.2f}cm, max={max(gaps):.2f}cm): {compress_ranges(flist)}！"
+                "严禁独立关键帧或留 >6mm 空气缝！请改用 bk.bind_prop_to_ball_hand_curve(clearance_m=0.0008) 或 bk.attach_prop_to_hand_frames(clearance_m=0.0008) 锁定 ~0.8mm 紧贴（软体道具加 bk.carve_palm_cradle 掌窝承托）！"
+            )
+    for k, pairs in sorted(static_floating_prop_frames.items()):
+        gaps = [g for _, g in pairs]
+        flist = [fr for fr, _ in pairs]
+        if len(flist) >= 3:
+            errors.append(
+                f"[红线6-道具静止悬空] 手持道具 '{k}' 静止/慢速悬浮在半空——既未贴合任何球手(<=6.0mm)也未放置在桌面/地面(<=2.5cm) ({len(flist)} 帧, min_hand_gap={min(gaps):.2f}cm, max={max(gaps):.2f}cm): {compress_ranges(flist)}！"
+                "请用 bk.attach_prop_to_hand_frames() 刚性锁手或把底面贴实支撑桌面！"
             )
     for k, pairs in sorted(prop_teleport_frames.items()):
         flist = [fr for fr, _ in pairs]
@@ -1467,10 +1559,17 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         "cup_tilt_errors": {k: compress_ranges(v) for k, v in cup_tilt_errors.items()},
         "prop_flip_error_count": sum(len(v) for v in prop_flip_errors.values()),
         "prop_flip_errors": {k: compress_ranges(v) for k, v in prop_flip_errors.items()},
-        "floating_prop_error_count": sum(len(v) for v in floating_prop_frames.values() if len(v) >= 2 or max(g for _, g in v) > 3.5),
+        "floating_prop_error_count": (
+            sum(len(v) for v in floating_prop_frames.values() if len(v) >= 2 or max(g for _, g in v) > 1.2)
+            + sum(len(v) for v in static_floating_prop_frames.values() if len(v) >= 3)
+        ),
         "floating_prop_errors": {
             k: {"frames": compress_ranges([fr for fr, _ in v]), "max_gap_cm": max(g for _, g in v)}
-            for k, v in floating_prop_frames.items() if len(v) >= 2 or max(g for _, g in v) > 3.5
+            for k, v in floating_prop_frames.items() if len(v) >= 2 or max(g for _, g in v) > 1.2
+        },
+        "static_floating_prop_errors": {
+            k: {"frames": compress_ranges([fr for fr, _ in v]), "max_gap_cm": max(g for _, g in v)}
+            for k, v in static_floating_prop_frames.items() if len(v) >= 3
         },
         "prop_teleport_error_count": sum(len(v) for v in prop_teleport_frames.values()),
         "prop_teleport_errors": {k: compress_ranges([fr for fr, _ in v]) for k, v in prop_teleport_frames.items()},

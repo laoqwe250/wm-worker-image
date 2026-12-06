@@ -317,6 +317,9 @@ assert res["reach_stats"]["max_drop_capped_frames"] == 0, res["reach_stats"]   #
   - **低弧防上弹 + 锁定接近/撤离段**：`bk.bind_prop_to_ball_hand_curve()` 默认保持水平外绕弧（`arc.z=0`）、限制 `wf.z <= max(w0.z, w1.z) + 0.006`、平滑插值肘极向，并将无碰撞接近/撤离帧一并锁定防求解器上踢。
   - **散场/宴会人流密度基准**：原片背景有成群宾客穿行时，须布置 **`>= 8–10` 名错峰路人**以真实步速沿正确前后方向（`-Y/+Y`）连续掠过主角双肩出画，严禁仅放 2–3 个远景慢速人偶敷衍。
   - **防管道卡死与 0 错超时救援**：`compose_videos.py` 全量 `ffmpeg` 调用强制 `-nostdin` + `stdin=DEVNULL`；`run_machine_worker.py` 超时时若 `audit_report.json` 已为 `0 err` 则自动 90s 确定性渲染封包，不再白白重开 30 分钟 LLM 重试。
+  - **V12.8 零空气缝手持物铁律（根治“一拿东西就像飘的”）**：
+    - `Guard K1+K2`（`audit_blend_redlines.py`）：运动手持物表面距球手上限由 `15 mm` 收紧至 **`<= 6.0 mm`**（全顶点精确测量）；新增 **静止/慢速重力支撑门禁**（移除旧版 `spd_m <= 3mm/f` 盲区——静止道具必须要么在手里 `<= 6.0 mm`，要么底面落在桌/地面 `<= 2.5 cm`，否则硬报 `[红线6-道具静止悬空]`）；载具子部件自动继承根骨豁免。
+    - `bk.attach_prop_to_hand_frames()` / `bk.bind_prop_to_ball_hand_curve()` 默认间隙收紧至 **`0.8 mm`（`0.0008 m`）**，且遇前臂/腕球擦碰时优先微降肘极向而非把球手推远留空气缝；**软体/不规则手持物（折叠衣物/布/袋/脆饼/面包）** 必调 `bk.carve_palm_cradle()` 在底面雕刻球形掌窝承托（`~1.2 mm` 均匀包裹、360° 零空气缝且 `BVH = 0`）；**有柄杯/茶碗** 优先选与 `PROP_FRONT_YELLOW` 高对比度的持物主角色（避开黄人拿黄杯），从柄侧/下腹 `0.5 mm` 贴合。
   - **3. 世界空间持杯饮用解算器（`previs_props.orient_cup_for_drink()`）+ 审计 Guard G 硬拦截**：严禁手写欧拉角倒水/喝咖啡！所有持杯饮用动作必须先锁定 `rot_z` 使杯柄指向持杯手，再在世界空间左乘 `R_tilt @ R_yaw` 让杯口 `+Z` 严格朝向人物嘴部（`dot(up, to_mouth) > 0` 且 `dot(handle, to_hand) > 0.5`），且强制传入 `to_euler("XYZ", prev_euler)` 连续欧拉分支消除 `±180°` 单帧闪跳；`audit_blend_redlines.py` V5.1 Guard G/G2 逐帧检测嘴边杯具倾倒方向与所有动画道具非切镜帧 `>35°` 闪跳，违规直接 `FAIL` 拦截！
 
 ### 根因十一：“多人群散场交错穿模 + 复杂背景退化成简陋灰盒子 + 漏检背景配角 BVH”（V5.2 多人群/复杂公共场景彻底根治！）

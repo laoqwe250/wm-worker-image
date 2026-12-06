@@ -4540,6 +4540,45 @@ def _set_obj_keyframe_linear(obj, frame: int) -> None:
                         kp.interpolation = "LINEAR"
 
 
+def carve_palm_cradle(
+    prop_obj,
+    cradle_center_local,
+    hand_radius_m: float = 0.044,
+    clearance_m: float = 0.0012,
+    push_dir_local=None,
+) -> int:
+    """Sculpt a smooth concave spherical palm-seat into a soft/irregular handheld prop mesh
+    (folded cloth, bag, rag, vest, bread, pretzel) so a convex ball hand visibly nests inside it
+    with ~1mm uniform clearance, ZERO BVH overlap, and ZERO visible air gap from any camera angle!
+    Returns count of deformed vertices."""
+    if prop_obj is None or prop_obj.type != "MESH" or not prop_obj.data.vertices:
+        return 0
+    c = Vector(tuple(float(x) for x in cradle_center_local))
+    r_inner = float(hand_radius_m) + float(clearance_m)
+    pdir = Vector(tuple(float(x) for x in push_dir_local)).normalized() if push_dir_local is not None else None
+    sx = max(1e-4, abs(float(prop_obj.scale.x)))
+    sy = max(1e-4, abs(float(prop_obj.scale.y)))
+    sz = max(1e-4, abs(float(prop_obj.scale.z)))
+    moved = 0
+    for v in prop_obj.data.vertices:
+        # Compute displacement in metric (scaled) space around c so non-uniform scale stays accurate
+        d_m = Vector(((v.co.x - c.x) * sx, (v.co.y - c.y) * sy, (v.co.z - c.z) * sz))
+        dist = d_m.length
+        if dist < r_inner:
+            if dist > 1e-5:
+                u = d_m / dist
+                if pdir is not None and u.dot(pdir) < 0.0:
+                    u = (u + pdir * 1.25).normalized()
+            else:
+                u = pdir if pdir is not None else Vector((0.0, 0.0, 1.0))
+            t_m = u * r_inner
+            v.co = Vector((c.x + t_m.x / sx, c.y + t_m.y / sy, c.z + t_m.z / sz))
+            moved += 1
+    if moved:
+        prop_obj.data.update()
+    return moved
+
+
 def attach_prop_to_hand_frames(
     prop_obj,
     arm_obj,
@@ -4548,7 +4587,7 @@ def attach_prop_to_hand_frames(
     f_end: int,
     local_dir=(0.0, 1.0, 0.0),
     local_euler=(0.0, 0.0, 0.0),
-    clearance_m: float = 0.002,
+    clearance_m: float = 0.0008,
     rel_matrix=None,
     lock_for_solver: bool = True,
     ref_frame: int | None = None,
@@ -4600,10 +4639,10 @@ def attach_prop_to_hand_frames(
                 lo = mid
             else:
                 hi = mid
-        # Final safety margin: guarantee strictly > 0.0 (no BVH overlap) while <= clearance_m + 1.5mm
+        # Final safety margin: guarantee strictly > 0.0 (no BVH overlap) while <= clearance_m + 0.6mm
         best_d = hi
         if _place_at_dist(best_d) == 0.0:
-            best_d += 0.0015
+            best_d += 0.0006
         rel_matrix = Matrix.Translation(ldir * best_d) @ rot_l
     else:
         rel_matrix = rel_matrix.copy()
@@ -4656,7 +4695,7 @@ def bind_prop_to_ball_hand_curve(
     f_release: int,
     grip_dir_local=(1.0, 0.0, 0.0),
     grip_anchor_local=(0.0, 0.0, 0.0),
-    clearance_m: float = 0.0025,
+    clearance_m: float = 0.0008,
     pole_world_fn=None,
     approach_frames: int = 12,
     retreat_frames: int = 12,
@@ -4754,18 +4793,19 @@ def bind_prop_to_ball_hand_curve(
         # Cache prop BVH once per frame (prop is fixed during binary search for hand distance!)
         prop_bvhs = [_world_bvh_and_verts(pm) for pm in prop_meshes]
 
-        def _eval_d(d_val: float) -> tuple[float, Vector]:
+        def _eval_d(d_val: float, check_aux: bool = True) -> tuple[float, Vector]:
             W_try = _clamp_reach(S_pt, anch_w + dir_w * d_val)
             _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", W_try, frame=None)
             bpy.context.view_layer.update()
             # Reject if wrist ball or forearm overlaps any prop mesh (fixes cup-rim wrist clips!)
-            for ao in aux_arm_objs:
-                ab, _ = _world_bvh_and_verts(ao)
-                if ab is None:
-                    continue
-                for pb_t, _ in prop_bvhs:
-                    if pb_t is not None and ab.overlap(pb_t):
-                        return 0.0, W_try
+            if check_aux:
+                for ao in aux_arm_objs:
+                    ab, _ = _world_bvh_and_verts(ao)
+                    if ab is None:
+                        continue
+                    for pb_t, _ in prop_bvhs:
+                        if pb_t is not None and ab.overlap(pb_t):
+                            return 0.0, W_try
             hb, hvs = _world_bvh_and_verts(hand_obj)
             if hb is None or not hvs:
                 return 999.0, W_try
@@ -4779,35 +4819,50 @@ def bind_prop_to_ball_hand_curve(
                     _, _, _, dd = pb_t.find_nearest(v)
                     if dd is not None and dd < best:
                         best = dd
-                for v in pvs[::2]:
+                p_step = 1 if len(pvs) <= 600 else max(1, len(pvs) // 600)
+                for v in pvs[::p_step]:
                     _, _, _, dd = hb.find_nearest(v)
                     if dd is not None and dd < best:
                         best = dd
             return float(best), W_try
 
-        # Warm-start bracket around prev_d
-        lo = max(0.0, prev_d - 0.03)
-        hi = max(lo + 0.04, prev_d + 0.03)
-        while lo > 0.0 and _eval_d(lo)[0] > clearance_m:
-            hi = lo
-            lo = max(0.0, lo - 0.035)
-        while hi < 0.35 and _eval_d(hi)[0] <= clearance_m:
-            lo = hi
-            hi += 0.035
-        best_W = _clamp_reach(S_pt, anch_w + dir_w * hi)
-        best_g = 999.0
-        for _ in range(10):
-            mid = 0.5 * (lo + hi)
-            gm, Wm = _eval_d(mid)
-            if gm <= clearance_m:
-                lo = mid
-            else:
-                hi = mid
-                best_W = Wm
-                best_g = gm
-        g_fin, W_fin = _eval_d(hi)
-        if g_fin == 0.0:
-            g_fin, W_fin = _eval_d(hi + 0.002)
+        def _solve_d_current_pole() -> tuple[float, float, Vector]:
+            lo = max(0.0, prev_d - 0.03)
+            hi = max(lo + 0.04, prev_d + 0.03)
+            while lo > 0.0 and _eval_d(lo)[0] > clearance_m:
+                hi = lo
+                lo = max(0.0, lo - 0.035)
+            while hi < 0.35 and _eval_d(hi)[0] <= clearance_m:
+                lo = hi
+                hi += 0.035
+            for _ in range(14):
+                mid = 0.5 * (lo + hi)
+                gm, _ = _eval_d(mid)
+                if gm <= clearance_m:
+                    lo = mid
+                else:
+                    hi = mid
+            gf, wf = _eval_d(hi)
+            if gf == 0.0:
+                hi += 0.0006
+                gf, wf = _eval_d(hi)
+            return hi, gf, wf
+
+        hi, g_fin, W_fin = _solve_d_current_pole()
+        # V12.8: If wrist/forearm overlap shoved the ball hand far away (>3.5mm air gap!),
+        # gently drop the elbow pole so the forearm angles clear underneath while hand stays flush!
+        if g_fin > max(0.0035, clearance_m * 2.5) and pb_pole is not None and P_pt is not None:
+            best_tuple = (g_fin, hi, W_fin, P_pt.copy())
+            for dz_p in (-0.06, -0.12, -0.18, 0.06):
+                p_cand = P_pt + Vector((0.0, 0.0, dz_p))
+                _set_ctrl_bone_world_pos(arm_obj, f"CTRL_肘_Pole.{side}", p_cand, frame=None)
+                hi_c, g_c, W_c = _solve_d_current_pole()
+                if g_c > 0.0 and g_c < best_tuple[0] - 0.0005:
+                    best_tuple = (g_c, hi_c, W_c, p_cand.copy())
+                    if g_c <= clearance_m + 0.0012:
+                        break
+            g_fin, hi, W_fin, P_pt = best_tuple
+            _set_ctrl_bone_world_pos(arm_obj, f"CTRL_肘_Pole.{side}", P_pt, frame=None)
         prev_d = hi
         _set_ctrl_bone_world_pos(arm_obj, f"CTRL_手_IK.{side}", W_fin, frame=f)
         if pb_pole is not None and P_pt is not None:
