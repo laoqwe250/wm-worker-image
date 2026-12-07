@@ -5,6 +5,12 @@ tools/
 batch_deliveries/
 .venv/
 rclone.conf
+baidupcs_config/
+pcs_config.json
+**/baidu_links.*
+**/download_links.*
+**/LIVE_PORTAL_URL.txt
+**/BAIDU_ROOT_SHARE_URL.txt
 **/__pycache__/
 *.pyc
 *.pyo

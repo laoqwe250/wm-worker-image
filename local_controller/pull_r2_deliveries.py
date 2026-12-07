@@ -159,16 +159,34 @@ def watch_and_pull_per_shot(
     publish_index: bool = False,
     expires_hours: float = 168.0,
     once: bool = False,
+    baidu_dir: str = "",
+    baidu_share: bool = False,
+    baidu_share_period: int = 7,
+    baidu_share_pwd: str = "",
+    baidu_parallel: int = 4,
+    baidu_delete_local: bool = False,
 ) -> int:
-    """Continuously poll Cloudflare R2 and download+verify EACH newly finished V1.1 trio one by one!"""
+    """Continuously poll Cloudflare R2, download+verify EACH newly finished V1.1 trio one by one,
+    and optionally upload DIRECT (no proxy!) straight to Baidu Netdisk via BaiduPCS-Go!"""
     from r2_delivery_links import MAX_PRESIGN_SEC, build_shot_links, list_r2_completed_trios, write_delivery_link_files
 
     out_dir.mkdir(parents=True, exist_ok=True)
     ttl = max(60, min(MAX_PRESIGN_SEC, int(round(float(expires_hours) * 3600.0))))
     verified_seen: set[str] = set()
+    baidu_dir = (baidu_dir or "").strip()
+    baidu_norm = ""
+    if baidu_dir:
+        from baidu_pan_uploader import _normalize_remote_dir, check_login, upload_shot_trio
+        baidu_norm = _normalize_remote_dir(baidu_dir)
+        bst = check_login()
+        if not bst.get("logged_in"):
+            print("[baidu-direct] WARN: 百度网盘尚未登录！请先双击「一键登录百度网盘(BaiduPCS-Go).bat」（当前先照常拉回本机）。", flush=True)
+
     print(f"=== R2 逐条实时监听接收已启动 (每 {interval_sec:.0f}s 扫描一次，按 Ctrl+C 停止) ===", flush=True)
     print(f"  云端来源: {r2_root}", flush=True)
     print(f"  本机接收: {out_dir}", flush=True)
+    if baidu_dir:
+        print(f"  百度直传: {baidu_norm} (不走代理 | 并发={baidu_parallel} | 单条分享={'开' if baidu_share else '关'} | 传完删本地={'开' if baidu_delete_local else '关'})", flush=True)
     pulled_total = 0
     try:
         while True:
@@ -181,26 +199,58 @@ def watch_and_pull_per_shot(
                     continue
                 v1 = out_dir / "data" / sid / "v1"
                 v1.mkdir(parents=True, exist_ok=True)
-                if _is_trio_ok(v1, zn):
+                receipt = v1 / ".baidu_uploaded.json"
+                already_baidu = False
+                if baidu_dir and receipt.is_file():
+                    try:
+                        rd = json.loads(receipt.read_text(encoding="utf-8"))
+                        already_baidu = bool(rd.get("ok") and rd.get("remote_root") == baidu_norm)
+                    except Exception:
+                        already_baidu = False
+                # If already uploaded to Baidu and local file was intentionally purged, do NOT re-download!
+                if already_baidu and baidu_delete_local:
                     verified_seen.add(sid)
                     continue
-                print(f"[watch] 发现新成品 '{sid}' ({g['zip_bytes']/1e6:.1f} MB) -> 立即拉回并校验 SHA-256...", flush=True)
-                src = f"{r2_root}/data/{sid}/v1"
-                ok = True
-                for fn in (zn, "comparison.mp4", f"{zn}.sha256"):
-                    try:
-                        run_rclone(["copyto", f"{src}/{fn}", str(v1 / fn), "--retries", "5", "--low-level-retries", "10"])
-                    except Exception as exc:
-                        print(f"[watch] WARN: 拉取 {sid}/{fn} 失败（下轮重试）: {exc}", flush=True)
-                        ok = False
-                        break
-                if ok and _is_trio_ok(v1, zn):
+                have_local = _is_trio_ok(v1, zn)
+                if not have_local:
+                    print(f"[watch] 发现新成品 '{sid}' ({g['zip_bytes']/1e6:.1f} MB) -> 立即拉回并校验 SHA-256...", flush=True)
+                    src = f"{r2_root}/data/{sid}/v1"
+                    ok = True
+                    for fn in (zn, "comparison.mp4", f"{zn}.sha256"):
+                        try:
+                            run_rclone(["copyto", f"{src}/{fn}", str(v1 / fn), "--retries", "5", "--low-level-retries", "10"])
+                        except Exception as exc:
+                            print(f"[watch] WARN: 拉取 {sid}/{fn} 失败（下轮重试）: {exc}", flush=True)
+                            ok = False
+                            break
+                    if ok and _is_trio_ok(v1, zn):
+                        have_local = True
+                        pulled_total += 1
+                        changed = True
+                        print(f"[watch] ✓ '{sid}' 已落盘且 SHA-256 通过 -> {v1}", flush=True)
+                    elif ok:
+                        print(f"[watch] WARN: '{sid}' SHA-256 校验未通过，下轮自动重拉。", flush=True)
+                        continue
+                    else:
+                        continue
+
+                if baidu_dir and (not already_baidu):
+                    from baidu_pan_uploader import upload_shot_trio
+                    bres = upload_shot_trio(
+                        v1, sid, remote_root=baidu_dir, zip_name=zn,
+                        parallel=baidu_parallel, create_share=baidu_share,
+                        share_period_days=baidu_share_period, share_pwd=baidu_share_pwd,
+                        delete_local_after=baidu_delete_local, out_dir_for_links=out_dir,
+                    )
+                    if bres.get("ok"):
+                        changed = True
+                        sh_s = f" | 分享: {bres['share_url']}" if bres.get("share_url") else ""
+                        print(f"[baidu-direct] ✓ '{sid}' 已直连上传百度网盘 ({bres['elapsed_sec']}s){sh_s}", flush=True)
+                        verified_seen.add(sid)
+                    else:
+                        print(f"[baidu-direct] WARN: '{sid}' 上传失败（下轮重试）: {bres.get('error')}", flush=True)
+                else:
                     verified_seen.add(sid)
-                    pulled_total += 1
-                    changed = True
-                    print(f"[watch] ✓ '{sid}' 已落盘且 SHA-256 通过 -> {v1}", flush=True)
-                elif ok:
-                    print(f"[watch] WARN: '{sid}' SHA-256 校验未通过，下轮自动重拉。", flush=True)
 
             if changed or (once and trios) or (trios and not (out_dir / "delivery_portal.html").is_file()):
                 link_items = []
@@ -244,6 +294,12 @@ def main():
     ap.add_argument("--watch", action="store_true", help="Continuously watch R2 & pull+verify EACH finished shot one by one as soon as it uploads!")
     ap.add_argument("--interval", type=float, default=15.0, help="Polling interval in seconds for --watch mode (default 15)")
     ap.add_argument("--publish-index", action="store_true", help="In --watch mode: also update single-link live_index/index.html on R2")
+    ap.add_argument("--baidu-dir", default="", help="In --watch mode: auto-upload each verified trio DIRECT (0 proxy!) to this Baidu Netdisk folder")
+    ap.add_argument("--baidu-share", action="store_true", help="In --watch mode: auto-generate Baidu share link for each shot")
+    ap.add_argument("--baidu-share-period", type=int, default=7, help="Baidu share link validity days (0=permanent, 1/7/30)")
+    ap.add_argument("--baidu-share-pwd", default="", help="Optional 4-char Baidu extraction code")
+    ap.add_argument("--baidu-parallel", type=int, default=4, help="Upload threads per file for BaiduPCS-Go (default 4)")
+    ap.add_argument("--baidu-delete-local", action="store_true", help="Delete local .zip & comparison.mp4 AFTER 3/3 remote Baidu byte-size check")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -261,6 +317,12 @@ def main():
             r2_root, out_dir, interval_sec=args.interval,
             public_base_url=(cfg.get("r2_public_base_url") or "").strip().rstrip("/"),
             publish_index=bool(args.publish_index),
+            baidu_dir=(args.baidu_dir or cfg.get("baidu_remote_dir") or "").strip(),
+            baidu_share=bool(args.baidu_share or cfg.get("baidu_share", False)),
+            baidu_share_period=args.baidu_share_period,
+            baidu_share_pwd=(args.baidu_share_pwd or cfg.get("baidu_share_pwd") or "").strip(),
+            baidu_parallel=args.baidu_parallel,
+            baidu_delete_local=bool(args.baidu_delete_local or cfg.get("baidu_delete_local", False)),
         )
         return
     out_dir.mkdir(parents=True, exist_ok=True)

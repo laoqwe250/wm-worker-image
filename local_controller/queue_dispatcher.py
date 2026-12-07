@@ -1529,7 +1529,9 @@ class DynamicClusterRunner:
         pull_workers = max(1, min(8, int(getattr(opts, "stream_pull_workers", 2) or 2)))
         self._delivery_pool = ThreadPoolExecutor(max_workers=pull_workers, thread_name_prefix="dl-stream")
         self._pull_fn = _pull_one_shot_from_r2_verified
+        self._baidu_upload_fn = None
         self._stream_pulled_ok = 0
+        self._baidu_uploaded_ok = 0
         self._stream_pull_lock = threading.Lock()
         self._portal_url_logged = False
 
@@ -1845,22 +1847,38 @@ class DynamicClusterRunner:
 
     def _on_shot_passed_stream(self, sid: str, res: dict) -> None:
         """Non-blocking per-shot post-PASS delivery: immediately refresh signed R2 links,
-        optionally publish live R2 index page, fire webhook, and stream-pull & verify trio locally."""
+        optionally stream-pull locally, upload DIRECT (no proxy!) to Baidu Netdisk via BaiduPCS-Go,
+        optionally publish live R2 index page, and fire webhook notification."""
         rclone_dest = (self._cfg.get("rclone_dest") or "").strip().rstrip("/")
         pub_base = (self._cfg.get("r2_public_base_url") or "").strip().rstrip("/")
         exp_h = float(getattr(self.opts, "link_expires_hours", 168.0) or 168.0)
         pub_idx = bool(getattr(self.opts, "publish_r2_index", True)) and bool(rclone_dest)
         webhook_url = (str(getattr(self.opts, "notify_webhook", "") or "") or str(self._cfg.get("notify_webhook") or "")).strip()
+        baidu_dir = (str(getattr(self.opts, "baidu_dir", "") or "") or str(self._cfg.get("baidu_remote_dir") or "")).strip()
+        baidu_share = bool(getattr(self.opts, "baidu_share", False) or self._cfg.get("baidu_share", False))
+        baidu_period = int(getattr(self.opts, "baidu_share_period", 7))
+        baidu_pwd = (str(getattr(self.opts, "baidu_share_pwd", "") or "") or str(self._cfg.get("baidu_share_pwd") or "")).strip()
+        baidu_parallel = max(1, min(16, int(getattr(self.opts, "baidu_parallel", 4) or 4)))
+        baidu_del_local = bool(getattr(self.opts, "baidu_delete_local", False) or self._cfg.get("baidu_delete_local", False))
+
+        # Local Baidu upload requires the verified trio locally first (if --baidu-delete-local is set, heavy files are deleted immediately after 3/3 remote check!)
+        need_local_for_baidu = bool(baidu_dir)
         do_pull = (
             bool(rclone_dest)
             and RCLONE_CONF.is_file()
-            and (not bool(getattr(self.opts, "no_pull_media", False)))
-            and (bool(getattr(self.opts, "stream_pull", True)) or bool(getattr(self.opts, "pull_full_trio", False)))
+            and (
+                need_local_for_baidu
+                or (
+                    (not bool(getattr(self.opts, "no_pull_media", False)))
+                    and (bool(getattr(self.opts, "stream_pull", True)) or bool(getattr(self.opts, "pull_full_trio", False)))
+                )
+            )
         )
         zn = str(res.get("zip_name") or f"{sid}.zip")
 
         def _bg_deliver() -> None:
             local_v1 = ""
+            v1_candidate = self.out_dir / "data" / sid / "v1"
             if do_pull:
                 ok, info = self._pull_fn(rclone_dest, self.out_dir, sid, zn)
                 if ok:
@@ -1870,6 +1888,45 @@ class DynamicClusterRunner:
                     print(f"[stream-pull] ✓ '{sid}' downloaded & SHA-256 verified -> {info}", flush=True)
                 else:
                     print(f"[stream-pull] WARN: background pull failed for '{sid}' (still safe in R2): {info}", flush=True)
+            elif v1_candidate.is_dir():
+                local_v1 = str(v1_candidate)
+
+            baidu_rec = None
+            if baidu_dir and local_v1:
+                try:
+                    up_fn = self._baidu_upload_fn
+                    if up_fn is None:
+                        from baidu_pan_uploader import upload_shot_trio
+                        up_fn = upload_shot_trio
+                    baidu_rec = up_fn(
+                        Path(local_v1),
+                        sid,
+                        remote_root=baidu_dir,
+                        zip_name=zn,
+                        parallel=baidu_parallel,
+                        create_share=baidu_share,
+                        share_period_days=baidu_period,
+                        share_pwd=baidu_pwd,
+                        delete_local_after=baidu_del_local,
+                        out_dir_for_links=self.out_dir,
+                        critic_score=res.get("critic_score"),
+                        video_duration_sec=float(res.get("video_duration_sec") or 0.0),
+                    )
+                    if isinstance(baidu_rec, dict) and baidu_rec.get("ok"):
+                        with self._stream_pull_lock:
+                            self._baidu_uploaded_ok += 1
+                        sh_tag = f" | 分享: {baidu_rec['share_url']}" if baidu_rec.get("share_url") else ""
+                        del_tag = " [已清本地省盘]" if baidu_rec.get("deleted_local") else ""
+                        print(
+                            f"[baidu-direct] ✓ '{sid}' -> {baidu_rec.get('remote_dir')} "
+                            f"(3/3 size verified, {baidu_rec.get('elapsed_sec', 0)}s, DIRECT 0-proxy){sh_tag}{del_tag}",
+                            flush=True,
+                        )
+                    else:
+                        err_b = (baidu_rec or {}).get("error", "unknown error") if isinstance(baidu_rec, dict) else str(baidu_rec)
+                        print(f"[baidu-direct] WARN: upload failed for '{sid}' (safe in R2/local): {err_b}", flush=True)
+                except Exception as exc:
+                    print(f"[baidu-direct] WARN: upload exception for '{sid}': {exc}", flush=True)
 
             if rclone_dest:
                 with self._export_lock:
@@ -1909,11 +1966,15 @@ class DynamicClusterRunner:
                             "local_dir": local_v1,
                             "expires_str": "本地目录",
                         }
+                    if isinstance(baidu_rec, dict) and baidu_rec.get("ok"):
+                        sl["baidu_remote_dir"] = baidu_rec.get("remote_dir", "")
+                        sl["baidu_share_url"] = baidu_rec.get("share_url", "")
+                        sl["baidu_share_pwd"] = baidu_rec.get("share_pwd", "")
                     send_shot_webhook(webhook_url, sl, summary=self.db.get_summary())
                 except Exception as exc:
                     print(f"[webhook] WARN: {exc}", flush=True)
 
-        if do_pull or rclone_dest or webhook_url:
+        if do_pull or rclone_dest or baidu_dir or webhook_url:
             try:
                 self._delivery_pool.submit(_bg_deliver)
             except RuntimeError:
@@ -1926,17 +1987,17 @@ class DynamicClusterRunner:
                 if self._done_since_export < max(1, int(self.opts.export_every)):
                     return
             self._done_since_export = 0
-        rclone_dest = (self._cfg.get("rclone_dest") or "").strip().rstrip("/")
-        refresh_outputs(
-            self.db,
-            self.out_dir,
-            r2_prefix=self._cfg.get("r2_prefix", "raw/batch_v1"),
-            rclone_dest=rclone_dest,
-            upload_csv=force,
-            public_base_url=(self._cfg.get("r2_public_base_url") or "").strip().rstrip("/"),
-            expires_hours=float(getattr(self.opts, "link_expires_hours", 168.0) or 168.0),
-            publish_r2_index=bool(force and getattr(self.opts, "publish_r2_index", True) and rclone_dest),
-        )
+            rclone_dest = (self._cfg.get("rclone_dest") or "").strip().rstrip("/")
+            refresh_outputs(
+                self.db,
+                self.out_dir,
+                r2_prefix=self._cfg.get("r2_prefix", "raw/batch_v1"),
+                rclone_dest=rclone_dest,
+                upload_csv=force,
+                public_base_url=(self._cfg.get("r2_public_base_url") or "").strip().rstrip("/"),
+                expires_hours=float(getattr(self.opts, "link_expires_hours", 168.0) or 168.0),
+                publish_r2_index=bool(force and getattr(self.opts, "publish_r2_index", True) and rclone_dest),
+            )
 
     def _slot_worker_loop(self, mname: str, slot_idx: int) -> None:
         lease_sec = max(600.0, float(self.opts.shot_timeout_minutes) * 60.0 + 300.0)
@@ -2354,6 +2415,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-publish-r2-index", dest="publish_r2_index", action="store_false", help="Do not upload live delivery_portal.html index to R2 after each finished clip")
     ap.set_defaults(publish_r2_index=True)
     ap.add_argument("--notify-webhook", default="", help="Optional Feishu/DingTalk/WeCom/Discord/JSON webhook URL to push clickable download links right as EACH shot finishes")
+    ap.add_argument("--baidu-dir", default="", help="Auto-upload EACH finished trio DIRECT (0 proxy!) to this Baidu Netdisk folder via BaiduPCS-Go (e.g. /白模成品交付/wm_v11)")
+    ap.add_argument("--baidu-share", action="store_true", help="Auto-generate a Baidu Netdisk share link + extraction code for each uploaded shot")
+    ap.add_argument("--baidu-share-period", type=int, default=7, help="Baidu share link validity in days (0 = permanent, 1/7/30; default 7)")
+    ap.add_argument("--baidu-share-pwd", default="", help="Optional 4-char custom extraction code for Baidu share links")
+    ap.add_argument("--baidu-parallel", type=int, default=4, help="Upload threads per file for BaiduPCS-Go (default 4)")
+    ap.add_argument("--baidu-delete-local", action="store_true", help="Delete heavy local .zip & comparison.mp4 ONLY AFTER 3/3 remote Baidu byte-size verification (saves SSD space!)")
     ap.add_argument("--serve-portal", action="store_true", help="Also run a live local/LAN HTTP receiver web page (http://127.0.0.1:8788/) while the batch runs")
     ap.add_argument("--portal-port", type=int, default=8788, help="Port for --serve-portal (default 8788)")
     ap.add_argument("--export-every", type=int, default=1, help="Refresh CSVs & qa_dashboard.html every N completed shots (default 1 = instant per-shot update)")
@@ -2465,6 +2532,8 @@ def main() -> int:
                 print(f"  Download Links : {out_dir / 'download_links.txt'} (and .csv / .json)")
             if (out_dir / "LIVE_PORTAL_URL.txt").is_file():
                 print(f"  Cloud PortalURL: {out_dir / 'LIVE_PORTAL_URL.txt'}")
+            if (out_dir / "baidu_links.txt").is_file():
+                print(f"  Baidu Pan Links: {out_dir / 'baidu_links.txt'} (and .csv / .json)")
             print(f"  SQLite DB      : {db_path}")
 
             if args.auto_down:

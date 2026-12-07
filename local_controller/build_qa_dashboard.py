@@ -209,6 +209,8 @@ def collect_records(
                 "video_url": "",
                 "zip_url": "",
                 "sha256_url": "",
+                "baidu_url": "",
+                "baidu_pwd": "",
                 "_local_comp": None,
                 "_qa_dir": None,
             }
@@ -453,6 +455,17 @@ def collect_records(
             rec["sha256_url"] = str(dl_it["sha256_url"])
         if dl_it.get("comparison_url") and not rec["video_url"]:
             rec["video_url"] = str(dl_it["comparison_url"])
+
+    # 6c. Merge Baidu Netdisk share links (`baidu_links.json`) if present
+    bd_doc = _read_json_safe(root / "baidu_links.json")
+    for bd_it in (bd_doc or {}).get("items") or []:
+        sid = str(bd_it.get("shot_id") or "").strip()
+        if not sid:
+            continue
+        rec = _ensure(sid)
+        if bd_it.get("share_url"):
+            rec["baidu_url"] = str(bd_it["share_url"])
+            rec["baidu_pwd"] = str(bd_it.get("share_pwd") or "")
 
     # 7. Optional parallel ffmpeg 4-frame comparison filmstrip extraction for clips with local mp4 & no JPG sheets
     if extract_thumbs:
@@ -898,6 +911,7 @@ function renderGrid() {
             <button class="${d==='approved'?'ok':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'approved')">✓ 通过</button>
             <button class="${d==='rejected'?'danger':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'rejected')">✗ 回炉</button>
             ${it.zip_url ? `<a href="${escHtml(it.zip_url)}" target="_blank" rel="noopener" style="text-decoration:none;flex:1;display:flex"><button type="button" style="width:100%" title="直接下载 V1.1 成品 ZIP">⬇ ZIP</button></a>` : ''}
+            ${it.baidu_url ? `<a href="${escHtml(it.baidu_url)}" target="_blank" rel="noopener" style="text-decoration:none;flex:1;display:flex"><button type="button" style="width:100%" title="百度网盘${it.baidu_pwd ? ' 提取码: '+escHtml(it.baidu_pwd) : ''}">☁ 度盘</button></a>` : ''}
             <button onclick="openModalAt(${gIdx})">放大</button>
           </div>
         </article>`;

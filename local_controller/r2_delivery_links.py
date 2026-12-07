@@ -529,7 +529,21 @@ def write_delivery_link_files(
     def _atomic_write(p: Path, text: str) -> None:
         tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(text, encoding="utf-8", newline="\n")
-        os.replace(tmp, p)
+        try:
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, p)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.04 * (attempt + 1))
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     json_p = out / "download_links.json"
     csv_p = out / "download_links.csv"
@@ -635,12 +649,18 @@ def send_shot_webhook(webhook_url: str, shot_links: dict, summary: dict | None =
     prog = ""
     if isinstance(summary, dict) and summary.get("total"):
         prog = f" ({summary.get('pass', 0)}/{summary['total']} PASS)"
+    baidu_line = ""
+    if shot_links.get("baidu_share_url"):
+        pw = f" (提取码: {shot_links['baidu_share_pwd']})" if shot_links.get("baidu_share_pwd") else ""
+        baidu_line = f"\n百度网盘: {shot_links['baidu_share_url']}{pw}"
+    elif shot_links.get("baidu_remote_dir"):
+        baidu_line = f"\n百度网盘目录: {shot_links['baidu_remote_dir']}"
     text = (
         f"✅ 白模成品已完成: {sid}{prog}\n"
         f"大小: {mb} MB{sc} | 有效至: {shot_links.get('expires_str', '7天')}\n"
         f"ZIP下载: {shot_links.get('zip_url') or '(本地已同步)'}\n"
         f"对比视频: {shot_links.get('comparison_url') or '-'}\n"
-        f"SHA256: {str(shot_links.get('zip_sha256') or '')[:16]}"
+        f"SHA256: {str(shot_links.get('zip_sha256') or '')[:16]}{baidu_line}"
     )
     low = url.lower()
     if "open.feishu.cn" in low or "open.larksuite.com" in low:
