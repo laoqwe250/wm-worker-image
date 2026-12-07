@@ -46,6 +46,7 @@ import csv
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -74,9 +75,9 @@ from dispatch_batch import (  # noqa: E402
 
 TERMINAL_STATUSES = ("PASS", "NEEDS_REVIEW", "QUARANTINED", "FAILED")
 RATE_LIMIT_TOKENS = (
-    "429",
     "rate limit",
     "rate_limit",
+    "ratelimit",
     "too many requests",
     "resource_exhausted",
     "resource exhausted",
@@ -87,11 +88,20 @@ RATE_LIMIT_TOKENS = (
     "rolling quota",
     "capacity exhausted",
 )
+_HTTP_429_RE = re.compile(
+    r"(?:"
+    r"http(?:/\d(?:\.\d)?)?\s+(?:error\s+)?429\b"
+    r"|(?:status|status_code|statuscode|http_status|error_code|error|err|code)\s*[\"'`=:(\s]{1,4}429\b"
+    r"|\b429\s+(?:too\s+many|rate[\s_-]*limit|quota|resource[\s_-]*exhausted|error|status)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def is_rate_limit_text(text: str) -> bool:
-    low = str(text or "").lower()
-    return any(tok in low for tok in RATE_LIMIT_TOKENS)
+    s = str(text or "")
+    low = s.lower()
+    return any(tok in low for tok in RATE_LIMIT_TOKENS) or bool(_HTTP_429_RE.search(s))
 
 
 def probe_video_duration_fast(path: Path) -> tuple[float, int]:
@@ -453,20 +463,33 @@ class BatchQueueDB:
                 )
             self._conn.commit()
 
-    def shorten_machine_cooldown(self, name: str, max_cooldown_min: float) -> None:
-        """Shorten an active COOLDOWN window (e.g. for brief pause before intra-slot fallback model)."""
+    def shorten_machine_cooldown(self, name: str, max_cooldown_min: float, cap_streak: int | None = None) -> None:
+        """Shorten an active COOLDOWN window (e.g. brief pause before intra-slot fallback model).
+        Optionally caps `cooldown_streak` so stale in-flight primary-model 429s do not skip fallback testing."""
         now = time.time()
         cap_until = now + max(0.0, float(max_cooldown_min)) * 60.0
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE machines SET
-                    cooldown_until=CASE WHEN cooldown_until > ? THEN ? ELSE cooldown_until END,
-                    last_heartbeat=?
-                WHERE name=? AND status='COOLDOWN'
-                """,
-                (cap_until, cap_until, now, name),
-            )
+            if cap_streak is not None:
+                self._conn.execute(
+                    """
+                    UPDATE machines SET
+                        cooldown_until=CASE WHEN cooldown_until > ? THEN ? ELSE cooldown_until END,
+                        cooldown_streak=CASE WHEN cooldown_streak > ? THEN ? ELSE cooldown_streak END,
+                        last_heartbeat=?
+                    WHERE name=? AND status='COOLDOWN'
+                    """,
+                    (cap_until, cap_until, int(cap_streak), int(cap_streak), now, name),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE machines SET
+                        cooldown_until=CASE WHEN cooldown_until > ? THEN ? ELSE cooldown_until END,
+                        last_heartbeat=?
+                    WHERE name=? AND status='COOLDOWN'
+                    """,
+                    (cap_until, cap_until, now, name),
+                )
             self._conn.commit()
 
     def mark_machine_rotated_out(self, name: str, cooldown_min: float, reason: str, slot: str = "") -> None:
@@ -595,7 +618,7 @@ class BatchQueueDB:
                 (until, streak, reason[:400], now, name),
             )
             self._conn.commit()
-        return round(cd_min, 1), streak
+        return cd_min, streak
 
     def set_machine_offline(self, name: str, reason: str) -> None:
         now = time.time()
@@ -609,9 +632,19 @@ class BatchQueueDB:
     def record_machine_ssh_error(self, name: str, reason: str, max_consec: int = 4) -> int:
         now = time.time()
         with self._lock:
-            row = self._conn.execute("SELECT consecutive_errors FROM machines WHERE name=?", (name,)).fetchone()
+            row = self._conn.execute(
+                "SELECT consecutive_errors, status, cooldown_until FROM machines WHERE name=?", (name,)
+            ).fetchone()
             ce = (int(row["consecutive_errors"]) + 1) if row else 1
-            new_st = "OFFLINE" if ce >= max_consec else "ONLINE"
+            cur_st = str(row["status"]) if row else "ONLINE"
+            cur_cu = float(row["cooldown_until"] or 0.0) if row else 0.0
+            # Never overwrite an active COOLDOWN (e.g. a 5h rotation rest) back to ONLINE!
+            if cur_st == "COOLDOWN" and cur_cu > now:
+                new_st = "COOLDOWN"
+            elif ce >= max_consec:
+                new_st = "OFFLINE"
+            else:
+                new_st = cur_st if cur_st == "OFFLINE" else "ONLINE"
             self._conn.execute(
                 "UPDATE machines SET consecutive_errors=?, status=?, last_error=?, last_heartbeat=? WHERE name=?",
                 (ce, new_st, reason[:400], now, name),
@@ -806,7 +839,9 @@ class BatchQueueDB:
                     self._conn.execute(
                         """
                         UPDATE machines SET
-                            status='COOLDOWN', cooldown_until=?, cooldown_streak=?,
+                            status='COOLDOWN',
+                            cooldown_until=MAX(cooldown_until, ?),
+                            cooldown_streak=?,
                             rate_limit_hits=rate_limit_hits+1, last_error=?, last_heartbeat=?
                         WHERE name=?
                         """,
@@ -1647,6 +1682,21 @@ class DynamicClusterRunner:
                     self.db.mark_machine_rotated_out(old_name, rot_cd_min, f"Rotated out (new boot failed: {err_msg[:120]})", slot=old_slot)
                     with self._swap_lock:
                         self._pending_rotate_reasons.pop(old_name, None)
+            # Put failed replacement slot `new_name` into cooldown so a broken/expired standby slot
+            # (with last_heartbeat=0.0) never causes an infinite poison-slot retry loop!
+            if new_name:
+                low_err = err_msg.lower()
+                is_auth_or_proxy = any(
+                    tok in low_err for tok in ("auth_ready=false", "missing_auth", "unauthenticated", "duplicate_proxy")
+                )
+                fail_cd = rot_cd_min if is_auth_or_proxy else min(rot_cd_min, 15.0)
+                if fail_cd > 0:
+                    self.db.mark_machine_rotated_out(
+                        new_name,
+                        fail_cd,
+                        f"Standby boot/deploy failed ({'auth/proxy' if is_auth_or_proxy else 'infra'}): {err_msg[:180]}",
+                        slot=new_slot,
+                    )
             self.db.log_rotation(old_name, old_slot, new_name, new_slot, reason, False, detail=err_msg)
             print(f"[rotate] WARN: Swap {old_name or '(replenish)'} -> {new_name} failed: {err_msg}", flush=True)
         finally:
@@ -1751,9 +1801,22 @@ class DynamicClusterRunner:
                 with self._cfg_lock:
                     self._inflight_slots[mname] = max(0, int(self._inflight_slots.get(mname, 1)) - 1)
 
+            with self._cfg_lock:
+                live_now = self._machine_cfgs.get(mname) or {}
+                pod_stale = (
+                    not (live_now.get("ssh_host") or "").strip()
+                    or (str(m_cfg.get("pod_id") or "") != str(live_now.get("pod_id") or ""))
+                )
+
             if is_infra:
                 err_s = str(res.get("error") or "SSH disconnect")
                 self.db.release_job(sid, err_s, burn_attempt=False)
+                if pod_stale:
+                    print(
+                        f"[{mname}#s{slot_idx}] Stale SSH exit on already-rotated pod for '{sid}' -> returned to queue (ignored for new slot state).",
+                        flush=True,
+                    )
+                    continue
                 ce = self.db.record_machine_ssh_error(mname, err_s, max_consec=4)
                 print(
                     f"[{mname}#s{slot_idx}] SSH error on '{sid}' -> returned to PENDING "
@@ -1767,6 +1830,13 @@ class DynamicClusterRunner:
                     self._maybe_schedule_rotation(mname, rsn)
                 else:
                     self.stop_evt.wait(min(20.0, max(0.02, self._loop_tick_s * ce)))
+                continue
+
+            if pod_stale and (
+                bool(res.get("rate_limited"))
+                or (str(res.get("status") or "FAILED") != "SUCCESS" and is_rate_limit_text(str(res.get("error") or "")))
+            ):
+                self.db.release_job(sid, f"[Stale RATE_LIMITED on rotated {mname}] {str(res.get('error') or '')[:260]}", burn_attempt=False)
                 continue
 
             new_st, cd_min, streak = self.db.complete_job(
@@ -1802,13 +1872,21 @@ class DynamicClusterRunner:
                     )
                     continue
 
+                if stale_primary_before_fb:
+                    brief_cd = min(float(self.opts.quota_cooldown_min), 0.25)
+                    self.db.shorten_machine_cooldown(mname, brief_cd, cap_streak=max(1, rot_streak - 1))
+                    print(
+                        f"[{mname}#s{slot_idx}] Stale primary-model 429 on '{sid}' while waiting to test fallback '{fb_model}' "
+                        f"-> returned to queue (keeping {brief_cd * 60.0:.1f}s pause).",
+                        flush=True,
+                    )
+                    continue
+
                 print(
                     f"[{mname}#s{slot_idx}] RATE-LIMITED/QUOTA on '{sid}' -> returned to queue (0 attempt burned); "
                     f"machine '{mname}' cooling down {cd_min}m (streak={streak})!",
                     flush=True,
                 )
-                if stale_primary_before_fb:
-                    continue
 
                 rot_scheduled = False
                 if auto_rot and streak >= rot_streak:
@@ -1818,18 +1896,35 @@ class DynamicClusterRunner:
                     rot_scheduled = self._maybe_schedule_rotation(mname, rsn)
 
                 if (not rot_scheduled) and self.opts.auto_down_cooled and streak >= int(self.opts.auto_down_cooled_streak) and m_cfg.get("pod_id"):
-                    if auto_rot:
-                        self._retire_local_machine_cfg(mname)
-                        self.db.mark_machine_rotated_out(
-                            mname, rot_cd_min, f"Auto-terminated after {streak} quota hits (waiting for cooldown)", slot=str(m_cfg.get("slot") or "")
-                        )
-                        with self._swap_lock:
-                            self._pending_rotate_reasons.pop(mname, None)
-                    else:
-                        self.db.set_machine_offline(mname, f"Auto-terminated after {streak} quota cooldown hits")
-                        self._retire_local_machine_cfg(mname)
-                    terminate_single_runpod(self.cfg_path, str(m_cfg["pod_id"]), mname)
+                    # Atomic single-terminator guard so two sibling slots never double-terminate the same pod
+                    do_term = False
+                    with self._cfg_lock:
+                        cur_c = self._machine_cfgs.get(mname) or {}
+                        if cur_c.get("pod_id") == m_cfg.get("pod_id") and (cur_c.get("ssh_host") or "").strip():
+                            cur_copy = dict(cur_c)
+                            cur_copy["ssh_host"] = ""
+                            cur_copy["pod_id"] = ""
+                            cur_copy["pod_name"] = ""
+                            self._machine_cfgs[mname] = cur_copy
+                            self._machine_active_model.pop(mname, None)
+                            self._machine_fb_tried.pop(mname, None)
+                            do_term = True
+                    if do_term:
+                        if auto_rot:
+                            self.db.mark_machine_rotated_out(
+                                mname, rot_cd_min, f"Auto-terminated after {streak} quota hits (waiting for cooldown)", slot=str(m_cfg.get("slot") or "")
+                            )
+                            with self._swap_lock:
+                                self._pending_rotate_reasons.pop(mname, None)
+                        else:
+                            self.db.set_machine_offline(mname, f"Auto-terminated after {streak} quota cooldown hits")
+                        terminate_single_runpod(self.cfg_path, str(m_cfg["pod_id"]), mname)
                 continue
+
+            # Clear any stale pending rotation if this live machine recovered and finished a shot cleanly!
+            if not pod_stale:
+                with self._swap_lock:
+                    self._pending_rotate_reasons.pop(mname, None)
 
             sc_s = f" score={res.get('critic_score')}" if res.get("critic_score") is not None else ""
             el_s = f" in {float(res.get('elapsed_sec') or 0.0):.1f}s"
@@ -1875,8 +1970,10 @@ class DynamicClusterRunner:
                 self.stop_evt.set()
                 break
             if now - last_reload >= reload_interval_s:
-                for m in self._load_active_machines():
-                    mn = m["name"]
+                fresh_all = self._read_cfg_fresh().get("machines") or []
+                live_by_name = {m["name"]: m for m in fresh_all if (m.get("ssh_host") or "").strip()}
+                cleared_names = {m["name"] for m in fresh_all if not (m.get("ssh_host") or "").strip()}
+                for mn, m in live_by_name.items():
                     with self._swap_lock:
                         if mn in self._swapping_machines or mn in self._pending_new_machines:
                             continue
@@ -1887,6 +1984,19 @@ class DynamicClusterRunner:
                     elif prev and (prev.get("ssh_host") != m.get("ssh_host") or prev.get("pod_id") != m.get("pod_id")):
                         self._spawn_machine_slots(m, force_online=True)
                         print(f"[queue] Hot-updated endpoint for '{mn}' (pod={m.get('pod_id','')}).", flush=True)
+                # Detect external manual `--down-machine` clearing ssh_host mid-batch
+                for mn in cleared_names:
+                    with self._swap_lock:
+                        if mn in self._swapping_machines or mn in self._pending_new_machines:
+                            continue
+                    with self._cfg_lock:
+                        prev = self._machine_cfgs.get(mn)
+                        was_live = bool(prev and (prev.get("ssh_host") or "").strip())
+                    if was_live:
+                        self._retire_local_machine_cfg(mn)
+                        with self._swap_lock:
+                            self._pending_rotate_reasons.pop(mn, None)
+                        print(f"[queue] Detected cleared ssh_host for '{mn}' -> retired locally.", flush=True)
                 last_reload = now
             if bool(getattr(self.opts, "auto_rotate_slots", False)) and (now - last_rot_chk >= rot_check_iv):
                 self._tick_rotations()
@@ -1924,6 +2034,9 @@ class DynamicClusterRunner:
             st_copy = list(self._swap_threads)
         for st in st_copy:
             st.join(timeout=15.0)
+            if st.is_alive():
+                print(f"[rotate] Waiting for in-flight swap thread '{st.name}' to finish recording pod state (up to 90s)...", flush=True)
+                st.join(timeout=90.0)
         self.db.recover_expired_leases(force_all=True)
         self._maybe_export(force=True)
         return self.db.get_summary()

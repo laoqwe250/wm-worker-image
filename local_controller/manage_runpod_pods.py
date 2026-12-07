@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 _HERE = Path(__file__).resolve().parent
@@ -65,12 +66,35 @@ def _raw_proxy_value(m: dict) -> str:
     return (m.get("static_isp_proxy") or m.get("static_isp_socks5") or "").strip()
 
 
-def proxy_key_sha256(m: dict) -> str:
-    """Return full SHA-256 hex digest of a slot's proxy string (empty if none); never exposes credentials."""
-    raw = _raw_proxy_value(m)
-    if not raw:
+def _normalize_proxy_for_hash(raw: str) -> str:
+    s = (raw or "").strip().rstrip("/")
+    if not s:
         return ""
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    if "://" in s:
+        try:
+            u = urllib.parse.urlsplit(s)
+            scheme = (u.scheme or "").lower()
+            host = (u.hostname or "").lower()
+            if host:
+                if ":" in host and not host.startswith("["):
+                    host = f"[{host}]"
+                auth = ""
+                if u.username is not None:
+                    auth = u.username + (f":{u.password}" if u.password is not None else "") + "@"
+                port = f":{u.port}" if u.port is not None else ""
+                path = (u.path or "").rstrip("/")
+                return f"{scheme}://{auth}{host}{port}{path}"
+        except Exception:
+            pass
+    return s
+
+
+def proxy_key_sha256(m: dict) -> str:
+    """Return full SHA-256 hex digest of a normalized proxy string (empty if none); never exposes credentials."""
+    norm = _normalize_proxy_for_hash(_raw_proxy_value(m))
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
 
 
 def proxy_hash8(m: dict) -> str:
@@ -725,10 +749,17 @@ def cmd_down_machine(
         print(f"[{machine_name}] Backing up encrypted slot '{slot}' before termination...", flush=True)
         deployer = cfg_path.parent / "local_controller" / "deploy_two_machines.py"
         if deployer.is_file():
-            subprocess.run(
-                [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name, "--backup-slots"],
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name, "--backup-slots"],
+                    check=False,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                print(
+                    f"[{machine_name}] WARN: Slot backup timed out after 120s; proceeding to terminate pod to avoid idle billing.",
+                    flush=True,
+                )
 
     if pod_id:
         print(f"[{machine_name}] Terminating single pod {pod_id} (slot={slot})...", flush=True)
@@ -878,25 +909,35 @@ def cmd_up_machine(
     if not skip_deploy:
         time.sleep(6.0)
         deployer = cfg_path.parent / "local_controller" / "deploy_two_machines.py"
-        cmd = [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name]
-        if cfg.get("prebaked_image"):
-            cmd.append("--skip-bootstrap")
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if proc.stdout:
-            print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n", flush=True)
-        if proc.stderr:
-            print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr, flush=True)
-        summary_rows = _parse_deploy_summary(proc.stdout or "")
-        deploy_entry = next((r for r in summary_rows if r.get("name") == machine_name), None)
         fail_reason = ""
-        if proc.returncode != 0:
-            fail_reason = f"deploy rc={proc.returncode}"
-        elif deploy_entry is None:
-            fail_reason = "deploy summary missing machine entry"
-        elif deploy_entry.get("status") in ("ERROR", "SKIPPED"):
-            fail_reason = f"deploy status={deploy_entry.get('status')}: {deploy_entry.get('error') or deploy_entry.get('reason') or ''}"
-        elif require_auth and not bool(deploy_entry.get("auth_ready")):
-            fail_reason = f"deploy status={deploy_entry.get('status')} (auth_ready=false)"
+        if not deployer.is_file():
+            fail_reason = f"deployer script missing: {deployer}"
+        else:
+            cmd = [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name]
+            if cfg.get("prebaked_image"):
+                cmd.append("--skip-bootstrap")
+            try:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600
+                )
+            except subprocess.TimeoutExpired:
+                proc = None
+                fail_reason = "deploy timed out after 600s"
+            if proc is not None:
+                if proc.stdout:
+                    print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n", flush=True)
+                if proc.stderr:
+                    print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr, flush=True)
+                summary_rows = _parse_deploy_summary(proc.stdout or "")
+                deploy_entry = next((r for r in summary_rows if r.get("name") == machine_name), None)
+                if proc.returncode != 0:
+                    fail_reason = f"deploy rc={proc.returncode}"
+                elif deploy_entry is None:
+                    fail_reason = "deploy summary missing machine entry"
+                elif deploy_entry.get("status") in ("ERROR", "SKIPPED"):
+                    fail_reason = f"deploy status={deploy_entry.get('status')}: {deploy_entry.get('error') or deploy_entry.get('reason') or ''}"
+                elif require_auth and not bool(deploy_entry.get("auth_ready")):
+                    fail_reason = f"deploy status={deploy_entry.get('status')} (auth_ready=false)"
 
         if fail_reason:
             print(

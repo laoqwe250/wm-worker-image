@@ -110,9 +110,9 @@ class _CrossProcessSlotLock:
 
 
 _RATE_LIMIT_PATTERNS = (
-    "429",
     "rate limit",
     "rate_limit",
+    "ratelimit",
     "too many requests",
     "resource_exhausted",
     "resource exhausted",
@@ -123,11 +123,20 @@ _RATE_LIMIT_PATTERNS = (
     "rolling quota",
     "capacity exhausted",
 )
+_HTTP_429_RE = re.compile(
+    r"(?:"
+    r"http(?:/\d(?:\.\d)?)?\s+(?:error\s+)?429\b"
+    r"|(?:status|status_code|statuscode|http_status|error_code|error|err|code)\s*[\"'`=:(\s]{1,4}429\b"
+    r"|\b429\s+(?:too\s+many|rate[\s_-]*limit|quota|resource[\s_-]*exhausted|error|status)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def is_rate_limit_error(text: str) -> bool:
-    low = str(text or "").lower()
-    return any(tok in low for tok in _RATE_LIMIT_PATTERNS)
+    s = str(text or "")
+    low = s.lower()
+    return any(tok in low for tok in _RATE_LIMIT_PATTERNS) or bool(_HTTP_429_RE.search(s))
 
 
 def extract_critic_score(verdict: dict | None) -> float | None:

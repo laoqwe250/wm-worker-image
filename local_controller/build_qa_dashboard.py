@@ -875,8 +875,8 @@ function renderGrid() {
             ${errHtml}
           </div>
           <div class="card-foot">
-            <button class="${d==='approved'?'ok':''}" onclick="markShot('${escHtml(it.shot_id)}','approved')">✓ 通过</button>
-            <button class="${d==='rejected'?'danger':''}" onclick="markShot('${escHtml(it.shot_id)}','rejected')">✗ 回炉</button>
+            <button class="${d==='approved'?'ok':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'approved')">✓ 通过</button>
+            <button class="${d==='rejected'?'danger':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'rejected')">✗ 回炉</button>
             <button onclick="openModalAt(${gIdx})">放大看</button>
           </div>
         </article>`;
@@ -978,7 +978,7 @@ function renderModal() {
     ${it.error ? `<div><h3>错误 / 隔离原因</h3><pre class="box" style="color:#fecaca">${escHtml(it.error)}</pre></div>` : ''}
     <div>
       <h3>人工备注</h3>
-      <textarea class="note" placeholder="写下需要修改的问题（导出 CSV/JSON 会一起带上）..." oninput="saveNote('${escHtml(it.shot_id)}', this.value)">${escHtml(curNote)}</textarea>
+      <textarea class="note" data-sid="${escHtml(it.shot_id)}" placeholder="写下需要修改的问题（导出 CSV/JSON 会一起带上）..." oninput="saveNote(this.dataset.sid, this.value)">${escHtml(curNote)}</textarea>
     </div>
     <div>
       <h3>分阶段耗时</h3>
