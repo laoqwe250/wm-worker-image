@@ -495,15 +495,25 @@ def main() -> int:
         sk = args.stoken.strip()
         if not bd:
             print("=== 百度网盘直连登录 (BaiduPCS-Go，不走任何代理) ===")
-            print("获取 BDUSS 方法：浏览器打开 https://pan.baidu.com 并登录 -> 按 F12 -> Application(应用) -> Cookies -> https://pan.baidu.com")
-            print("复制 BDUSS 的值（如需自动生成分享链接，顺便复制 STOKEN；可留空回车）。\n")
-            import getpass
-            bd = getpass.getpass("请粘贴 BDUSS（或整条 Cookie 字符串，输入时不显示明文，回车确认）: ").strip()
+            print("获取 BDUSS 方法：")
+            print("  1. 浏览器打开 https://pan.baidu.com 并登录你的百度账号")
+            print("  2. 按 F12 -> 点击顶部 Application(应用) -> 左侧 Cookies -> https://pan.baidu.com")
+            print("  3. 找到 BDUSS，双击它的 Value 复制（如需自动生成分享链接，顺便复制 STOKEN）")
+            print("  * 支持直接按 Ctrl+V 或鼠标右键粘贴；回车确认后会自动清屏防凭证残留！\n")
+            bd = input("请粘贴 BDUSS（或整条 Cookie 字符串）后按回车: ").strip().strip('"').strip("'")
+            if bd.lower().startswith("cookie:"):
+                bd = bd.split(":", 1)[1].strip()
             if "BDUSS=" in bd and ";" in bd:
+                if os.name == "nt":
+                    os.system("cls")
+                print("已读取 Cookie（已自动清屏），正在直连登录百度网盘（不走代理）...", flush=True)
                 st = login_with_bduss("", cookies=bd, config_dir=cfg_dir)
                 print("BAIDU_LOGIN_OK:", json.dumps(st, ensure_ascii=False, indent=2))
                 return 0
-            sk = getpass.getpass("请粘贴 STOKEN（可选，如需自动生成分享链接建议填写，回车跳过）: ").strip()
+            sk = input("请粘贴 STOKEN（可选，如需自动生成分享链接建议填，直接回车可跳过）: ").strip().strip('"').strip("'")
+            if os.name == "nt":
+                os.system("cls")
+            print("已读取凭证（已自动清屏），正在直连登录百度网盘（不走代理）...", flush=True)
         st = login_with_bduss(bd, stoken=sk, config_dir=cfg_dir)
         print("BAIDU_LOGIN_OK:", json.dumps(st, ensure_ascii=False, indent=2))
         return 0
