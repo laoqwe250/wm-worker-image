@@ -496,6 +496,48 @@ def _terminate_pod_id(api_key: str, pod_id: str) -> None:
     gql(api_key, mut, {"input": {"podId": pod_id}})
 
 
+def _run_deploy_streaming(cmd: list[str], timeout_sec: int = 600) -> tuple[int, str]:
+    """Stream `deploy_two_machines.py` output live line-by-line while capturing text for summary parsing."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(float(timeout_sec), _on_timeout)
+    timer.daemon = True
+    timer.start()
+    lines: list[str] = []
+    try:
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            lines.append(ln)
+            print(ln, end="", flush=True)
+        proc.wait(timeout=15)
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+    if timed_out.is_set():
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_sec)
+    return int(proc.returncode or 0), "".join(lines)
+
+
 def _parse_deploy_summary(stdout_text: str) -> list[dict]:
     marker = "=== DEPLOYMENT SUMMARY ==="
     idx = (stdout_text or "").rfind(marker)
@@ -917,21 +959,15 @@ def cmd_up_machine(
             if cfg.get("prebaked_image"):
                 cmd.append("--skip-bootstrap")
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600
-                )
+                rc_dep, dep_out = _run_deploy_streaming(cmd, timeout_sec=600)
             except subprocess.TimeoutExpired:
-                proc = None
+                rc_dep, dep_out = -1, ""
                 fail_reason = "deploy timed out after 600s"
-            if proc is not None:
-                if proc.stdout:
-                    print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n", flush=True)
-                if proc.stderr:
-                    print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr, flush=True)
-                summary_rows = _parse_deploy_summary(proc.stdout or "")
+            if not fail_reason:
+                summary_rows = _parse_deploy_summary(dep_out)
                 deploy_entry = next((r for r in summary_rows if r.get("name") == machine_name), None)
-                if proc.returncode != 0:
-                    fail_reason = f"deploy rc={proc.returncode}"
+                if rc_dep != 0:
+                    fail_reason = f"deploy rc={rc_dep}"
                 elif deploy_entry is None:
                     fail_reason = "deploy summary missing machine entry"
                 elif deploy_entry.get("status") in ("ERROR", "SKIPPED"):

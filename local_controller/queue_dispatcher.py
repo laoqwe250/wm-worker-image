@@ -1167,6 +1167,27 @@ def _sync_remote_qa_meta(client, m: dict, remote_qa_dir: str, local_qa_dir: Path
         return ""
 
 
+def _kill_remote_shot_pgroup(client, r_pidfile: str, r_manifest: str) -> None:
+    """Best-effort termination of an entire isolated shot process group (worker + agy + blender)."""
+    try:
+        q_pf = shlex.quote(r_pidfile)
+        q_mf = shlex.quote(r_manifest)
+        kill_cmd = (
+            f"if [ -s {q_pf} ]; then "
+            f"pg=$(cat {q_pf} 2>/dev/null); "
+            f"[ -n \"$pg\" ] && kill -TERM -- -\"$pg\" 2>/dev/null || true; "
+            f"sleep 0.5; "
+            f"[ -n \"$pg\" ] && kill -KILL -- -\"$pg\" 2>/dev/null || true; "
+            f"rm -f {q_pf}; "
+            f"fi; "
+            f"pkill -f {q_mf} 2>/dev/null || true"
+        )
+        _, ko, _ = client.exec_command(kill_cmd, timeout=12)
+        ko.channel.recv_exit_status()
+    except Exception:
+        pass
+
+
 def default_ssh_shot_executor(
     m: dict,
     job: dict,
@@ -1175,6 +1196,7 @@ def default_ssh_shot_executor(
     opts: argparse.Namespace,
     model_to_use: str,
     heartbeat_cb,
+    stop_evt: threading.Event | None = None,
 ) -> tuple[dict, str, bool]:
     """Execute 1 isolated shot on cloud pod `m` over SSH with cross-process pod-wide GPU/solve/LLM locks.
     Returns `(result_dict, local_qa_meta_dir, is_ssh_infra_error)`."""
@@ -1187,6 +1209,7 @@ def default_ssh_shot_executor(
     r_manifest = f"{r_meta}/{sid}_manifest.json"
     r_report = f"{r_meta}/{sid}_report.json"
     r_prog = f"{r_meta}/{sid}_progress.jsonl"
+    r_pidfile = f"{r_meta}/{sid}.pgid"
     r_video = f"{r_in}/{sid}{ext}"
     rclone_dest = (cfg.get("rclone_dest") or "").strip()
 
@@ -1195,6 +1218,8 @@ def default_ssh_shot_executor(
         client = connect_ssh(m)
         _, so, se = client.exec_command(f"mkdir -p {r_in} {r_out} {r_meta}", timeout=25)
         so.channel.recv_exit_status()
+        # Clean any stale leftover worker for this exact shot_id before resuming
+        _kill_remote_shot_pgroup(client, r_pidfile, r_manifest)
 
         task_entry = {
             "shot_id": sid,
@@ -1260,7 +1285,8 @@ def default_ssh_shot_executor(
         if job.get("pass_tier") == "rescue_xhigh":
             prep_cmd = f"rm -f /data/workspaces/{shlex.quote(sid)}/_scratch/.blend_solved_patch_sha && "
 
-        full_cmd = f"{prep_cmd}{env_prefix}" + " ".join(wcmd)
+        inner_cmd = f"echo $$ > {shlex.quote(r_pidfile)}; rm -f {shlex.quote(r_report)}; {prep_cmd}exec env {env_prefix}" + " ".join(wcmd)
+        full_cmd = f"setsid bash -c {shlex.quote(inner_cmd)}"
         stdin, stdout, stderr = client.exec_command(full_cmd, get_pty=False)
         stdin.close()
         chan = stdout.channel
@@ -1281,8 +1307,18 @@ def default_ssh_shot_executor(
             if now - last_hb >= 30.0:
                 heartbeat_cb()
                 last_hb = now
+            if stop_evt is not None and stop_evt.is_set():
+                chan.close()
+                _kill_remote_shot_pgroup(client, r_pidfile, r_manifest)
+                return (
+                    {"shot_id": sid, "status": "CANCELLED", "cancelled": True,
+                     "elapsed_sec": round(now - shot_t0, 1),
+                     "error": "Cancelled by controller shutdown / max-batch-minutes deadline"},
+                    "", False,
+                )
             if now - shot_t0 > shot_hard_sec:
                 chan.close()
+                _kill_remote_shot_pgroup(client, r_pidfile, r_manifest)
                 return (
                     {"shot_id": sid, "status": "FAILED", "elapsed_sec": round(now - shot_t0, 1),
                      "error": f"Controller shot hard timeout ({opts.shot_timeout_minutes:.0f}m)"},
@@ -1513,14 +1549,6 @@ class DynamicClusterRunner:
                     self._pending_rotate_reasons.pop(old_name, None)
                     return False
 
-            pend_cnt = self.db.count_pending_jobs()
-            if pend_cnt < min_rem:
-                self._log_skip_throttled(
-                    f"min_rem:{old_name}",
-                    f"[rotate] Guardrail: pending_jobs={pend_cnt} < min_remaining_jobs_to_rotate={min_rem}; skipping swap for '{old_name or 'replenish'}'.",
-                )
-                return False
-
             cfg = self._read_cfg_fresh()
             machines = cfg.get("machines") or []
             live_names = {str(m.get("name") or "") for m in machines if (m.get("ssh_host") or "").strip()}
@@ -1535,6 +1563,14 @@ class DynamicClusterRunner:
                     self._retire_local_machine_cfg(old_name)
                     self._pending_rotate_reasons.pop(old_name, None)
                     return False
+
+            pend_cnt = self.db.count_pending_jobs()
+            if pend_cnt < min_rem:
+                self._log_skip_throttled(
+                    f"min_rem:{old_name}",
+                    f"[rotate] Guardrail: pending_jobs={pend_cnt} < min_remaining_jobs_to_rotate={min_rem}; skipping swap for '{old_name or 'replenish'}'.",
+                )
+                return False
 
             # Strict 1:1 proxy isolation: forbid sharing proxy with ANY live agy OAuth pod,
             # any currently booting replacement pod, OR `old_name` itself!
@@ -1793,13 +1829,24 @@ class DynamicClusterRunner:
             print(f"[{mname}#s{slot_idx}] Claimed '{sid}' ({tag}, model={model_use or 'default'})", flush=True)
 
             try:
-                res, qa_local, is_infra = self.shot_executor(
-                    m_cfg, job, self._cfg, self.out_dir, self.opts, model_use,
-                    lambda: self.db.renew_lease(sid, mname, lease_sec=lease_sec),
-                )
+                if self.shot_executor is default_ssh_shot_executor:
+                    res, qa_local, is_infra = self.shot_executor(
+                        m_cfg, job, self._cfg, self.out_dir, self.opts, model_use,
+                        lambda: self.db.renew_lease(sid, mname, lease_sec=lease_sec),
+                        stop_evt=self.stop_evt,
+                    )
+                else:
+                    res, qa_local, is_infra = self.shot_executor(
+                        m_cfg, job, self._cfg, self.out_dir, self.opts, model_use,
+                        lambda: self.db.renew_lease(sid, mname, lease_sec=lease_sec),
+                    )
             finally:
                 with self._cfg_lock:
                     self._inflight_slots[mname] = max(0, int(self._inflight_slots.get(mname, 1)) - 1)
+
+            if bool(res.get("cancelled")):
+                self.db.release_job(sid, str(res.get("error") or "Cancelled on shutdown"), burn_attempt=False)
+                return
 
             with self._cfg_lock:
                 live_now = self._machine_cfgs.get(mname) or {}
