@@ -26,6 +26,11 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
 
 CLUSTER_ROOT = Path(__file__).resolve().parent.parent
@@ -132,6 +137,102 @@ def list_remote(r2_root: str) -> dict:
     return summary
 
 
+def _is_trio_ok(v1_dir: Path, zip_name: str) -> bool:
+    zp = v1_dir / zip_name
+    sp = v1_dir / f"{zip_name}.sha256"
+    cp = v1_dir / "comparison.mp4"
+    if not (zp.is_file() and sp.is_file() and cp.is_file()):
+        return False
+    try:
+        raw = sp.read_text(encoding="utf-8").strip()
+        exp, fn = raw.split("  ", 1)
+        return fn.strip() == zip_name and sha256_file(zp) == exp.strip().lower()
+    except Exception:
+        return False
+
+
+def watch_and_pull_per_shot(
+    r2_root: str,
+    out_dir: Path,
+    interval_sec: float = 15.0,
+    public_base_url: str = "",
+    publish_index: bool = False,
+    expires_hours: float = 168.0,
+    once: bool = False,
+) -> int:
+    """Continuously poll Cloudflare R2 and download+verify EACH newly finished V1.1 trio one by one!"""
+    from r2_delivery_links import MAX_PRESIGN_SEC, build_shot_links, list_r2_completed_trios, write_delivery_link_files
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ttl = max(60, min(MAX_PRESIGN_SEC, int(round(float(expires_hours) * 3600.0))))
+    verified_seen: set[str] = set()
+    print(f"=== R2 逐条实时监听接收已启动 (每 {interval_sec:.0f}s 扫描一次，按 Ctrl+C 停止) ===", flush=True)
+    print(f"  云端来源: {r2_root}", flush=True)
+    print(f"  本机接收: {out_dir}", flush=True)
+    pulled_total = 0
+    try:
+        while True:
+            trios = list_r2_completed_trios(r2_root, RCLONE_CONF)
+            changed = False
+            for g in trios:
+                sid = g["shot_id"]
+                zn = g["zip_name"]
+                if sid in verified_seen:
+                    continue
+                v1 = out_dir / "data" / sid / "v1"
+                v1.mkdir(parents=True, exist_ok=True)
+                if _is_trio_ok(v1, zn):
+                    verified_seen.add(sid)
+                    continue
+                print(f"[watch] 发现新成品 '{sid}' ({g['zip_bytes']/1e6:.1f} MB) -> 立即拉回并校验 SHA-256...", flush=True)
+                src = f"{r2_root}/data/{sid}/v1"
+                ok = True
+                for fn in (zn, "comparison.mp4", f"{zn}.sha256"):
+                    try:
+                        run_rclone(["copyto", f"{src}/{fn}", str(v1 / fn), "--retries", "5", "--low-level-retries", "10"])
+                    except Exception as exc:
+                        print(f"[watch] WARN: 拉取 {sid}/{fn} 失败（下轮重试）: {exc}", flush=True)
+                        ok = False
+                        break
+                if ok and _is_trio_ok(v1, zn):
+                    verified_seen.add(sid)
+                    pulled_total += 1
+                    changed = True
+                    print(f"[watch] ✓ '{sid}' 已落盘且 SHA-256 通过 -> {v1}", flush=True)
+                elif ok:
+                    print(f"[watch] WARN: '{sid}' SHA-256 校验未通过，下轮自动重拉。", flush=True)
+
+            if changed or (once and trios) or (trios and not (out_dir / "delivery_portal.html").is_file()):
+                link_items = []
+                for g in trios:
+                    sid = g["shot_id"]
+                    zn = g["zip_name"]
+                    sha_hex = ""
+                    sp = out_dir / "data" / sid / "v1" / f"{zn}.sha256"
+                    if sp.is_file():
+                        try:
+                            sha_hex = sp.read_text(encoding="utf-8", errors="ignore").strip().split()[0]
+                        except Exception:
+                            pass
+                    link_items.append(build_shot_links(
+                        sid, r2_root, RCLONE_CONF, public_base_url, expires_sec=ttl,
+                        zip_name=zn, zip_bytes=g["zip_bytes"], zip_sha256=sha_hex,
+                        comparison_bytes=g["comparison_bytes"], finished_at=g["mod_ts"],
+                    ))
+                info = write_delivery_link_files(
+                    out_dir, link_items, rclone_dest=r2_root,
+                    publish_r2_index=publish_index, rclone_conf=RCLONE_CONF,
+                    public_base_url=public_base_url, expires_sec=ttl,
+                )
+                print(f"[watch] 已更新下载链接与接收页 ({info['count']} 条) -> {info['html']}", flush=True)
+            if once:
+                break
+            time.sleep(max(3.0, float(interval_sec)))
+    except KeyboardInterrupt:
+        print(f"\n[watch] 已停止监听（本次新接收 {pulled_total} 条）。", flush=True)
+    return pulled_total
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pull & verify completed white-model deliveries from Cloudflare R2")
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="Path to cluster_config.json")
@@ -140,6 +241,9 @@ def main():
     ap.add_argument("--mode", choices=["full", "comparisons", "quarantine", "qa_meta"], default="full", help="What to pull from R2 (qa_meta = tiny JPG sheets + critic JSONs for 3,000+ clip HTML dashboard!)")
     ap.add_argument("--transfers", type=int, default=16, help="Parallel download streams (default 16)")
     ap.add_argument("--list", action="store_true", help="Only list finished & quarantined clips currently in R2")
+    ap.add_argument("--watch", action="store_true", help="Continuously watch R2 & pull+verify EACH finished shot one by one as soon as it uploads!")
+    ap.add_argument("--interval", type=float, default=15.0, help="Polling interval in seconds for --watch mode (default 15)")
+    ap.add_argument("--publish-index", action="store_true", help="In --watch mode: also update single-link live_index/index.html on R2")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
@@ -152,6 +256,13 @@ def main():
         return
 
     out_dir = Path(args.out_dir).resolve()
+    if args.watch:
+        watch_and_pull_per_shot(
+            r2_root, out_dir, interval_sec=args.interval,
+            public_base_url=(cfg.get("r2_public_base_url") or "").strip().rstrip("/"),
+            publish_index=bool(args.publish_index),
+        )
+        return
     out_dir.mkdir(parents=True, exist_ok=True)
     tx = str(max(1, min(32, int(args.transfers))))
 

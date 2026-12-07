@@ -1367,9 +1367,11 @@ def default_ssh_shot_executor(
             src_qa = f"{r_out}/qa_meta/{sid}" if res_dict.get("status") == "SUCCESS" else f"{r_out}/quarantine/{sid}"
             local_qa_dir = _sync_remote_qa_meta(client, m, src_qa, out_dir / "qa_meta" / sid)
 
-        # Pull media locally if requested (or when R2 is not configured)
-        no_pull = bool(opts.no_pull_media or (rclone_dest and not opts.pull_full_trio))
-        if res_dict.get("status") == "SUCCESS" and not no_pull:
+        # Pull media inline over SSH only when R2 is NOT configured; when R2 IS configured,
+        # DynamicClusterRunner streams each finished shot asynchronously in the background from R2
+        # so this GPU pod slot immediately claims the next clip with ZERO download wait!
+        use_bg_r2_pull = bool(rclone_dest and RCLONE_CONF.is_file())
+        if res_dict.get("status") == "SUCCESS" and (not opts.no_pull_media) and (not use_bg_r2_pull):
             _pull_one_shot_media(client, m, r_out, out_dir, res_dict, bool(opts.pull_full_trio), tag="queue-pull")
 
         return res_dict, local_qa_dir, False
@@ -1383,8 +1385,91 @@ def default_ssh_shot_executor(
                 pass
 
 
-def refresh_outputs(db: BatchQueueDB, out_dir: Path, r2_prefix: str, rclone_dest: str = "", upload_csv: bool = False) -> None:
+def _pull_one_shot_from_r2_verified(rclone_dest: str, out_dir: Path, shot_id: str, zip_name: str = "") -> tuple[bool, str]:
+    """Download ONE newly completed V1.1 trio directly from Cloudflare R2 ($0 egress) and verify SHA-256."""
+    zn = zip_name or f"{shot_id}.zip"
+    dst_v1 = Path(out_dir).resolve() / "data" / shot_id / "v1"
+    dst_v1.mkdir(parents=True, exist_ok=True)
+    if _is_local_trio_verified(Path(out_dir).resolve(), shot_id):
+        return True, str(dst_v1)
+    src_v1 = f"{rclone_dest.rstrip('/')}/data/{shot_id}/v1"
+    try:
+        for fn in (zn, "comparison.mp4", f"{zn}.sha256"):
+            run_local_rclone(["copyto", f"{src_v1}/{fn}", str(dst_v1 / fn), "--retries", "5", "--low-level-retries", "10"])
+        if not _is_local_trio_verified(Path(out_dir).resolve(), shot_id):
+            return False, f"SHA-256 verification failed after pulling {shot_id}"
+        return True, str(dst_v1)
+    except Exception as exc:
+        return False, str(exc)
+
+
+def refresh_delivery_links(
+    db: BatchQueueDB,
+    out_dir: Path,
+    rclone_dest: str,
+    public_base_url: str = "",
+    expires_hours: float = 168.0,
+    publish_r2_index: bool = False,
+) -> dict | None:
+    """Regenerate `download_links.{json,csv,txt}` + `delivery_portal.html` for all PASS jobs."""
+    if not rclone_dest:
+        return None
+    if (not public_base_url) and (not RCLONE_CONF.is_file()):
+        return None
+    try:
+        from r2_delivery_links import MAX_PRESIGN_SEC, build_shot_links, write_delivery_link_files
+        ttl = max(60, min(MAX_PRESIGN_SEC, int(round(float(expires_hours) * 3600.0))))
+        items = []
+        for j in db.all_jobs():
+            if j.get("status") != "PASS":
+                continue
+            sid = str(j["shot_id"])
+            items.append(build_shot_links(
+                sid,
+                rclone_dest,
+                rclone_conf=RCLONE_CONF,
+                public_base_url=public_base_url,
+                expires_sec=ttl,
+                zip_name=str(j.get("zip_name") or f"{sid}.zip"),
+                zip_bytes=int(j.get("zip_bytes") or 0),
+                zip_sha256=str(j.get("zip_sha256") or ""),
+                comparison_bytes=int(j.get("comparison_bytes") or 0),
+                critic_score=j.get("critic_score"),
+                video_duration_sec=float(j.get("video_duration_sec") or 0.0),
+                finished_at=float(j.get("finished_at") or j.get("updated_at") or time.time()),
+            ))
+        return write_delivery_link_files(
+            out_dir,
+            items,
+            rclone_dest=rclone_dest,
+            publish_r2_index=bool(publish_r2_index),
+            rclone_conf=RCLONE_CONF,
+            public_base_url=public_base_url,
+            expires_sec=ttl,
+        )
+    except Exception as exc:
+        print(f"[WARN] Delivery link refresh skipped: {exc}", flush=True)
+        return None
+
+
+def refresh_outputs(
+    db: BatchQueueDB,
+    out_dir: Path,
+    r2_prefix: str,
+    rclone_dest: str = "",
+    upload_csv: bool = False,
+    public_base_url: str = "",
+    expires_hours: float = 168.0,
+    publish_r2_index: bool = False,
+) -> None:
     m_csv, t_csv = db.export_v11_csvs(out_dir, r2_prefix=r2_prefix)
+    if rclone_dest:
+        refresh_delivery_links(
+            db, out_dir, rclone_dest=rclone_dest,
+            public_base_url=public_base_url,
+            expires_hours=expires_hours,
+            publish_r2_index=publish_r2_index,
+        )
     try:
         from build_qa_dashboard import generate_dashboard
         generate_dashboard(out_dir, out_html=out_dir / "qa_dashboard.html", extract_thumbs=False, quiet=True)
@@ -1441,6 +1526,12 @@ class DynamicClusterRunner:
         self._done_since_export = 0
         self._export_lock = threading.Lock()
         self._cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        pull_workers = max(1, min(8, int(getattr(opts, "stream_pull_workers", 2) or 2)))
+        self._delivery_pool = ThreadPoolExecutor(max_workers=pull_workers, thread_name_prefix="dl-stream")
+        self._pull_fn = _pull_one_shot_from_r2_verified
+        self._stream_pulled_ok = 0
+        self._stream_pull_lock = threading.Lock()
+        self._portal_url_logged = False
 
     def _read_cfg_fresh(self) -> dict:
         try:
@@ -1752,6 +1843,82 @@ class DynamicClusterRunner:
         # Also replenish live pod count up to target_active_pods whenever a rested standby wakes up
         self._maybe_schedule_rotation("", "replenish_to_target")
 
+    def _on_shot_passed_stream(self, sid: str, res: dict) -> None:
+        """Non-blocking per-shot post-PASS delivery: immediately refresh signed R2 links,
+        optionally publish live R2 index page, fire webhook, and stream-pull & verify trio locally."""
+        rclone_dest = (self._cfg.get("rclone_dest") or "").strip().rstrip("/")
+        pub_base = (self._cfg.get("r2_public_base_url") or "").strip().rstrip("/")
+        exp_h = float(getattr(self.opts, "link_expires_hours", 168.0) or 168.0)
+        pub_idx = bool(getattr(self.opts, "publish_r2_index", True)) and bool(rclone_dest)
+        webhook_url = (str(getattr(self.opts, "notify_webhook", "") or "") or str(self._cfg.get("notify_webhook") or "")).strip()
+        do_pull = (
+            bool(rclone_dest)
+            and RCLONE_CONF.is_file()
+            and (not bool(getattr(self.opts, "no_pull_media", False)))
+            and (bool(getattr(self.opts, "stream_pull", True)) or bool(getattr(self.opts, "pull_full_trio", False)))
+        )
+        zn = str(res.get("zip_name") or f"{sid}.zip")
+
+        def _bg_deliver() -> None:
+            local_v1 = ""
+            if do_pull:
+                ok, info = self._pull_fn(rclone_dest, self.out_dir, sid, zn)
+                if ok:
+                    local_v1 = info
+                    with self._stream_pull_lock:
+                        self._stream_pulled_ok += 1
+                    print(f"[stream-pull] ✓ '{sid}' downloaded & SHA-256 verified -> {info}", flush=True)
+                else:
+                    print(f"[stream-pull] WARN: background pull failed for '{sid}' (still safe in R2): {info}", flush=True)
+
+            if rclone_dest:
+                with self._export_lock:
+                    link_info = refresh_delivery_links(
+                        self.db,
+                        self.out_dir,
+                        rclone_dest=rclone_dest,
+                        public_base_url=pub_base,
+                        expires_hours=exp_h,
+                        publish_r2_index=pub_idx,
+                    )
+                if link_info and link_info.get("has_portal_url") and not self._portal_url_logged:
+                    self._portal_url_logged = True
+                    print(f"[links] 🌐 Live single-link R2 delivery portal updated -> {link_info['portal_url_file']}", flush=True)
+
+            if webhook_url:
+                try:
+                    from r2_delivery_links import MAX_PRESIGN_SEC, build_shot_links, send_shot_webhook
+                    if rclone_dest:
+                        ttl = max(60, min(MAX_PRESIGN_SEC, int(round(exp_h * 3600.0))))
+                        sl = build_shot_links(
+                            sid, rclone_dest, rclone_conf=RCLONE_CONF, public_base_url=pub_base,
+                            expires_sec=ttl, zip_name=zn,
+                            zip_bytes=int(res.get("zip_bytes") or 0),
+                            zip_sha256=str(res.get("zip_sha256") or ""),
+                            comparison_bytes=int(res.get("comparison_bytes") or 0),
+                            critic_score=res.get("critic_score"),
+                            video_duration_sec=float(res.get("video_duration_sec") or 0.0),
+                            local_dir=local_v1,
+                        )
+                    else:
+                        sl = {
+                            "shot_id": sid,
+                            "zip_bytes": int(res.get("zip_bytes") or 0),
+                            "zip_sha256": str(res.get("zip_sha256") or ""),
+                            "critic_score": res.get("critic_score"),
+                            "local_dir": local_v1,
+                            "expires_str": "本地目录",
+                        }
+                    send_shot_webhook(webhook_url, sl, summary=self.db.get_summary())
+                except Exception as exc:
+                    print(f"[webhook] WARN: {exc}", flush=True)
+
+        if do_pull or rclone_dest or webhook_url:
+            try:
+                self._delivery_pool.submit(_bg_deliver)
+            except RuntimeError:
+                pass
+
     def _maybe_export(self, force: bool = False) -> None:
         with self._export_lock:
             if not force:
@@ -1759,12 +1926,16 @@ class DynamicClusterRunner:
                 if self._done_since_export < max(1, int(self.opts.export_every)):
                     return
             self._done_since_export = 0
+        rclone_dest = (self._cfg.get("rclone_dest") or "").strip().rstrip("/")
         refresh_outputs(
             self.db,
             self.out_dir,
             r2_prefix=self._cfg.get("r2_prefix", "raw/batch_v1"),
-            rclone_dest=(self._cfg.get("rclone_dest") or "").strip(),
+            rclone_dest=rclone_dest,
             upload_csv=force,
+            public_base_url=(self._cfg.get("r2_public_base_url") or "").strip().rstrip("/"),
+            expires_hours=float(getattr(self.opts, "link_expires_hours", 168.0) or 168.0),
+            publish_r2_index=bool(force and getattr(self.opts, "publish_r2_index", True) and rclone_dest),
         )
 
     def _slot_worker_loop(self, mname: str, slot_idx: int) -> None:
@@ -1976,6 +2147,8 @@ class DynamicClusterRunner:
             sc_s = f" score={res.get('critic_score')}" if res.get("critic_score") is not None else ""
             el_s = f" in {float(res.get('elapsed_sec') or 0.0):.1f}s"
             print(f"[{mname}#s{slot_idx}] '{sid}' -> {new_st}{sc_s}{el_s}", flush=True)
+            if new_st == "PASS":
+                self._on_shot_passed_stream(sid, res)
             self._maybe_export(force=False)
 
     def run(self, max_batch_minutes: float = 0.0, reload_interval_s: float = 45.0) -> dict:
@@ -2085,6 +2258,7 @@ class DynamicClusterRunner:
                 print(f"[rotate] Waiting for in-flight swap thread '{st.name}' to finish recording pod state (up to 90s)...", flush=True)
                 st.join(timeout=90.0)
         self.db.recover_expired_leases(force_all=True)
+        self._delivery_pool.shutdown(wait=True)
         self._maybe_export(force=True)
         return self.db.get_summary()
 
@@ -2117,7 +2291,7 @@ def stage_local_clips_to_r2(shots: list[dict], cfg: dict) -> bool:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="V12.17 Industrial Dynamic SQLite Work-Stealing Queue + 1:1 Standby Slot Auto-Rotation")
+    ap = argparse.ArgumentParser(description="V12.18 Dynamic SQLite Work-Stealing Queue + Per-Shot Streaming Delivery & 1:1 Standby Auto-Rotation")
     ap.add_argument("--config", default=str(CLUSTER_ROOT / "cluster_config.json"))
     ap.add_argument("--input", default="", help="Local directory of raw videos OR .zip archive")
     ap.add_argument("--rclone-input", default="", help="Remote R2/S3 prefix of raw videos (0 local bandwidth)")
@@ -2170,10 +2344,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rotate-network-volume-id", default="", help="Optional RunPod Network Volume ID mounted on replacement pods")
     ap.add_argument("--no-micro-floor-pin", action="store_true")
     ap.add_argument("--enable-auto-polish", action="store_true")
-    ap.add_argument("--pull-full-trio", action="store_true", help="Also download .zip + comparison.mp4 + .sha256 live to local PC")
-    ap.add_argument("--no-pull-media", action="store_true", help="Keep heavy media in Cloudflare R2 (recommended for 3,000+ clips!)")
+    ap.add_argument("--pull-full-trio", action="store_true", help="Force background download of .zip + comparison.mp4 + .sha256 for each finished shot")
+    ap.add_argument("--no-stream-pull", dest="stream_pull", action="store_false", help="Disable automatic per-shot background R2 download (still uploads to R2 & refreshes live HTTPS links!)")
+    ap.set_defaults(stream_pull=True)
+    ap.add_argument("--stream-pull-workers", type=int, default=2, help="Background download worker threads for per-shot streaming pull (default 2, zero GPU wait)")
+    ap.add_argument("--no-pull-media", action="store_true", help="Keep heavy media in Cloudflare R2 only (still generates instant HTTPS download links for every finished clip!)")
     ap.add_argument("--no-pull-qa-thumbs", action="store_true", help="Skip syncing tiny ~250KB JPG sheets into local qa_meta/ during run")
-    ap.add_argument("--export-every", type=int, default=5, help="Refresh CSVs & qa_dashboard.html every N completed shots (default 5)")
+    ap.add_argument("--link-expires-hours", type=float, default=168.0, help="Presigned Cloudflare R2 HTTPS link lifetime in hours (max 168 = 7 days)")
+    ap.add_argument("--no-publish-r2-index", dest="publish_r2_index", action="store_false", help="Do not upload live delivery_portal.html index to R2 after each finished clip")
+    ap.set_defaults(publish_r2_index=True)
+    ap.add_argument("--notify-webhook", default="", help="Optional Feishu/DingTalk/WeCom/Discord/JSON webhook URL to push clickable download links right as EACH shot finishes")
+    ap.add_argument("--serve-portal", action="store_true", help="Also run a live local/LAN HTTP receiver web page (http://127.0.0.1:8788/) while the batch runs")
+    ap.add_argument("--portal-port", type=int, default=8788, help="Port for --serve-portal (default 8788)")
+    ap.add_argument("--export-every", type=int, default=1, help="Refresh CSVs & qa_dashboard.html every N completed shots (default 1 = instant per-shot update)")
     ap.add_argument("--max-batch-minutes", type=float, default=0.0, help="Optional global wall-clock cutoff in minutes (0 = run until queue empty)")
     ap.add_argument("--auto-down", action="store_true", help="Backup slots & Terminate ALL RunPod pods to $0.00/hr once queue finishes!")
     ap.add_argument("--pull-r2-mode", default="none", choices=["none", "qa_meta", "comparisons", "full", "quarantine"])
@@ -2232,16 +2415,39 @@ def main() -> int:
                 info = db.enqueue_shots(shots, out_dir=out_dir, skip_verified_local=not args.no_skip_done)
                 print(f"[queue] Enqueued local input: {info}", flush=True)
 
+            rc_dest_main = (cfg.get("rclone_dest") or "").strip().rstrip("/")
+            pub_base_main = (cfg.get("r2_public_base_url") or "").strip().rstrip("/")
+
             if args.export_only or args.no_run:
-                refresh_outputs(db, out_dir, r2_prefix=cfg.get("r2_prefix", "raw/batch_v1"))
+                refresh_outputs(
+                    db, out_dir, r2_prefix=cfg.get("r2_prefix", "raw/batch_v1"),
+                    rclone_dest=rc_dest_main, public_base_url=pub_base_main,
+                    expires_hours=float(args.link_expires_hours),
+                    publish_r2_index=bool(args.publish_r2_index and rc_dest_main and args.export_only),
+                )
                 print(json.dumps(db.get_summary(), ensure_ascii=False, indent=2))
                 return 0
 
             if not db.has_unfinished_work():
-                print("[queue] All jobs already finished! Refreshing CSVs & dashboard...", flush=True)
-                refresh_outputs(db, out_dir, r2_prefix=cfg.get("r2_prefix", "raw/batch_v1"))
+                print("[queue] All jobs already finished! Refreshing CSVs, links & dashboard...", flush=True)
+                refresh_outputs(
+                    db, out_dir, r2_prefix=cfg.get("r2_prefix", "raw/batch_v1"),
+                    rclone_dest=rc_dest_main, public_base_url=pub_base_main,
+                    expires_hours=float(args.link_expires_hours),
+                    publish_r2_index=bool(args.publish_r2_index and rc_dest_main),
+                )
                 print(json.dumps(db.get_summary(), ensure_ascii=False, indent=2))
                 return 0
+
+            if args.serve_portal:
+                from r2_delivery_links import serve_live_portal
+                pt = threading.Thread(
+                    target=serve_live_portal,
+                    args=(out_dir, rc_dest_main, RCLONE_CONF, pub_base_main, "0.0.0.0", int(args.portal_port), False),
+                    name="live-portal-http",
+                    daemon=True,
+                )
+                pt.start()
 
             runner = DynamicClusterRunner(db, cfg_path, out_dir, args)
 
@@ -2253,8 +2459,13 @@ def main() -> int:
             summary = runner.run(max_batch_minutes=float(args.max_batch_minutes or 0.0))
             print("\n=== DYNAMIC QUEUE SUMMARY ===")
             print(json.dumps(summary, ensure_ascii=False, indent=2))
-            print(f"  Dashboard: {out_dir / 'qa_dashboard.html'}")
-            print(f"  SQLite DB: {db_path}")
+            print(f"  Dashboard      : {out_dir / 'qa_dashboard.html'}")
+            if (out_dir / "delivery_portal.html").is_file():
+                print(f"  Delivery Portal: {out_dir / 'delivery_portal.html'}")
+                print(f"  Download Links : {out_dir / 'download_links.txt'} (and .csv / .json)")
+            if (out_dir / "LIVE_PORTAL_URL.txt").is_file():
+                print(f"  Cloud PortalURL: {out_dir / 'LIVE_PORTAL_URL.txt'}")
+            print(f"  SQLite DB      : {db_path}")
 
             if args.auto_down:
                 print("\n[--auto-down] Backing up slots & terminating ALL RunPod pods to $0.00/hr...", flush=True)

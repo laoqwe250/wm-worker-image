@@ -207,6 +207,8 @@ def collect_records(
                 "timings": {},
                 "images": [],
                 "video_url": "",
+                "zip_url": "",
+                "sha256_url": "",
                 "_local_comp": None,
                 "_qa_dir": None,
             }
@@ -345,10 +347,14 @@ def collect_records(
                 rec["video_url"] = _rel_url(out_html_dir, comp)
             if zp.is_file():
                 rec["zip_bytes"] = rec["zip_bytes"] or zp.stat().st_size
+                if not rec["zip_url"]:
+                    rec["zip_url"] = _rel_url(out_html_dir, zp)
                 if rec["status"] == "UNKNOWN":
                     rec["status"] = "PASS"
             if sp.is_file():
                 rec["sha_ok"] = _verify_sha_quick(sp, zp)
+                if not rec["sha256_url"]:
+                    rec["sha256_url"] = _rel_url(out_html_dir, sp)
                 if not rec["zip_sha256"]:
                     rec["zip_sha256"] = sp.read_text(encoding="utf-8", errors="ignore").strip().split()[0]
 
@@ -433,6 +439,20 @@ def collect_records(
                     lbl = "3×特写" if "closeup" in jp.name.lower() else jp.stem
                     rec["images"].append({"name": jp.name, "label": lbl, "url": u})
                     seen_u.add(u)
+
+    # 6b. Merge direct R2 HTTPS download links (`download_links.json`) if present
+    dl_doc = _read_json_safe(root / "download_links.json")
+    for dl_it in (dl_doc or {}).get("items") or []:
+        sid = str(dl_it.get("shot_id") or "").strip()
+        if not sid:
+            continue
+        rec = _ensure(sid)
+        if dl_it.get("zip_url"):
+            rec["zip_url"] = str(dl_it["zip_url"])
+        if dl_it.get("sha256_url"):
+            rec["sha256_url"] = str(dl_it["sha256_url"])
+        if dl_it.get("comparison_url") and not rec["video_url"]:
+            rec["video_url"] = str(dl_it["comparison_url"])
 
     # 7. Optional parallel ffmpeg 4-frame comparison filmstrip extraction for clips with local mp4 & no JPG sheets
     if extract_thumbs:
@@ -598,7 +618,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 <header>
   <div class="top-row">
     <div>
-      <h1>白模批量 QA 质检看板 <span class="badge-ver">V12.17 Offline</span></h1>
+      <h1>白模批量 QA 质检看板 <span class="badge-ver">V12.18 Live+Offline</span></h1>
       <div class="meta-sub" id="metaSub"></div>
     </div>
     <div class="actions">
@@ -877,7 +897,8 @@ function renderGrid() {
           <div class="card-foot">
             <button class="${d==='approved'?'ok':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'approved')">✓ 通过</button>
             <button class="${d==='rejected'?'danger':''}" data-sid="${escHtml(it.shot_id)}" onclick="markShot(this.dataset.sid,'rejected')">✗ 回炉</button>
-            <button onclick="openModalAt(${gIdx})">放大看</button>
+            ${it.zip_url ? `<a href="${escHtml(it.zip_url)}" target="_blank" rel="noopener" style="text-decoration:none;flex:1;display:flex"><button type="button" style="width:100%" title="直接下载 V1.1 成品 ZIP">⬇ ZIP</button></a>` : ''}
+            <button onclick="openModalAt(${gIdx})">放大</button>
           </div>
         </article>`;
     }).join('');
