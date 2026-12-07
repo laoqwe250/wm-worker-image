@@ -410,26 +410,50 @@ def run_zero_token_residual_polish(
     contacts_json: Path | None,
     worker_env: dict,
     max_errors_to_try: int = 40,
+    mode: str = "full",
+    max_floor_pen_cm: float = -1.0,
 ) -> tuple[bool, float, str]:
-    """V12.12 0-Token deterministic residual error polisher (acute elbows, frozen spans,
-    mild arm clips, wrist/elbow twitches). Never leaves .blend worse than before."""
+    """V12.15 0-Token deterministic post-audit residual polisher.
+      - `mode="micro-floor"` (default ON, zero motion tampering): ONLY applies C1 feathered Z-lift
+        on foot/ankle meshes (`脚`/`踝球`) dipping `<= 2.0 cm` below `z=0`. Never touches arms,
+        hands, head, spine, props, or XY trajectory!
+      - `mode="full"` (opt-in `--enable-auto-polish`): full residual mechanical polisher.
+    Always snapshots & rolls back BOTH `.blend` and `audit_report.json` if `error_count` does not drop."""
     pol_script = skill_dir / "scripts" / "auto_polish_residuals.py"
     if not pol_script.is_file() or not audit_json.is_file() or not blend_path.is_file():
         return False, 0.0, ""
+    is_micro = str(mode or "full").strip().lower() == "micro-floor"
+    eff_cm = max_floor_pen_cm if max_floor_pen_cm > 0 else (2.0 if is_micro else 6.5)
     try:
         ar0 = json.loads(audit_json.read_text(encoding="utf-8"))
         err0 = int(ar0.get("error_count", 999))
+        errs0 = ar0.get("errors") or []
     except Exception:
         return False, 0.0, ""
-    if err0 <= 0 or err0 > max_errors_to_try:
+    if err0 <= 0:
         return False, 0.0, ""
+    if not is_micro and err0 > max_errors_to_try:
+        return False, 0.0, ""
+    if is_micro:
+        # Fast pre-check: only spawn Blender if at least one foot/ankle floor dip <= eff_cm exists!
+        _re_fp = re.compile(r"\[红线1-陷地穿模\]\s+'[^']+_(?:脚|踝球)\.[LR]'[^m]*min_z=([\-0-9.]+)m")
+        _has_micro = False
+        for _el in errs0:
+            _m = _re_fp.search(str(_el))
+            if _m and -eff_cm * 0.01 <= float(_m.group(1)) < 0.0:
+                _has_micro = True
+                break
+        if not _has_micro:
+            return False, 0.0, ""
 
-    # V12.13: Run up to 2 polish passes as long as error count strictly decreases (e.g. 12 -> 4 -> 0!)
+    # Run 1 pass for micro-floor, up to 2 passes for full mode while error count strictly decreases
     t0 = time.time()
     cur_err = err0
     last_summ = ""
     blender_bin = _resolve_blender_bin(worker_env)
-    for _p_idx in (1, 2):
+    pass_seq = (1,) if is_micro else (1, 2)
+    tag = f"micro_floor_pin(<={eff_cm:.1f}cm)" if is_micro else "auto_polish_residuals"
+    for _p_idx in pass_seq:
         bak = blend_path.with_suffix(".blend.pre_polish_bak")
         aud_bak = audit_json.with_suffix(".json.pre_polish_bak")
         shutil.copy2(blend_path, bak)
@@ -439,6 +463,8 @@ def run_zero_token_residual_polish(
             blender_bin, "--background", "--factory-startup", "-y", "--python-exit-code", "1",
             str(blend_path), "--python", str(pol_script), "--",
             "--audit-json", str(audit_json),
+            "--mode", "micro-floor" if is_micro else "full",
+            "--max-floor-pen-cm", f"{eff_cm:.2f}",
         ]
         if contacts_json and contacts_json.is_file():
             cmd += ["--contacts-json", str(contacts_json)]
@@ -457,7 +483,7 @@ def run_zero_token_residual_polish(
             )
             if ok:
                 dt = round(time.time() - t0, 2)
-                print(f"[{shot_id}] 0-Token auto_polish_residuals CLEARED {err0} -> 0 err (pass {_p_idx}) in {dt}s!", flush=True)
+                print(f"[{shot_id}] 0-Token {tag} CLEARED {err0} -> 0 err (pass {_p_idx}) in {dt}s!", flush=True)
                 bak.unlink(missing_ok=True)
                 aud_bak.unlink(missing_ok=True)
                 return True, dt, ""
@@ -466,7 +492,7 @@ def run_zero_token_residual_polish(
             except Exception:
                 err1 = 999
             if err1 < cur_err:
-                print(f"[{shot_id}] 0-Token auto_polish pass {_p_idx} reduced errors {cur_err} -> {err1} (kept)", flush=True)
+                print(f"[{shot_id}] 0-Token {tag} pass {_p_idx} reduced errors {cur_err} -> {err1} (kept)", flush=True)
                 cur_err = err1
                 last_summ = summ
                 bak.unlink(missing_ok=True)
@@ -480,7 +506,7 @@ def run_zero_token_residual_polish(
             aud_bak.unlink(missing_ok=True)
             break
         except Exception as _pe:
-            print(f"[{shot_id}] WARN: auto_polish_residuals pass {_p_idx} error (rolled back): {_pe}", flush=True)
+            print(f"[{shot_id}] WARN: {tag} pass {_p_idx} error (rolled back): {_pe}", flush=True)
             if bak.is_file():
                 shutil.copy2(bak, blend_path)
                 bak.unlink(missing_ok=True)
@@ -489,6 +515,147 @@ def run_zero_token_residual_polish(
                 aud_bak.unlink(missing_ok=True)
             break
     return False, round(time.time() - t0, 2), last_summ
+
+
+def format_surgical_audit_feedback(audit_json: Path, fallback_text: str, cuts: list[int], total_frames: int) -> tuple[str, list[int]]:
+    """V12.15 Group audit_report.json errors concisely with actionable root-cause hints & representative sample frames."""
+    if not audit_json.is_file():
+        return fallback_text[:1800], []
+    try:
+        ar = json.loads(audit_json.read_text(encoding="utf-8"))
+        errs = [str(e) for e in (ar.get("errors") or [])]
+        err_cnt = int(ar.get("error_count", len(errs)))
+    except Exception:
+        return fallback_text[:1800], []
+    if not errs:
+        return fallback_text[:1800], []
+
+    sorted_cuts = sorted({1} | {int(c) for c in (cuts or [1]) if 1 <= int(c) <= max(1, total_frames)})
+
+    def _shot_tag(fr: int) -> str:
+        s_idx = 1
+        for i, c in enumerate(sorted_cuts):
+            if c <= fr:
+                s_idx = i + 1
+        return f"S{s_idx}"
+
+    sample_fs: list[int] = []
+    re_range = re.compile(r":\s*([0-9,\-\s]+)")
+    lines_out = [f"共 **{err_cnt}** 项严格红线错误（仅需修复下列条目，勿改动已通过的镜头！）："]
+    for idx, e in enumerate(errs[:18], 1):
+        hint = ""
+        if "前臂." in e and "上臂." in e:
+            hint = " → 【根因】肘部折叠过锐，在 `post_motion` 中保持 `|wrist - shoulder| >= 0.40 * scale` 并把 `CTRL_肘_Pole` 微微外展"
+        elif "陷地穿模" in e:
+            hint = " → 【根因】脚底/小腿低过 `z=0`，在对应镜头抬高 `arm.location.z` 或 `CTRL_脚_IK.z`（保留 +3~5mm 余量）"
+        elif "上臂." in e and "躯干" in e:
+            hint = " → 【根因】上臂内夹进躯干，把 `CTRL_肘_Pole` 向体侧/前方外推"
+        elif "道具非切镜瞬移" in e:
+            hint = " → 【根因】非切镜帧单帧跳变 >35cm（且非连续 3 帧刚性同手弧线挥动），改用单条连续曲线或 `bk.attach_prop_to_hand_frames()`"
+        elif "道具浮空" in e or "道具静止悬空" in e:
+            hint = " → 【根因】手持物与球手缝 >6mm 或静止悬空，用 `bk.attach_prop_to_hand_frames(..., clearance_m=0.0008)` 或落桌"
+        elif "head_boundary_snap" in e:
+            hint = " → 【根因】切镜边界外或空翻头部相对位移突变，对根/脊柱/头欧拉角做 `make_compatible` + 平滑过渡"
+        elif "网格穿模" in e and ("ENV_" in e or "ZB_" in e):
+            hint = " → 【根因】人物与布景/道具相交，微调该镜头道具位置或人物路径留出 >=2cm 间隙"
+        elif "网格穿模" in e:
+            hint = " → 【根因】角色间/自穿模，在对应帧段微调根骨 XY（拉开 3–5cm）或手腕/肘 Pole"
+        elif "动作僵死" in e:
+            hint = " → 【根因】连续静止超限，加入 C1 轻微呼吸/转头/重心起伏"
+        elif "防抽搐" in e:
+            hint = " → 【根因】手腕/肘/根骨单帧速度尖峰，平滑该帧与前后 2 帧控制点"
+        mr = re_range.search(e)
+        stag = ""
+        if mr:
+            toks = [t.strip() for t in mr.group(1).split(",") if t.strip()]
+            first_fs = []
+            for tk in toks[:3]:
+                if "-" in tk:
+                    a, b = tk.split("-", 1)
+                    if a.strip().isdigit() and b.strip().isdigit():
+                        fa, fb = int(a), int(b)
+                        first_fs.append((fa + fb) // 2)
+                elif tk.isdigit():
+                    first_fs.append(int(tk))
+            if first_fs:
+                stag = f"[{','.join(sorted({_shot_tag(x) for x in first_fs}))}] "
+                for xf in first_fs:
+                    if xf not in sample_fs and len(sample_fs) < 12:
+                        sample_fs.append(xf)
+        lines_out.append(f"{idx}. {stag}{e.strip()}{hint}")
+    if len(errs) > 18:
+        lines_out.append(f"…（另有 {len(errs) - 18} 项，完整列表见 `{audit_json}`）")
+    return "\n".join(lines_out), sorted(sample_fs)
+
+
+def build_surgical_rework_prompt(
+    shot_id: str,
+    local_src: Path,
+    staging_dir: Path,
+    scratch_dir: Path,
+    scaffold_path: Path,
+    patch_path: Path,
+    tier_code: str,
+    rework_used: int,
+    max_rework_rounds: int,
+    repair_feedback: str,
+    focus_frames: list[int],
+    is_critic_rework: bool,
+) -> str:
+    """V12.15 Ultra-compact surgical rework prompt (~70% smaller than full initial prompt!).
+    Stops the LLM from re-reading docs/rewriting clean shots so rework rounds finish in 2-4 min."""
+    cap_kb = 32 if tier_code in ("G3", "G4") else 16
+    blend_p = staging_dir / "model_3d" / f"{shot_id}.blend"
+    frames_csv = ",".join(str(f) for f in focus_frames[:10])
+    prev_cmd = (
+        f"python3 $HOME/.gemini/config/skills/blender-white-model-delivery/scripts/fast_preview.py "
+        f"--source {local_src} --blend {blend_p} --out-dir {scratch_dir / 'fast_preview_fix'} "
+        + (f"--frames \"{frames_csv}\" --scale 40" if frames_csv else "--max-frames 12 --scale 35")
+    )
+    kind_label = "视觉裁判打回 — 定点画质/构图精修" if is_critic_rework else "严格红线审计未过 — 定点清零快修"
+    return (
+        f"【V12.15 极速定点返工（第 {rework_used}/{max_rework_rounds} 轮｜{kind_label}｜硬上限 {max_rework_rounds} 轮）】\n"
+        f"- **目标：2–4 分钟内精准清零下方缺陷，严禁重读全套参考文档、严禁重写已通过的镜头！**\n"
+        f"- 唯一可编辑文件: `{patch_path}`（上限 ≤ `{cap_kb} KB`；**严禁修改只读 `{scaffold_path}` 或新建 `build_*.py`**）\n"
+        f"- 完整审计 JSON: `{scratch_dir / 'audit_report.json'}` | 当前 `.blend`: `{blend_p}`\n"
+        f"- 环境已自动预设 **`WM_SCAFFOLD_SKIP_SOLVE=1`**（跑一次重建仅 `~8s`；**禁止改设为 `0`，也禁止跑 1080p 渲染/封包！**）\n\n"
+        f"### 待修复具体缺陷\n"
+        f"{repair_feedback}\n\n"
+        f"### 极速 3 步执行（做完立刻退出！）\n"
+        f"1. `read_file` `{patch_path}`，**只针对上方列出的具体角色/关节/帧段**做根因 surgical `edit_file`（保留所有已正常部分！）。\n"
+        f"2. 运行 `blender -b --factory-startup -y --python-exit-code 1 -P {scaffold_path}`（`~8s` 验证语法与无崩溃）。\n"
+        f"3. 运行 `{prev_cmd}`（`~2s`），`read_file` 抽看受影响帧确认没改坏后 **立即退出结束本轮**！\n"
+        f"   （退出后外层 Python 会 0-Token 自动跑唯一 1 次完整 `finalize_and_solve_scene()` → 全帧 `step=1 --strict` 审计 → 1080p 渲染封包 → 视觉裁判！）\n"
+    )
+
+
+def _estimate_clip_weight(task: dict) -> tuple[float, str]:
+    """Quick (<0.2s) complexity weight for fast-first ordering (G1/G2 short clips finish & stream out first!)."""
+    sid = str(task.get("shot_id") or "")
+    src = str(task.get("source_video") or "")
+    tier_hint = str(task.get("tier") or "").upper()
+    tier_bias = {"G1": 0.0, "G2": 1000.0, "G3": 2000.0, "G4": 3000.0}.get(tier_hint[:2], 1500.0)
+    p = Path(src) if src else None
+    if p is not None and p.is_file():
+        try:
+            pr = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=nb_frames,duration,width,height",
+                    "-of", "json", str(p),
+                ],
+                capture_output=True, text=True, timeout=5,
+            )
+            if pr.returncode == 0:
+                st = (json.loads(pr.stdout).get("streams") or [{}])[0]
+                dur = float(st.get("duration") or 0.0)
+                nf = float(st.get("nb_frames") or 0.0) if str(st.get("nb_frames", "")).isdigit() else dur * 24.0
+                if nf > 0:
+                    return (tier_bias + nf, sid)
+        except Exception:
+            pass
+        return (tier_bias + p.stat().st_size / 1e5, sid)
+    return (tier_bias + 500.0, sid)
 
 
 def run_deterministic_outer_solve(
@@ -945,6 +1112,8 @@ def process_one_shot(
     llm_semaphore: threading.Semaphore | None = None,
     batch_deadline_ts: float = 0.0,
     enable_auto_polish: bool = False,
+    solve_semaphore: threading.Semaphore | None = None,
+    enable_micro_floor_pin: bool = True,
 ) -> dict:
     shot_id = task["shot_id"]
     repair = bool(task.get("repair", False))
@@ -977,8 +1146,10 @@ def process_one_shot(
         "scaffold_prerun_s": 0.0,
         "llm_wait_s": 0.0,
         "llm_total_s": 0.0,
+        "solve_wait_s": 0.0,
         "auto_solve_s": 0.0,
         "auto_audit_s": 0.0,
+        "micro_floor_pin_s": 0.0,
         "auto_polish_s": 0.0,
         "auto_render_pack_s": 0.0,
         "verify_qa_s": 0.0,
@@ -990,6 +1161,8 @@ def process_one_shot(
     scaffold_expected_sha = ""
     last_err = ""
     repair_feedback = ""
+    repair_focus_frames: list[int] = []
+    repair_is_critic = False
     prev_critic_json_path = ""
     eff_critic_eng = (critic_engine or engine).strip().lower()
     # V12.13 HARD CIRCUIT BREAKER (Single Coherent Session — NO 600s mid-work kill + amnesia restart!):
@@ -1199,10 +1372,19 @@ def process_one_shot(
                     timings_sec["scaffold_prerun_s"] + float(prerun_info.get("elapsed_sec") or 0.0), 2
                 )
 
-            prompt = build_agent_prompt(
-                shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125,
-                auto_pack=auto_pack, prerun_info=(prerun_info if attempt == 1 else None),
-            )
+            _use_surgical = bool(repair_feedback and auto_pack and patch_path.is_file() and scaffold_path.is_file())
+            if _use_surgical:
+                tier_timeout_sec = min(tier_timeout_sec, 600 if repair_is_critic else 420)
+                prompt = build_surgical_rework_prompt(
+                    shot_id, local_src, staging_dir, scratch_dir, scaffold_path, patch_path,
+                    tier_code, rework_used, max_rework_rounds, repair_feedback,
+                    repair_focus_frames, repair_is_critic,
+                )
+            else:
+                prompt = build_agent_prompt(
+                    shot_id, local_src, staging_dir, scratch_dir, delivery_dir, ctx, repair, v125,
+                    auto_pack=auto_pack, prerun_info=(prerun_info if attempt == 1 else None),
+                )
             if not repair_feedback:
                 _prev_scripts = sorted(
                     [p.name for p in scratch_dir.glob("*.py") if p.name != "scaffold_build.py" and p.stat().st_size > 2000]
@@ -1232,7 +1414,7 @@ def process_one_shot(
                         f"- 只读底座: `{scaffold_path}`（已预接 GVHMR/RTMW3D-X 全身 3D 动捕、VGGT 相机、MoGe-2 彩色底景、求解前 XY 防重叠推开）。\n"
                         f"- **只编辑 `{patch_path}`** 并执行 `blender -b --factory-startup -y --python-exit-code 1 -P {scaffold_path}`！\n"
                     )
-            if repair_feedback:
+            elif not _use_surgical:
                 _rew_tail = (
                     "修改 `director_patch.py` 后跑 `~8s` `scaffold_build.py`（保持 `WM_SCAFFOLD_SKIP_SOLVE=1`）与 `fast_preview.py` 目视确认后立即退出（外层 Python 0-Token 自动跑唯一 1 次完整求解 + 全帧严格审计 + 1080p 重渲封包）"
                     if auto_pack
@@ -1303,22 +1485,27 @@ def process_one_shot(
                         continue
                     raise RuntimeError(_int_msg)
 
-            # V12.14: 0-Token decoupled outer solve (LLM slot already freed!). Runs full
-            # finalize_and_solve_scene() EXACTLY ONCE whenever director_patch.py hasn't been solved yet!
+            # V12.14 / V12.15: 0-Token decoupled outer solve (LLM slot freed + solve_semaphore prevents CPU thrashing!).
             _patch_fresh = patch_path.is_file() and patch_path.stat().st_mtime >= attempt_start_ts - 0.5
             _blend_fresh = _blend_main.is_file() and _blend_main.stat().st_size > 100_000 and _blend_main.stat().st_mtime >= attempt_start_ts - 0.5
             if auto_pack and scaffold_path.is_file() and (_patch_fresh or _blend_fresh):
-                _solve_tmo = min(540, max(120, _rem_sec(540, reserve_s=90))) if batch_deadline_ts > 0 else 540
-                if batch_deadline_ts > 0 and _rem_sec(180, reserve_s=75) < 90:
-                    return _deadline_stop(f"before_outer_solve_attempt_{attempt}")
-                _slv_ok, _slv_dt, _slv_err = run_deterministic_outer_solve(
-                    shot_id, scaffold_path, scratch_dir, _blend_main, worker_env, timeout_s=_solve_tmo,
-                )
+                _t_sw = time.time()
+                _ssem_ctx = solve_semaphore if solve_semaphore is not None else nullcontext()
+                with _ssem_ctx:
+                    timings_sec["solve_wait_s"] = round(timings_sec["solve_wait_s"] + (time.time() - _t_sw), 2)
+                    _solve_tmo = min(540, max(120, _rem_sec(540, reserve_s=90))) if batch_deadline_ts > 0 else 540
+                    if batch_deadline_ts > 0 and _rem_sec(180, reserve_s=75) < 90:
+                        return _deadline_stop(f"before_outer_solve_attempt_{attempt}")
+                    _slv_ok, _slv_dt, _slv_err = run_deterministic_outer_solve(
+                        shot_id, scaffold_path, scratch_dir, _blend_main, worker_env, timeout_s=_solve_tmo,
+                    )
                 timings_sec["auto_solve_s"] = round(timings_sec["auto_solve_s"] + _slv_dt, 2)
                 if not _slv_ok:
                     if timed_out_exc is None and rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
                         rework_used += 1
                         repair_feedback = f"外层完整求解 `scaffold_build.py` 执行失败，请修复 `director_patch.py`：\n{_slv_err[:1500]}"
+                        repair_focus_frames = []
+                        repair_is_critic = False
                         print(f"[{shot_id}] Outer solve failed -> rework {rework_used}/{max_rework_rounds}", flush=True)
                         continue
                     if batch_deadline_ts > 0 and _rem_sec(120, reserve_s=60) < 90:
@@ -1354,21 +1541,38 @@ def process_one_shot(
                         _ok_aud = True
                     else:
                         _pol_ok, _pol_err = False, ""
-                        if enable_auto_polish:
+                        if enable_micro_floor_pin and not enable_auto_polish:
+                            _mf_ok, _mf_dt, _mf_err = run_zero_token_residual_polish(
+                                shot_id, skill_dir, _blend_main, _audit_json, audit_tier,
+                                _contacts_cand if _contacts_cand.is_file() else None, worker_env,
+                                mode="micro-floor", max_floor_pen_cm=2.0,
+                            )
+                            timings_sec["micro_floor_pin_s"] = round(timings_sec["micro_floor_pin_s"] + _mf_dt, 2)
+                            if _mf_ok:
+                                _pol_ok = True
+                            elif _mf_err:
+                                _pol_err = _mf_err
+                        if not _pol_ok and enable_auto_polish:
                             _pol_ok, _pol_dt, _pol_err = run_zero_token_residual_polish(
                                 shot_id, skill_dir, _blend_main, _audit_json, audit_tier,
                                 _contacts_cand if _contacts_cand.is_file() else None, worker_env,
+                                mode="full",
                             )
                             timings_sec["auto_polish_s"] = round(timings_sec["auto_polish_s"] + _pol_dt, 2)
                         if _pol_ok:
                             _ok_aud = True
                         elif timed_out_exc is None:
                             _final_err = _pol_err or _aud_err
-                            repair_feedback = f"外层完整求解后的全帧 step=1 --strict 红线审计未通过，请针对以下具体帧在 `director_patch.py` 从根因清零：\n{_final_err[:1600]}"
+                            _surg_txt, _surg_fs = format_surgical_audit_feedback(
+                                _audit_json, _final_err, cuts_list, int(vspec.get("frames") or 400),
+                            )
+                            repair_feedback = _surg_txt
+                            repair_focus_frames = _surg_fs
+                            repair_is_critic = False
                             last_err = f"Post-agent deterministic audit failed: {_final_err[:400]}"
                             if rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
                                 rework_used += 1
-                                print(f"[{shot_id}] Deterministic audit rejected -> targeted rework {rework_used}/{max_rework_rounds}!", flush=True)
+                                print(f"[{shot_id}] Deterministic audit rejected -> surgical rework {rework_used}/{max_rework_rounds} (focus_frames={_surg_fs[:8]})!", flush=True)
                                 continue
                             if batch_deadline_ts > 0 and _rem_sec(120, reserve_s=60) < 90:
                                 return _deadline_stop(f"after_audit_attempt_{attempt}")
@@ -1507,6 +1711,8 @@ def process_one_shot(
                 v_txt = verdict_out.read_text(encoding="utf-8") if verdict_out.is_file() else c_res.stdout[-1200:]
                 prev_critic_json_path = str(verdict_out) if verdict_out.is_file() else ""
                 repair_feedback = v_txt
+                repair_focus_frames = []
+                repair_is_critic = True
                 last_err = f"Post-Render Visual Check REJECTED (rework {rework_used}/{max_rework_rounds}): {v_txt[:400]}"
                 if rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
                     rework_used += 1
@@ -1621,20 +1827,34 @@ def main():
     ap.add_argument("--license-mode", choices=["noncommercial", "commercial"], default=os.environ.get("WM_LICENSE_MODE", "noncommercial"), help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--no-auto-pack", action="store_true", help="Disable V12.10 decoupled 0-token post-audit render/export/pack (legacy agent-run mode)")
     ap.add_argument("--no-scaffold-prerun", action="store_true", help="Disable 0-token initial scaffold build + 640p fast_preview before attempt #1")
-    ap.add_argument("--enable-auto-polish", action="store_true", help="Opt-in experimental 0-token post-audit residual polisher (OFF by default in V12.14 for zero automatic motion tampering)")
+    ap.add_argument("--no-micro-floor-pin", action="store_true", help="Disable V12.15 safe <=2.0cm foot/ankle C1 floor lift (ON by default; zero arm/pose tampering)")
+    ap.add_argument("--enable-auto-polish", action="store_true", help="Opt-in full 0-token post-audit residual polisher (OFF by default; only safe <=2cm micro-floor-pin runs by default)")
     ap.add_argument("--llm-concurrency", type=int, default=int(os.environ.get("WM_LLM_CONCURRENCY", "0")), help="Max simultaneous active LLM sessions (0 = match --concurrency; e.g. --concurrency 8 --llm-concurrency 5 overlaps render/prepass with LLM!)")
+    ap.add_argument("--solve-concurrency", type=int, default=int(os.environ.get("WM_SOLVE_CONCURRENCY", "2")), help="V12.15 max simultaneous CPU outer finalize_and_solve_scene() jobs (default 2, prevents vCPU thrashing!)")
+    ap.add_argument("--no-sort-fast-first", action="store_true", help="Keep original manifest order instead of dispatching short/fast clips first")
+    ap.add_argument("--progress-jsonl", default="", help="Optional JSONL file updated immediately as each shot completes (default: <batch-out-root>/worker_progress.jsonl)")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")
     args = ap.parse_args()
     auto_pack_enabled = not args.no_auto_pack
     scaffold_prerun_enabled = not args.no_scaffold_prerun
+    micro_floor_pin_enabled = not args.no_micro_floor_pin
     llm_limit = args.llm_concurrency if args.llm_concurrency > 0 else max(1, min(args.concurrency, 10))
     llm_sem = threading.Semaphore(llm_limit)
+    solve_limit = args.solve_concurrency if args.solve_concurrency > 0 else max(1, min(2, (os.cpu_count() or 8) // 4))
+    solve_sem = threading.Semaphore(solve_limit)
 
     tasks = json.loads(Path(args.manifest_json).read_text(encoding="utf-8"))
+    if not args.no_sort_fast_first and len(tasks) > 1:
+        tasks = sorted(tasks, key=_estimate_clip_weight)
+        print(f"=== Fast-first dispatch order: {[t['shot_id'] for t in tasks]} ===", flush=True)
     ws_root = Path(args.workspace_root).resolve()
     out_root = Path(args.batch_out_root).resolve()
     ws_root.mkdir(parents=True, exist_ok=True)
     out_root.mkdir(parents=True, exist_ok=True)
+    prog_path = Path(args.progress_jsonl).resolve() if args.progress_jsonl.strip() else (out_root / "worker_progress.jsonl")
+    prog_path.parent.mkdir(parents=True, exist_ok=True)
+    prog_path.write_text("", encoding="utf-8")
+    prog_lock = threading.Lock()
     skill_dir = Path.home() / ".gemini" / "config" / "skills" / "blender-white-model-delivery"
 
     if args.engines.strip():
@@ -1648,7 +1868,9 @@ def main():
 
     print(
         f"=== Starting Tri-Engine Machine Pool: {len(tasks)} shots | engines={engine_pool} | "
-        f"concurrency={args.concurrency} | llm_slots={llm_limit} | auto_pack={auto_pack_enabled} | scaffold_prerun={scaffold_prerun_enabled} ==="
+        f"concurrency={args.concurrency} | llm_slots={llm_limit} | solve_slots={solve_limit} | "
+        f"auto_pack={auto_pack_enabled} | micro_floor_pin={micro_floor_pin_enabled} | scaffold_prerun={scaffold_prerun_enabled} ===",
+        flush=True,
     )
     t_start = time.time()
     batch_deadline_ts = (t_start + float(args.max_batch_minutes) * 60.0) if float(args.max_batch_minutes or 0) > 0 else 0.0
@@ -1693,12 +1915,18 @@ def main():
                 llm_sem,
                 batch_deadline_ts,
                 bool(args.enable_auto_polish),
+                solve_sem,
+                micro_floor_pin_enabled,
             )
             fut_map[fut] = task["shot_id"]
 
         for fut in as_completed(fut_map):
             res = fut.result()
             results.append(res)
+            with prog_lock:
+                with prog_path.open("a", encoding="utf-8") as pf:
+                    pf.write(json.dumps(res, ensure_ascii=False) + "\n")
+                    pf.flush()
 
     results.sort(key=lambda r: r["shot_id"])
     ok_cnt = sum(1 for r in results if r["status"] == "SUCCESS")

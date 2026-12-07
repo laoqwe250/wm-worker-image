@@ -1,6 +1,6 @@
-# Blender 白模云端速查卡（V12.14｜零降质真动捕底座 + 外层解耦求解）
+# Blender 白模云端速查卡（V12.15｜极速求解 + 外层解耦 + 零降质红线）
 
-> **铁律（又快又像原片，零自动改动作）**：`scaffold_build.py` 是 **SHA-256 锁定的只读真动捕底座**（已自动驱动 GVHMR 钉地步态 + SMPL-24 / RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 零翻转相机 + MoGe-2 彩色场景）。**严禁修改 `scaffold_build.py` 或新建 `build_scene.py`！** 只编辑 `_scratch/director_patch.py`（硬上限 `G1/G2 ≤ 16 KB`，`G3/G4 ≤ 32 KB`）。
+> **铁律（又快又像原片，零改动作）**：`scaffold_build.py` 是 **SHA-256 锁定的只读真动捕底座**（已自动驱动 GVHMR 钉地步态 + SMPL-24 / RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 零翻转相机 + MoGe-2 彩色场景）。**严禁修改 `scaffold_build.py` 或新建 `build_scene.py`！** 只编辑 `_scratch/director_patch.py`（硬上限 `G1/G2 ≤ 16 KB`，`G3/G4 ≤ 32 KB`）。
 
 ## 1. 极速 3 步出片（求解与 1080p 渲染全部由外层 0-Token 自动跑！）
 1. **看预跑图（1 次并行 `read_file`）**：
@@ -14,7 +14,7 @@
    - 环境已自动预设 **`WM_SCAFFOLD_SKIP_SOLVE=1`**（**勿手动改 `0` 在 Agent 内空等 5 分钟求解！**）：
      - 重建（`~8s`）：`blender -b --factory-startup -y --python-exit-code 1 -P _scratch/scaffold_build.py`
      - 快检（`~3s`）：`fast_preview.py --source <orig> --blend <bl> --out-dir <_scratch/fast_preview> --cuts "<c>" --max-frames <N> --scale 35 [--closeups] [--orbit-3d --orbit-frame F]`
-   - 用 `read_file` 确认 640p 预览构图/全员入画/场景/手势/朝向全部满意后**立即退出**！外层 Python 自动释放并发位并 0-Token 执行：**完整 `finalize_and_solve_scene()`（唯一 1 次）→ 全帧 `step=1 --strict` 严格红线审计 → 1080p 渲染封包 → 独立视觉裁判**（无任何自动篡改动作脚本；若有残留报错或裁判打回，会给出精确帧号进入定向返工）。
+   - 用 `read_file` 确认 640p 预览构图/全员入画/场景/手势/朝向全部满意后**立即退出**！外层 Python 自动释放并发位并 0-Token 执行：**完整 `finalize_and_solve_scene()`（唯一 1 次）→ 全帧 `step=1 --strict` 严格红线审计（仅对 `≤2cm` 脚底/踝球纯数值陷地做 C¹ 无感贴地，绝不篡改手臂/动作；道具高速挥动须满足连续 3 帧刚性同手光滑弧线）→ 1080p 渲染封包 → 独立视觉裁判**（若有残留报错或裁判打回，会进入 2–4 分钟精简定点返工）。
 
 ## 2. 六大红线 + Guard（`step=1 --strict` 一票否决）
 - **① 零穿模**：全员/群演、动态 `hide_render` 载具/滑轮、道具陷地、家具、单网格自穿（**Guard H**）全 `0`。

@@ -66,11 +66,20 @@ def get_myself(api_key: str) -> dict:
           name
           desiredStatus
           costPerHr
+          vcpuCount
+          memoryInGb
+          networkVolumeId
           machine { gpuDisplayName location }
           runtime {
             uptimeInSeconds
             ports { ip isIpPublic privatePort publicPort type }
           }
+        }
+        networkVolumes {
+          id
+          name
+          size
+          dataCenterId
         }
       }
     }
@@ -82,11 +91,13 @@ def list_in_stock_gpus(
     api_key: str,
     cloud_type: str = "SECURE",
     max_price: float = 1.25,
+    min_vcpu: int = 8,
+    min_memory_gb: int = 24,
 ) -> list[tuple[str, float, str, str]]:
     """Returns ranked list of (gpu_id, price_hr, stock_status, cloud_type_used)."""
-    q = """
-    query {
-      gpuTypes {
+    q = f"""
+    query {{
+      gpuTypes {{
         id
         displayName
         memoryInGb
@@ -94,16 +105,16 @@ def list_in_stock_gpus(
         communityCloud
         securePrice
         communityPrice
-        secLow: lowestPrice(input: { gpuCount: 1, secureCloud: true, minMemoryInGb: 24, minVcpuCount: 8 }) {
+        secLow: lowestPrice(input: {{ gpuCount: 1, secureCloud: true, minMemoryInGb: {int(min_memory_gb)}, minVcpuCount: {int(min_vcpu)} }}) {{
           stockStatus
           uninterruptablePrice
-        }
-        commLow: lowestPrice(input: { gpuCount: 1, secureCloud: false, minMemoryInGb: 24, minVcpuCount: 8 }) {
+        }}
+        commLow: lowestPrice(input: {{ gpuCount: 1, secureCloud: false, minMemoryInGb: {int(min_memory_gb)}, minVcpuCount: {int(min_vcpu)} }}) {{
           stockStatus
           uninterruptablePrice
-        }
-      }
-    }
+        }}
+      }}
+    }}
     """
     gpus = gql(api_key, q)["gpuTypes"]
     available = []
@@ -155,6 +166,7 @@ def extract_direct_ssh(pod: dict) -> tuple[str, int] | None:
 
 def cmd_status(api_key: str) -> dict:
     me = get_myself(api_key)
+    vols = me.get("networkVolumes") or []
     summary = {
         "account_id": me.get("id", ""),
         "balance_usd": round(float(me.get("clientBalance", 0.0)), 4),
@@ -162,9 +174,44 @@ def cmd_status(api_key: str) -> dict:
         "current_spend_per_hr_usd": round(float(me.get("currentSpendPerHr", 0.0)), 4),
         "pod_count": len(me.get("pods") or []),
         "pods": me.get("pods") or [],
+        "network_volume_count": len(vols),
+        "network_volumes": vols,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
+
+
+def cmd_list_volumes(api_key: str) -> list[dict]:
+    me = get_myself(api_key)
+    vols = me.get("networkVolumes") or []
+    print(json.dumps({"network_volumes": vols}, ensure_ascii=False, indent=2))
+    return vols
+
+
+def cmd_create_volume(api_key: str, cfg_path: Path, name: str, size_gb: int, datacenter_id: str) -> dict:
+    """Create a persistent RunPod Network Volume (~$0.07/GB/mo) for caching V12 model weights & OAuth slots.
+    ONLY invoked when the user explicitly passes `--create-volume`."""
+    mut = """
+    mutation($input: CreateNetworkVolumeInput!) {
+      createNetworkVolume(input: $input) {
+        id
+        name
+        size
+        dataCenterId
+      }
+    }
+    """
+    vol = gql(api_key, mut, {"input": {
+        "name": name,
+        "size": int(size_gb),
+        "dataCenterId": datacenter_id,
+    }})["createNetworkVolume"]
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["runpod_network_volume_id"] = vol["id"]
+    cfg["runpod_network_volume_dc"] = vol.get("dataCenterId", datacenter_id)
+    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"created_volume": vol, "est_monthly_usd": round(int(size_gb) * 0.07, 2)}, ensure_ascii=False, indent=2))
+    return vol
 
 
 def cmd_quota_check(api_key: str, cfg_path: Path, target_gpus: int = 120) -> None:
@@ -205,10 +252,18 @@ def cmd_quota_check(api_key: str, cfg_path: Path, target_gpus: int = 120) -> Non
     print("Submit at: https://www.runpod.io/console/user/settings -> Support / Contact Us (usually approved in 1-4 hours).")
 
 
-def _launch_one_pod(api_key: str, idx: int, tpl_id: str, candidates: list, mut: str) -> tuple[int, dict | None, str]:
+def _launch_one_pod(
+    api_key: str,
+    idx: int,
+    tpl_id: str,
+    candidates: list,
+    mut: str,
+    min_vcpu: int = 16,
+    min_memory_gb: int = 32,
+    network_volume_id: str = "",
+) -> tuple[int, dict | None, str]:
     m_name = f"wm-worker-{idx + 1:03d}"
     # Rotate candidate preference slightly on high-stock SKUs to balance across datacenters/GPUs
-    n_cand = len(candidates)
     high_cnt = sum(1 for c in candidates if c[2] == "high")
     if high_cnt >= 2:
         offset = idx % high_cnt
@@ -216,28 +271,46 @@ def _launch_one_pod(api_key: str, idx: int, tpl_id: str, candidates: list, mut: 
     else:
         ordered = candidates
 
+    # Prefer higher vCPU (faster Blender CPU collision solving!) with automatic fallback down to 8 vCPU
+    vcpu_tiers = []
+    for vc in (int(min_vcpu), 16, 12, 8):
+        if vc <= int(min_vcpu) and vc >= 8 and vc not in vcpu_tiers:
+            vcpu_tiers.append(vc)
+    if not vcpu_tiers:
+        vcpu_tiers = [max(4, int(min_vcpu))]
+
     last_err = ""
-    for gpu_id, price, st, ctype in ordered:
-        inp = {
-            "cloudType": ctype,
-            "gpuCount": 1,
-            "gpuTypeId": gpu_id,
-            "name": m_name,
-            "templateId": tpl_id,
-            "containerDiskInGb": 50,
-            "volumeInGb": 60,
-            "volumeMountPath": "/workspace",
-            "ports": "22/tcp",
-            "startSsh": True,
-            "minMemoryInGb": 32,
-            "minVcpuCount": 8,
-        }
-        try:
-            res = gql(api_key, mut, {"input": inp})["podFindAndDeployOnDemand"]
-            print(f"  [OK #{idx + 1:03d}] {res['name']} (id={res['id']}, {ctype} {gpu_id}, ${res['costPerHr']}/hr)", flush=True)
-            return idx, res, ""
-        except Exception as exc:
-            last_err = f"{ctype} {gpu_id}: {exc}"
+    for req_vcpu in vcpu_tiers:
+        for gpu_id, price, st, ctype in ordered:
+            inp = {
+                "cloudType": ctype,
+                "gpuCount": 1,
+                "gpuTypeId": gpu_id,
+                "name": m_name,
+                "templateId": tpl_id,
+                "containerDiskInGb": 50,
+                "volumeMountPath": "/workspace",
+                "ports": "22/tcp",
+                "startSsh": True,
+                "minMemoryInGb": int(min_memory_gb),
+                "minVcpuCount": int(req_vcpu),
+            }
+            if network_volume_id:
+                # RunPod binds datacenter & persistent /workspace storage from networkVolumeId (omit volumeInGb)
+                inp["networkVolumeId"] = network_volume_id
+            else:
+                inp["volumeInGb"] = 60
+            try:
+                res = gql(api_key, mut, {"input": inp})["podFindAndDeployOnDemand"]
+                vol_tag = f", netvol={network_volume_id}" if network_volume_id else ""
+                print(
+                    f"  [OK #{idx + 1:03d}] {res['name']} (id={res['id']}, {ctype} {gpu_id}, "
+                    f"min_vcpu>={req_vcpu}, ${res['costPerHr']}/hr{vol_tag})",
+                    flush=True,
+                )
+                return idx, res, ""
+            except Exception as exc:
+                last_err = f"{ctype} {gpu_id} (vcpu>={req_vcpu}): {exc}"
     return idx, None, last_err
 
 
@@ -249,13 +322,29 @@ def cmd_up(
     skip_deploy: bool,
     cloud_type: str = "SECURE",
     max_price: float = 1.25,
+    min_vcpu: int = 16,
+    min_memory_gb: int = 32,
+    network_volume_id: str = "",
 ) -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     tpl_id = cfg.get("runpod_template_id", "7mfwt2hpqn")
+    eff_netvol = (network_volume_id or cfg.get("runpod_network_volume_id") or "").strip()
     if gpu_id_override:
-        candidates = [(gpu_id_override, 0.0, "high", "SECURE" if cloud_type != "COMMUNITY" else "COMMUNITY")]
+        if cloud_type == "ALL":
+            candidates = [
+                (gpu_id_override, 0.0, "high", "SECURE"),
+                (gpu_id_override, 0.0, "medium", "COMMUNITY"),
+            ]
+        else:
+            candidates = [(gpu_id_override, 0.0, "high", "COMMUNITY" if cloud_type == "COMMUNITY" else "SECURE")]
     else:
-        candidates = list_in_stock_gpus(api_key, cloud_type=cloud_type, max_price=max_price)
+        try:
+            candidates = list_in_stock_gpus(
+                api_key, cloud_type=cloud_type, max_price=max_price,
+                min_vcpu=max(8, min(16, int(min_vcpu))), min_memory_gb=min(32, int(min_memory_gb)),
+            )
+        except RuntimeError:
+            candidates = list_in_stock_gpus(api_key, cloud_type=cloud_type, max_price=max_price, min_vcpu=8, min_memory_gb=24)
 
     mut = """
     mutation($input: PodFindAndDeployOnDemandInput!) {
@@ -267,10 +356,19 @@ def cmd_up(
     }
     """
 
-    print(f"Launching {count} pod(s) in parallel (cloud_type={cloud_type}, max_price=${max_price}/hr, prebaked={bool(cfg.get('prebaked_image'))})...")
+    print(
+        f"Launching {count} pod(s) in parallel (cloud_type={cloud_type}, max_price=${max_price}/hr, "
+        f"target_vcpu>={min_vcpu} fallback->8, netvol={eff_netvol or 'none'}, prebaked={bool(cfg.get('prebaked_image'))})..."
+    )
     launched_pairs = []
     with ThreadPoolExecutor(max_workers=min(max(1, count), 12)) as pool:
-        futs = [pool.submit(_launch_one_pod, api_key, i, tpl_id, candidates, mut) for i in range(count)]
+        futs = [
+            pool.submit(
+                _launch_one_pod, api_key, i, tpl_id, candidates, mut,
+                min_vcpu=min_vcpu, min_memory_gb=min_memory_gb, network_volume_id=eff_netvol,
+            )
+            for i in range(count)
+        ]
         for fut in as_completed(futs):
             idx, res, err = fut.result()
             if res is not None:
@@ -406,6 +504,13 @@ def main():
     ap.add_argument("--gpu", default="", help="Optional explicit RunPod gpuTypeId")
     ap.add_argument("--cloud-type", choices=["SECURE", "COMMUNITY", "ALL"], default="SECURE", help="Use ALL for 100+ burst multi-cloud mixing")
     ap.add_argument("--max-price", type=float, default=1.25, help="Max $/hr per single-GPU pod")
+    ap.add_argument("--min-vcpu", type=int, default=16, help="V12.15 preferred minimum vCPU count for fast CPU solving (auto-falls back 16->12->8 if unavailable)")
+    ap.add_argument("--min-memory", type=int, default=32, help="Minimum host RAM in GB (default 32)")
+    ap.add_argument("--network-volume-id", default="", help="Optional RunPod Network Volume ID mounted at /workspace to cache V12 weights & cut cold boot time (also reads runpod_network_volume_id in cluster_config.json)")
+    ap.add_argument("--list-volumes", action="store_true", help="List existing RunPod Network Volumes (read-only, $0)")
+    ap.add_argument("--create-volume", default="", help="Explicitly create a persistent RunPod Network Volume with this name (~$0.07/GB/mo) and save its ID to cluster_config.json")
+    ap.add_argument("--volume-size-gb", type=int, default=50, help="Size in GB for --create-volume (default 50GB ~= $3.50/mo)")
+    ap.add_argument("--volume-dc", default="US-TX-3", help="RunPod datacenterId for --create-volume (e.g. US-TX-3, US-KS-2, US-CA-2)")
     ap.add_argument("--skip-deploy", action="store_true")
     ap.add_argument("--down", action="store_true", help="Backup slots & Terminate all pods to $0.00/hr")
     ap.add_argument("--skip-backup", action="store_true")
@@ -417,10 +522,19 @@ def main():
     if not api_key:
         raise SystemExit("`runpod_api_key` is missing in cluster_config.json")
 
-    if args.quota_check:
+    if args.list_volumes:
+        cmd_list_volumes(api_key)
+    elif args.create_volume.strip():
+        cmd_create_volume(api_key, cfg_path, args.create_volume.strip(), args.volume_size_gb, args.volume_dc.strip())
+    elif args.quota_check:
         cmd_quota_check(api_key, cfg_path, target_gpus=args.target_gpus)
     elif args.up > 0:
-        cmd_up(api_key, cfg_path, args.up, args.gpu, args.skip_deploy, cloud_type=args.cloud_type, max_price=args.max_price)
+        cmd_up(
+            api_key, cfg_path, args.up, args.gpu, args.skip_deploy,
+            cloud_type=args.cloud_type, max_price=args.max_price,
+            min_vcpu=args.min_vcpu, min_memory_gb=args.min_memory,
+            network_volume_id=args.network_volume_id.strip(),
+        )
     elif args.down:
         cmd_down(api_key, cfg_path, args.skip_backup)
     else:

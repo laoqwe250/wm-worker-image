@@ -52,6 +52,87 @@ SHAFT_TRIM_PAIRS = {
 }
 
 
+def classify_prop_fast_steps(
+    hist: list[tuple[int, tuple[float, float, float], str | None, float | None, bool]],
+    teleport_thresh_m: float = 0.35,
+    max_arc_speed_m: float = 0.90,
+    max_grip_drift_m: float = 0.045,
+    min_neighbor_speed_m: float = 0.14,
+    max_speed_ratio: float = 2.5,
+    min_arc_cos: float = 0.35,
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    """V12.15 Pure-physics discriminator between TRUE prop teleport (`if f < F: ... else: ...` /
+    single-frame snap / hand-swap jump) and genuine continuous fast hand-held swing (e.g. aerial
+    sword slash / whip arc at 24fps).
+
+    Each item in `hist` is `(frame, (x, y, z), holder_hand_name_or_None, grip_radius_m_or_None, is_cut)`.
+    A fast step `(i-1 -> i)` with `spd > teleport_thresh_m` is accepted as a physical arc swing ONLY if:
+      1. `spd <= max_arc_speed_m` (hard ceiling 90 cm/f — cross-stage jumps always rejected);
+      2. Both `i-1` and `i` are rigidly held (gap <= 6mm) by the EXACT SAME ball hand (`holder_name`);
+      3. Grip offset radius drift `|r[i] - r[i-1]| <= max_grip_drift_m` (4.5 cm — rejects sliding/snapping onto hand);
+      4. At least one contiguous same-shot 3-frame triple `(i-2, i-1, i)` or `(i-1, i, i+1)` shares
+         the SAME rigid hand across all 3 frames, has both neighbor steps `>= min_neighbor_speed_m`
+         (14 cm/f — rejects `0 -> 45cm -> 0` isolated jumps!), speed ratio `<= max_speed_ratio` (2.5x),
+         and smooth curve cosine `dot(u1, u2) >= min_arc_cos` (0.35, turning angle <= ~69.5 deg/f).
+
+    Returns `(teleports, valid_arc_swings)` as lists of `(frame, speed_cm)`.
+    """
+    def _dist(a, b):
+        dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    def _triple_smooth(ia: int, ib: int, ic: int) -> bool:
+        if ia < 0 or ic >= len(hist):
+            return False
+        fa, pa, ha, ra, _ = hist[ia]
+        fb, pb, hb, rb, cb = hist[ib]
+        fc, pc, hc, rc, cc = hist[ic]
+        if fb != fa + 1 or fc != fb + 1 or cb or cc:
+            return False
+        if not ha or ha != hb or hb != hc:
+            return False
+        if ra is None or rb is None or rc is None:
+            return False
+        if abs(rb - ra) > max_grip_drift_m or abs(rc - rb) > max_grip_drift_m:
+            return False
+        v1 = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
+        v2 = (pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2])
+        s1 = math.sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2])
+        s2 = math.sqrt(v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2])
+        if s1 < min_neighbor_speed_m or s2 < min_neighbor_speed_m:
+            return False
+        if max(s1, s2) / max(min(s1, s2), 1e-6) > max_speed_ratio:
+            return False
+        cos_ang = (v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2]) / (s1 * s2)
+        return cos_ang >= min_arc_cos
+
+    teleports: list[tuple[int, float]] = []
+    arc_swings: list[tuple[int, float]] = []
+    for i in range(1, len(hist)):
+        f0, p0, h0, r0, _ = hist[i - 1]
+        f1, p1, h1, r1, c1 = hist[i]
+        if c1 or f1 != f0 + 1:
+            continue
+        spd = _dist(p0, p1)
+        if spd <= teleport_thresh_m:
+            continue
+        spd_cm = round(spd * 100.0, 1)
+        is_arc = (
+            spd <= max_arc_speed_m
+            and bool(h0)
+            and h0 == h1
+            and r0 is not None
+            and r1 is not None
+            and abs(r1 - r0) <= max_grip_drift_m
+            and (_triple_smooth(i - 2, i - 1, i) or _triple_smooth(i - 1, i, i + 1))
+        )
+        if is_arc:
+            arc_swings.append((f1, spd_cm))
+        else:
+            teleports.append((f1, spd_cm))
+    return teleports, arc_swings
+
+
 def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
@@ -548,9 +629,11 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             continue
         prop_groups[rt.name].append(mo)
     prev_prop_center = {}
+    prop_track_hist = defaultdict(list)  # gname -> [(f, (x,y,z), holder_name_or_None, grip_r_m_or_None, is_cut)]
     floating_prop_frames = defaultdict(list)
     static_floating_prop_frames = defaultdict(list)
     prop_teleport_frames = defaultdict(list)
+    prop_fast_arc_swing_frames = defaultdict(list)
     # V4.0 Frozen-character static-span tracker & physical contact gap audit
     prev_pose_sig = {}
     frozen_consec = defaultdict(int)
@@ -1094,17 +1177,17 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 gc /= float(len(vis_parts))
                 prev_gc = prev_prop_center.get(gname)
                 prev_prop_center[gname] = gc.copy()
+                spd_m = 0.0
                 if prev_gc is None or f in cut_frames:
                     is_moving = False
                 else:
                     spd_m = (gc - prev_gc).length
-                    if spd_m > 0.35:
-                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
-                        continue
                     is_moving = spd_m > 0.002
 
                 # Measure exact min surface-to-surface gap across all parts in prop group vs visible hands
                 min_gap_m = 999.0
+                best_holder_name = None
+                best_holder_ctr = None
                 all_pvs = []
                 p_x0 = p_y0 = p_z0 = 1e9
                 p_x1 = p_y1 = p_z1 = -1e9
@@ -1138,23 +1221,35 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         hbvh, hvs = hb_pair
                         if hbvh is None:
                             continue
+                        h_gap = min_gap_m
                         if pbvh.overlap(hbvh):
-                            min_gap_m = 0.0
-                            break
-                        for hv in hvs:
-                            _, _, _, d = pbvh.find_nearest(hv)
-                            if d is not None and d < min_gap_m:
-                                min_gap_m = d
-                        if min_gap_m > _HAND_GAP_LIM:
-                            for pv in pvs[::p_step]:
-                                _, _, _, d = hbvh.find_nearest(pv)
-                                if d is not None and d < min_gap_m:
-                                    min_gap_m = d
+                            h_gap = 0.0
+                        else:
+                            for hv in hvs:
+                                _, _, _, d = pbvh.find_nearest(hv)
+                                if d is not None and d < h_gap:
+                                    h_gap = d
+                            if h_gap > _HAND_GAP_LIM:
+                                for pv in pvs[::p_step]:
+                                    _, _, _, d = hbvh.find_nearest(pv)
+                                    if d is not None and d < h_gap:
+                                        h_gap = d
+                        if h_gap < min_gap_m:
+                            min_gap_m = h_gap
+                            best_holder_name = ho.name
+                            best_holder_ctr = Vector((
+                                0.5 * (h_ab[0] + h_ab[1]),
+                                0.5 * (h_ab[2] + h_ab[3]),
+                                0.5 * (h_ab[4] + h_ab[5]),
+                            ))
                         if min_gap_m <= _HAND_GAP_LIM:
                             break
                     if min_gap_m <= _HAND_GAP_LIM:
                         break
-                if min_gap_m <= _HAND_GAP_LIM:
+                _held_now = bool(min_gap_m <= _HAND_GAP_LIM and best_holder_name is not None)
+                _grip_r = float((gc - best_holder_ctr).length) if (_held_now and best_holder_ctr is not None) else None
+                prop_track_hist[gname].append((f, (float(gc.x), float(gc.y), float(gc.z)), best_holder_name if _held_now else None, _grip_r, bool(f in cut_frames)))
+                if _held_now or spd_m > 0.35:
                     continue
                 if is_moving:
                     floating_prop_frames[gname].append((f, round(min_gap_m * 100.0, 2)))
@@ -1539,11 +1634,22 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 f"[红线6-道具静止悬空] 手持道具 '{k}' 静止/慢速悬浮在半空——既未贴合任何球手(<=6.0mm)也未放置在桌面/地面(<=2.5cm) ({len(flist)} 帧, min_hand_gap={min(gaps):.2f}cm, max={max(gaps):.2f}cm): {compress_ranges(flist)}！"
                 "请用 bk.attach_prop_to_hand_frames() 刚性锁手或把底面贴实支撑桌面！"
             )
+    for _gn, _ghist in sorted(prop_track_hist.items()):
+        _tps, _arcs = classify_prop_fast_steps(_ghist)
+        if _tps:
+            prop_teleport_frames[_gn].extend(_tps)
+        if _arcs:
+            prop_fast_arc_swing_frames[_gn].extend(_arcs)
+            print(
+                f"[INFO] Prop '{_gn}' validated {len(_arcs)} fast continuous rigid same-hand arc-swing frame(s) "
+                f"(3-frame curve smooth, max={max(d for _, d in _arcs):.1f}cm/f): {compress_ranges([fr for fr, _ in _arcs])}",
+                flush=True,
+            )
     for k, pairs in sorted(prop_teleport_frames.items()):
         flist = [fr for fr, _ in pairs]
         mx_cm = max(d for _, d in pairs)
         errors.append(
-            f"[红线6-道具非切镜瞬移] 道具 '{k}' 在非切镜帧单帧瞬移 >35cm ({len(flist)} 帧, max={mx_cm:.1f}cm/f): {compress_ranges(flist)}！严禁 if/else 切换位置！"
+            f"[红线6-道具非切镜瞬移] 道具 '{k}' 在非切镜帧单帧瞬移 >35cm ({len(flist)} 帧, max={mx_cm:.1f}cm/f): {compress_ranges(flist)}！严禁 if/else 切换位置或非连续单帧跳变！"
         )
     for (sm_nm, p1, p2), flist in sorted(self_clip_hits.items(), key=lambda kv: -len(kv[1])):
         errors.append(
@@ -1650,6 +1756,10 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         },
         "prop_teleport_error_count": sum(len(v) for v in prop_teleport_frames.values()),
         "prop_teleport_errors": {k: compress_ranges([fr for fr, _ in v]) for k, v in prop_teleport_frames.items()},
+        "prop_fast_arc_swing_info": {
+            k: {"frames": compress_ranges([fr for fr, _ in v]), "max_cm_per_frame": max(d for _, d in v)}
+            for k, v in prop_fast_arc_swing_frames.items()
+        },
         "self_clip_pair_count": len(self_clip_hits),
         "self_clip_hits": {f"{a}:{p1}<->{p2}": compress_ranges(v) for (a, p1, p2), v in self_clip_hits.items()},
         "error_count": len(errors),

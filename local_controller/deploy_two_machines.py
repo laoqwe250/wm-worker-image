@@ -203,6 +203,7 @@ def provision_one_machine(
     backup_slots_only: bool,
     force_backup: bool = False,
     reset_auth: bool = False,
+    cache_models_to_volume: bool = False,
 ) -> dict:
     name = m["name"]
     slot = m["slot"]
@@ -375,33 +376,43 @@ def provision_one_machine(
         if rc != 0:
             raise RuntimeError("init_worker_slot.sh failed")
 
-        # Pull private gated V12 SMPL/SMPL-X + GVHMR + VGGT checkpoints straight to fast local NVMe (/data/models_nvme when >=18GB free, else persist_root)
+        # Pull private gated V12 SMPL/SMPL-X + GVHMR + VGGT checkpoints straight to fast local NVMe
+        # (V12.15: instant seed from RunPod Network Volume /workspace cache if present; one-time mirror back when mounted!)
         v12_models_ready = False
-        if has_rclone_conf:
+        if has_rclone_conf or cache_models_to_volume:
+            _cv_env = "WM_CACHE_MODELS_TO_VOLUME=1 " if cache_models_to_volume else ""
             _, v12_out = run_remote(
                 client,
-                "[ -f /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh ] && "
-                "bash /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh || true",
+                f"[ -f /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh ] && "
+                f"{_cv_env}bash /opt/wm_cluster/cloud_scripts/pull_private_v12_models.sh || true",
                 name,
             )
             v12_models_ready = "V12_PRIVATE_MODELS_READY" in v12_out
 
-        # Check headless auth readiness across ALL 3 engines (agy + claude + codex)
-        _, agy_out = run_remote(
-            client,
-            'timeout 25 /usr/local/bin/agy-worker -p "Reply with exactly READY" --output-format json 2>&1 || true',
-            name,
-        )
-        agy_ready = _is_agy_auth_ready(agy_out)
+        # V12.15 Fast Auth Probe: always probe active primary engine; skip 25s CLI spawn on unconfigured secondary engines!
+        primary_eng = (m.get("engine") or "agy").strip().lower()
+        agy_ready = False
+        if primary_eng in ("agy", "mixed") or m.get("gemini_api_key", "").strip():
+            _, agy_out = run_remote(
+                client,
+                'timeout 25 /usr/local/bin/agy-worker -p "Reply with exactly READY" --output-format json 2>&1 || true',
+                name,
+            )
+            agy_ready = _is_agy_auth_ready(agy_out)
 
-        _, claude_out = run_remote(
-            client,
-            'timeout 25 /usr/local/bin/claude-worker -p "Reply READY" --output-format json 2>&1 || true',
-            name,
-        )
-        claude_ready = '"is_error":false' in claude_out.replace(" ", "") or (
-            "READY" in claude_out and "Invalid API key" not in claude_out and "Please run /login" not in claude_out
-        )
+        claude_ready = False
+        if primary_eng in ("claude", "mixed") or m.get("anthropic_api_key", "").strip():
+            _, claude_out = run_remote(
+                client,
+                'timeout 25 /usr/local/bin/claude-worker -p "Reply READY" --output-format json 2>&1 || true',
+                name,
+            )
+            claude_ready = '"is_error":false' in claude_out.replace(" ", "") or (
+                "READY" in claude_out and "Invalid API key" not in claude_out and "Please run /login" not in claude_out
+            )
+        else:
+            _, c_chk = run_remote(client, 'test -s /root/.claude/.credentials.json && echo CLAUDE_CRED || true', name)
+            claude_ready = "CLAUDE_CRED" in c_chk
 
         _, codex_out = run_remote(
             client,
@@ -447,6 +458,7 @@ def main():
     bundle = b"" if args.backup_slots else build_lf_bundle(project_root)
     print(f"Provisioning {len(machines)} live machine(s) (skip_bootstrap={eff_skip_bootstrap})...")
 
+    has_netvol = bool((cfg.get("runpod_network_volume_id") or "").strip())
     results = []
     with ThreadPoolExecutor(max_workers=max(1, min(len(machines), 24))) as pool:
         futs = {
@@ -460,6 +472,7 @@ def main():
                 args.backup_slots,
                 args.force_backup,
                 args.reset_auth,
+                has_netvol,
             ): m["name"]
             for m in machines
         }

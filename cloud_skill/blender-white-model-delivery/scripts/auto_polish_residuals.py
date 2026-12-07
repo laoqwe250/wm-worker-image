@@ -213,12 +213,21 @@ def _smooth_euler_window(obj_or_pb, data_path: str, w0: int, w1: int, passes: in
         obj_or_pb.keyframe_insert(data_path=data_path, frame=f)
 
 
-def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
+def run_polish(
+    audit_path: Path,
+    contacts_path: Path | None,
+    mode: str = "full",
+    max_floor_pen_cm: float = 6.5,
+) -> int:
     ar = json.loads(audit_path.read_text(encoding="utf-8"))
     errors = ar.get("errors") or []
     if not errors:
         print("[auto_polish] Already 0 errors.")
         return 0
+    micro_only = str(mode or "full").strip().lower() == "micro-floor"
+    max_pen_m = max(0.001, float(max_floor_pen_cm) * 0.01)
+    if micro_only:
+        max_pen_m = min(max_pen_m, 0.025)  # hard safety cap: micro-floor NEVER hides real sunk rigs!
     contacts = json.loads(contacts_path.read_text(encoding="utf-8")) if (contacts_path and contacts_path.is_file()) else []
     locked = _locked_contact_arms(contacts)
 
@@ -285,6 +294,13 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
             frozen_spans.setdefault(m.group(1), []).extend(_parse_frames(m.group(2)))
 
     # 1. Acute elbow self-clips -> smooth spherical radial clamp >= 0.44 * scale
+    if micro_only:
+        acute_elbows.clear()
+        arm_clips.clear()
+        foot_env_clips.clear()
+        twitches.clear()
+        head_snaps.clear()
+        frozen_spans.clear()
     for (pfx, side), fs in acute_elbows.items():
         if (pfx, side) in locked or pfx not in am:
             continue
@@ -462,16 +478,21 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
             touched += 1
             print(f"[auto_polish] twitch smoothed: {pfx}.{ch} F{w0 + 1}-{w1 - 1}", flush=True)
 
-    # 5. V12.13: Mild foot/lower-leg floor penetration (-0.06m <= min_z < 0) -> lift Z +4mm cushion
+    # 5. V12.13 / V12.15: Mild foot/lower-leg floor penetration -> C1 feathered Z lift
+    # In `micro-floor` mode: STRICTLY foot/ankle meshes (脚/踝球) dipping <= max_floor_pen_cm (default 2.0cm).
+    # Zero touch to arms, hands, head, spine, props, or XY trajectory — visually indistinguishable!
+    _MICRO_FOOT_PARTS = ("脚.L", "脚.R", "踝球.L", "踝球.R")
     for mesh_name, reported_min_z in floor_pens:
-        if reported_min_z < -0.065 or mesh_name not in bpy.data.objects:
+        if reported_min_z < -max_pen_m or mesh_name not in bpy.data.objects:
             continue
         m_obj = bpy.data.objects[mesh_name]
         owner = None
         side = ""
+        part_name = ""
         for pfx, arm in am.items():
             if mesh_name.startswith(pfx + "_"):
                 owner = (pfx, arm)
+                part_name = mesh_name[len(pfx) + 1:]
                 if mesh_name.endswith(".L"):
                     side = "L"
                 elif mesh_name.endswith(".R"):
@@ -479,32 +500,68 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
                 break
         if owner is None:
             continue
+        if micro_only and part_name not in _MICRO_FOOT_PARTS:
+            continue
         pfx, arm = owner
         use_ik = bool(side in ("L", "R") and _leg_ik_active(arm, side))
-        lifted_f = 0
+        cushion_m = 0.003 if micro_only else 0.005
+        # Scan first to gather exact per-frame dips & bail cleanly if real depth exceeds max_pen_m
+        raw_lifts: dict[int, float] = {}
+        too_deep = False
         for f in range(f_start, f_end + 1):
             sc.frame_set(f); deps.update()
             if m_obj.hide_render:
                 continue
             mz, _ = _mesh_z_bounds(m_obj, deps)
-            if -0.065 <= mz < 0.002:
-                lift = 0.005 - mz
-                if use_ik:
-                    fp = _get_ctrl_w(arm, f"CTRL_脚_IK.{side}", f)
-                    if fp is not None:
-                        _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", fp + Vector((0.0, 0.0, lift)), f)
-                        deps.update()
-                        mz2, _ = _mesh_z_bounds(m_obj, deps)
-                        if mz2 < 0.001:
-                            arm.location.z += (0.005 - mz2)
-                            arm.keyframe_insert(data_path="location", frame=f)
-                else:
-                    arm.location.z += lift
-                    arm.keyframe_insert(data_path="location", frame=f)
-                lifted_f += 1
+            if mz < -(max_pen_m + 0.001):
+                if micro_only:
+                    too_deep = True
+                    break
+                continue
+            if mz < (0.0005 if micro_only else 0.002):
+                raw_lifts[f] = max(0.0, cushion_m - mz)
+        if too_deep or not raw_lifts:
+            continue
+        # Smooth C1 ±2 frame feather within same shot so micro Z-lifts never create velocity spikes
+        plan_lifts: dict[int, float] = dict(raw_lifts)
+        if micro_only:
+            for f, lv in raw_lifts.items():
+                slo, shi = _shot_bounds_for(f, cuts, f_end)
+                for df, wt in ((-2, 0.30), (-1, 0.72), (1, 0.72), (2, 0.30)):
+                    nf = f + df
+                    if slo <= nf <= shi:
+                        cand = lv * wt
+                        if cand > plan_lifts.get(nf, 0.0):
+                            plan_lifts[nf] = cand
+        lifted_f = 0
+        for f in sorted(plan_lifts.keys()):
+            lift = plan_lifts[f]
+            if lift <= 1e-4:
+                continue
+            sc.frame_set(f); deps.update()
+            if m_obj.hide_render:
+                continue
+            if use_ik:
+                fp = _get_ctrl_w(arm, f"CTRL_脚_IK.{side}", f)
+                if fp is not None:
+                    _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", fp + Vector((0.0, 0.0, lift)), f)
+                    deps.update()
+                    mz2, _ = _mesh_z_bounds(m_obj, deps)
+                    if mz2 < 0.001 and f in raw_lifts:
+                        arm.location.z += (cushion_m - mz2)
+                        arm.keyframe_insert(data_path="location", frame=f)
+            else:
+                arm.location.z += lift
+                arm.keyframe_insert(data_path="location", frame=f)
+            lifted_f += 1
         if lifted_f > 0:
             touched += 1
-            print(f"[auto_polish] floor_pen lifted: {mesh_name} ({lifted_f}f, reported min_z={reported_min_z:.4f}m, ik={use_ik})", flush=True)
+            tag = "micro_floor_pin" if micro_only else "floor_pen"
+            print(
+                f"[auto_polish] {tag} lifted: {mesh_name} ({len(raw_lifts)} dip f / {lifted_f} feathered f, "
+                f"reported min_z={reported_min_z:.4f}m, ik={use_ik})",
+                flush=True,
+            )
 
     # 6. V12.13: Mild foot/calf/ankle <-> ENV_ floor-slab or small ground-prop clip (<= 24 frames)
     for (pfx, side, env_name), fs in sorted(foot_env_clips.items(), key=lambda kv: len(kv[1])):
@@ -680,11 +737,14 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
 
 def main() -> int:
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    ap = argparse.ArgumentParser(description="V12.13 0-token residual redline polisher")
+    ap = argparse.ArgumentParser(description="V12.15 0-token residual redline polisher (supports safe --mode micro-floor)")
     ap.add_argument("--audit-json", required=True)
     ap.add_argument("--contacts-json", default="")
+    ap.add_argument("--mode", choices=["full", "micro-floor"], default="full", help="micro-floor: ONLY C1-lifts foot/ankle dips <= --max-floor-pen-cm (zero motion tampering)")
+    ap.add_argument("--max-floor-pen-cm", type=float, default=-1.0, help="Max floor dip (cm) allowed to auto-lift (-1 = 2.0cm for micro-floor, 6.5cm for full)")
     a = ap.parse_args(argv)
-    return run_polish(Path(a.audit_json), Path(a.contacts_json) if a.contacts_json else None)
+    eff_cm = a.max_floor_pen_cm if a.max_floor_pen_cm > 0 else (2.0 if a.mode == "micro-floor" else 6.5)
+    return run_polish(Path(a.audit_json), Path(a.contacts_json) if a.contacts_json else None, mode=a.mode, max_floor_pen_cm=eff_cm)
 
 
 if __name__ == "__main__":

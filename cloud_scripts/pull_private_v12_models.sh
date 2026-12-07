@@ -63,6 +63,29 @@ if [[ ! -s "$RCLONE_CONF" ]]; then
   fail_or_skip "Missing $RCLONE_CONF — cannot access private R2 bucket."
 fi
 
+# V12.15 Fast Network Volume Cache:
+# If a RunPod Network Volume is mounted at /workspace and already caches verified checkpoints,
+# seed fast local NVMe (/data/models_nvme) locally instead of re-downloading GBs from R2 on every boot!
+VOL_GVHMR="/workspace/wm_cluster/private_models/gvhmr"
+VOL_VGGT="/workspace/wm_cluster/private_models/vggt"
+CACHE_TO_VOL="${WM_CACHE_MODELS_TO_VOLUME:-0}"
+if [[ "$DEST" != "$VOL_GVHMR" && -s "$VOL_GVHMR/gvhmr/gvhmr_siga24_release.ckpt" && -s "$VOL_GVHMR/hmr2/epoch=10-step=25000.ckpt" && -s "$VOL_GVHMR/vitpose/vitpose-h-multi-coco.pth" ]] && compgen -G "$VOL_GVHMR/body_models/smpl/SMPL_*.pkl" >/dev/null 2>&1; then
+  mkdir -p "$DEST"
+  echo "[v12_models] Network Volume cache HIT at $VOL_GVHMR -> seeding fast NVMe $DEST..."
+  cp -au "$VOL_GVHMR/." "$DEST/" 2>/dev/null || rsync -a "$VOL_GVHMR/" "$DEST/"
+  if [[ "$SKIP_VGGT" -eq 0 && -d "$VOL_VGGT" && -n "$(ls -A "$VOL_VGGT" 2>/dev/null)" && "$VGGT_DEST" != "$VOL_VGGT" ]]; then
+    mkdir -p "$VGGT_DEST"
+    echo "[v12_models] Seeding VGGT cache from $VOL_VGGT -> $VGGT_DEST..."
+    cp -au "$VOL_VGGT/." "$VGGT_DEST/" 2>/dev/null || true
+  fi
+  if [[ -d "$GVHMR_DIR" ]]; then
+    mkdir -p "$GVHMR_DIR/inputs"
+    ln -sfn "$DEST" "$GVHMR_DIR/inputs/checkpoints"
+  fi
+  echo "V12_PRIVATE_MODELS_READY | dest=$DEST | source=network_volume_cache"
+  exit 0
+fi
+
 # Check whether private prefix has any uploaded files (gated SMPL/SMPL-X MUST come from private R2)
 FILE_CNT="$(rclone --config "$RCLONE_CONF" ls "$REMOTE" 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
 if [[ "${FILE_CNT:-0}" -eq 0 ]]; then
@@ -141,6 +164,22 @@ done
 
 if [[ "${#MISSING[@]}" -gt 0 ]]; then
   fail_or_skip "Synced $DEST, but still missing required files: ${MISSING[*]}"
+fi
+
+# Optional one-time write-back to persistent RunPod Network Volume so future cold boots skip R2 download!
+if [[ "$CACHE_TO_VOL" == "1" && "$DEST" != "$VOL_GVHMR" && -d /workspace ]]; then
+  VOL_FREE_KB="$(df -Pk /workspace 2>/dev/null | awk 'NR==2{print $4}' || echo 0)"
+  if [[ "${VOL_FREE_KB:-0}" -ge 18874368 ]]; then
+    echo "[v12_models] Mirroring checkpoints to persistent Network Volume ($VOL_GVHMR) for future fast boots..."
+    mkdir -p "$VOL_GVHMR"
+    cp -au "$DEST/." "$VOL_GVHMR/" 2>/dev/null || true
+    if [[ "$SKIP_VGGT" -eq 0 && -d "$VGGT_DEST" && -n "$(ls -A "$VGGT_DEST" 2>/dev/null)" ]]; then
+      mkdir -p "$VOL_VGGT"
+      cp -au "$VGGT_DEST/." "$VOL_VGGT/" 2>/dev/null || true
+    fi
+  else
+    echo "[v12_models] INFO: Skipping Network Volume write-back (<18GB free on /workspace)."
+  fi
 fi
 
 echo "V12_PRIVATE_MODELS_READY | dest=$DEST"
