@@ -157,6 +157,8 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="re-run steps even when their outputs exist")
     ap.add_argument("--timeout-mocap", type=int, default=1800)
     ap.add_argument("--timeout-step", type=int, default=900)
+    ap.add_argument("--mocap-lock-slots", type=int, default=0,
+                    help="V12.13: if >0 on POSIX, hold a N-slot flock ONLY around GPU mocap step (and MoGe-2) and release immediately when mocap finishes!")
     a = ap.parse_args()
 
     video = Path(a.video).resolve()
@@ -206,7 +208,24 @@ def main() -> int:
     steps: dict = {}
     t_all = time.time()
 
-    # 1. mocap ----------------------------------------------------------------------------------
+    def _acquire_slot(prefix: str, slots: int):
+        if slots <= 0 or os.name != "posix":
+            return None
+        import fcntl as _fcntl
+        lk_dir = Path(env.get("WM_LOCK_DIR", "/tmp"))
+        tw = time.time()
+        while True:
+            for i in range(slots):
+                fh = open(lk_dir / f"{prefix}_{i}.lock", "w")
+                try:
+                    _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                    print(f"[v125_prepass] acquired {prefix} slot {i}/{slots} after {time.time() - tw:.0f}s", flush=True)
+                    return fh
+                except BlockingIOError:
+                    fh.close()
+            time.sleep(1.5)
+
+    # 1. mocap (GPU slot released IMMEDIATELY once mocap_raw.json is written!) ------------------
     mocap = work / "mocap_raw.json"
     boxes = work / "person_boxes.json"
     if mocap.is_file() and boxes.is_file() and not a.force:
@@ -220,7 +239,13 @@ def main() -> int:
             cmd.append("--static-cam")
         if not a.with_hand_refine and os.environ.get("WM_WITH_FIVE_FINGER_HANDS") != "1":
             cmd.append("--no-hand-refine")
-        steps["mocap"] = _run("mocap", cmd, [mocap, boxes], a.timeout_mocap, env, logs)
+        _mc_fh = _acquire_slot("wm_mocap_gpu", int(a.mocap_lock_slots or 0))
+        try:
+            steps["mocap"] = _run("mocap", cmd, [mocap, boxes], a.timeout_mocap, env, logs)
+        finally:
+            if _mc_fh is not None:
+                _mc_fh.close()
+                print("[v125_prepass] released wm_mocap_gpu slot immediately after mocap", flush=True)
     cuts = a.cuts
     if not cuts and mocap.is_file():
         mc = json.loads(mocap.read_text(encoding="utf-8")).get("cuts") or []
@@ -289,7 +314,12 @@ def main() -> int:
                "--moge", "auto", "--layout", "auto", "--device", a.device, "--max-moge-shots", _max_moge]
         if boxes.is_file():
             cmd += ["--person-boxes", boxes]
-        steps["scene"] = _run("scene", cmd, [bundle], a.timeout_step, env, logs)
+        _mg_fh = _acquire_slot("wm_moge_gpu", int(a.mocap_lock_slots or 0))
+        try:
+            steps["scene"] = _run("scene", cmd, [bundle], a.timeout_step, env, logs)
+        finally:
+            if _mg_fh is not None:
+                _mg_fh.close()
     else:
         steps["scene"] = {"status": "FAILED", "rc": None, "sec": 0.0, "outputs": [str(bundle)],
                           "log_tail": ["mocap_raw.json missing -> scene_extract_v12 needs it (meta, cuts, person boxes)"]}

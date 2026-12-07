@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-auto_polish_residuals.py -- V12.12 0-Token Deterministic Post-Audit Residual Polisher.
+auto_polish_residuals.py -- V12.13 0-Token Deterministic Post-Audit Residual Polisher.
 
 Run inside Blender when `audit_blend_redlines.py --step 1 --strict` fails with a small number
 of residual errors (e.g. 1..40), BEFORE burning another full LLM rework round!
-Fixes 4 proven mechanical failure classes without touching declared `contacts.json` hands:
+Fixes 7 proven mechanical failure classes without touching declared `contacts.json` hands:
   1. Acute elbow self-clip (`前臂.<S> <-> 上臂.<S>`): spherical radial clamp `|wrist - sh| >= 0.44 * scale`.
   2. Frozen character spans (`动作僵死-静帧超标`): C1 `sin^2` subtle alive breathing on `头`/`躯干`/wrists.
-  3. Wrist/elbow velocity twitches (`流畅度-防抽搐` `.wL/.wR/.eL/.eR`): local shot-clamped Gaussian smoothing.
-  4. Residual non-contact arm clips (`上臂/前臂/肘球/腕球/手掌`): shrunk non-adjacent BVHTree relief sweep.
+  3. Mild non-contact arm clips (`上臂/前臂/肘球/腕球/手掌`): shrunk non-adjacent BVHTree relief sweep.
+  4. Wrist/elbow velocity twitches (`.wL/.wR/.eL/.eR`): local shot-clamped Gaussian smoothing.
+  5. Mild foot/lower-leg floor penetration (`-0.06m <= min_z < 0`): lift `CTRL_脚_IK` / `arm.location.z` (+4mm cushion).
+  6. Mild foot/calf/ankle <-> `ENV_` floor-slab or small ground-prop clip (<=18f): slab Z-lift or smooth C1 step-over/around.
+  7. Fast aerial flip `head_boundary_snap`: unwrapped shot-clamped angular smoothing until `|d(head_rel)| <= 0.145m/f`.
 
 Usage:
   blender -b --factory-startup -y scene.blend -P auto_polish_residuals.py -- \
@@ -67,6 +70,34 @@ def _get_ctrl_w(arm_o, bn: str, f: int) -> Vector | None:
     return (arm_o.matrix_world @ pb.head).copy()
 
 
+def _mesh_z_bounds(obj, deps) -> tuple[float, float]:
+    ev = obj.evaluated_get(deps)
+    me = ev.to_mesh()
+    if not me or len(me.vertices) == 0:
+        if me:
+            ev.to_mesh_clear()
+        return (0.0, 0.0)
+    mw = ev.matrix_world
+    zs = [(mw @ v.co).z for v in me.vertices]
+    ev.to_mesh_clear()
+    return (min(zs), max(zs))
+
+
+def _obj_world_aabb(obj) -> tuple[Vector, Vector]:
+    pts = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+    mn = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    mx = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    return mn, mx
+
+
+def _leg_ik_active(arm_o, side: str) -> bool:
+    pb_calf = arm_o.pose.bones.get(f"小腿.{side}")
+    if pb_calf is None or f"CTRL_脚_IK.{side}" not in arm_o.pose.bones:
+        return False
+    con = pb_calf.constraints.get(f"IK_脚.{side}")
+    return bool(con is not None and float(getattr(con, "influence", 0.0)) > 0.5)
+
+
 def _shot_bounds_for(frame: int, cuts: list[int], f_end: int) -> tuple[int, int]:
     lo = 1
     hi = f_end
@@ -103,15 +134,16 @@ def _locked_contact_arms(contacts_spec) -> set[tuple[str, str]]:
         if not isinstance(cs, dict):
             continue
         act = str(cs.get("actor") or cs.get("src_actor") or "")
-        part = str(cs.get("part") or cs.get("src_mesh") or cs.get("bone") or "")
+        parts = cs.get("parts") or ([cs.get("part")] if cs.get("part") else [])
         side = str(cs.get("side") or "")
-        if not side:
-            if ".L" in part:
-                side = "L"
-            elif ".R" in part:
-                side = "R"
         if act and side in ("L", "R"):
             locked.add((act, side))
+        for pt in parts:
+            ps = str(pt or "")
+            if act and ".L" in ps:
+                locked.add((act, "L"))
+            elif act and ".R" in ps:
+                locked.add((act, "R"))
     return locked
 
 
@@ -128,6 +160,59 @@ def _group_contiguous(frames: list[int], max_gap: int = 4) -> list[tuple[int, in
     return [(a, b) for a, b in spans]
 
 
+def _smooth_env(f: int, w0: int, fa: int, fb: int, w1: int, slo: int, shi: int) -> float:
+    """C1 smoothstep plateau: 0 at interior boundaries w0/w1, 1 across [fa..fb] and at cut boundaries."""
+    def _ss(u: float) -> float:
+        u = max(0.0, min(1.0, u))
+        return u * u * (3.0 - 2.0 * u)
+    r_in = _ss((f - w0) / float(max(1, fa - w0))) if (w0 > slo and f < fa) else 1.0
+    r_out = _ss((w1 - f) / float(max(1, w1 - fb))) if (w1 < shi and f > fb) else 1.0
+    return r_in * r_out
+
+
+def _smooth_euler_window(obj_or_pb, data_path: str, w0: int, w1: int, passes: int = 2) -> None:
+    sc = bpy.context.scene
+    if w1 - w0 < 4:
+        return
+    if getattr(obj_or_pb, "rotation_mode", "XYZ") == "QUATERNION":
+        quats = {}
+        for f in range(w0, w1 + 1):
+            sc.frame_set(f)
+            quats[f] = obj_or_pb.rotation_quaternion.copy()
+        for _ in range(passes):
+            nxt = {w0: quats[w0].copy(), w1: quats[w1].copy()}
+            for f in range(w0 + 1, w1):
+                q_mid = quats[f - 1].slerp(quats[f + 1], 0.5)
+                nxt[f] = quats[f].slerp(q_mid, 0.5)
+            quats = nxt
+        for f in range(w0 + 1, w1):
+            obj_or_pb.rotation_quaternion = quats[f]
+            obj_or_pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+        return
+    euls = {}
+    prev = None
+    for f in range(w0, w1 + 1):
+        sc.frame_set(f)
+        e = obj_or_pb.rotation_euler.copy()
+        if prev is not None:
+            e.make_compatible(prev)
+        euls[f] = e
+        prev = e.copy()
+    for _ in range(passes):
+        nxt = {w0: euls[w0].copy(), w1: euls[w1].copy()}
+        for f in range(w0 + 1, w1):
+            a, b, c = euls[f - 1], euls[f], euls[f + 1]
+            nxt[f] = Euler((
+                0.25 * a.x + 0.50 * b.x + 0.25 * c.x,
+                0.25 * a.y + 0.50 * b.y + 0.25 * c.y,
+                0.25 * a.z + 0.50 * b.z + 0.25 * c.z,
+            ), b.order)
+        euls = nxt
+    for f in range(w0 + 1, w1):
+        obj_or_pb.rotation_euler = euls[f]
+        obj_or_pb.keyframe_insert(data_path=data_path, frame=f)
+
+
 def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
     ar = json.loads(audit_path.read_text(encoding="utf-8"))
     errors = ar.get("errors") or []
@@ -139,6 +224,7 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
 
     sc = bpy.context.scene
     deps = bpy.context.evaluated_depsgraph_get()
+    f_start = int(sc.frame_start)
     f_end = int(sc.frame_end)
     arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]
     cams = [o for o in bpy.data.objects if o.type == "CAMERA"]
@@ -149,14 +235,23 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
     # Parse error lines
     acute_elbows: dict[tuple[str, str], list[int]] = {}
     arm_clips: dict[tuple[str, str], list[int]] = {}
+    foot_env_clips: dict[tuple[str, str, str], list[int]] = {}
     twitches: dict[tuple[str, str], list[int]] = {}
+    head_snaps: dict[str, list[int]] = {}
     frozen_spans: dict[str, list[int]] = {}
+    floor_pens: list[tuple[str, float]] = []
 
     re_clip = re.compile(r"\[红线1-网格穿模\]\s+'([^']+)'\s*<->\s*'([^']+)'[^:]*:\s*([0-9,\-\s]+)")
+    re_floor = re.compile(r"\[红线1-陷地穿模\]\s+'([^']+)'[^m]*min_z=([\-0-9.]+)m")
     re_tw = re.compile(r"\[流畅度-防抽搐\]\s+'([^']+)\.(wL|wR|eL|eR)'[^:]*:\s*([0-9,\-\s]+)")
-    re_frz = re.compile(r"\[动作僵死-静帧超标\][^\']*'([^']+)'[^:]*:\s*([0-9,\-\s]+)")
+    re_hsnap = re.compile(r"\[流畅度-防抽搐\]\s+'([^']+)\.head_boundary_snap'[^:]*:\s*([0-9,\-\s]+)")
+    re_frz = re.compile(r"\[动作僵死-静帧超标\][^']*'([^']+)'[^:]*:\s*([0-9,\-\s]+)")
 
     for err in errors:
+        m = re_floor.search(err)
+        if m:
+            floor_pens.append((m.group(1), float(m.group(2))))
+            continue
         m = re_clip.search(err)
         if m:
             n1, n2, fspec = m.group(1), m.group(2), m.group(3)
@@ -167,13 +262,19 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
                         pair = {n1[len(pfx) + 1:], n2[len(pfx) + 1:]}
                         if pair == {f"前臂.{side}", f"上臂.{side}"} or pair == {f"手掌.{side}", f"上臂.{side}"}:
                             acute_elbows.setdefault((pfx, side), []).extend(fs)
-            for nm in (n1, n2):
+            for nm, other in ((n1, n2), (n2, n1)):
                 for pfx in am:
                     if nm.startswith(pfx + "_"):
                         part = nm[len(pfx) + 1:]
                         for side in ("L", "R"):
                             if part in (f"上臂.{side}", f"前臂.{side}", f"肘球.{side}", f"腕球.{side}", f"手掌.{side}"):
                                 arm_clips.setdefault((pfx, side), []).extend(fs)
+                            elif other.startswith("ENV_") and part in (f"脚.{side}", f"踝球.{side}", f"小腿.{side}"):
+                                foot_env_clips.setdefault((pfx, side, other), []).extend(fs)
+            continue
+        m = re_hsnap.search(err)
+        if m:
+            head_snaps.setdefault(m.group(1), []).extend(_parse_frames(m.group(2)))
             continue
         m = re_tw.search(err)
         if m:
@@ -261,7 +362,7 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
             touched += 1
             print(f"[auto_polish] frozen_breath applied: {pfx} F{w0}-{w1}", flush=True)
 
-    # 3. Mild non-contact arm clip relief (only <= 10 frames per limb, never touches locked contact arms!)
+    # 3. Mild non-contact arm clip relief (only <= 12 frames per limb, never touches locked contact arms!)
     for (pfx, side), fs in sorted(arm_clips.items(), key=lambda kv: len(kv[1])):
         if (pfx, side) in locked or pfx not in am:
             continue
@@ -290,7 +391,6 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
                 rad = max((o.matrix_world @ Vector(c) - oc).length for c in o.bound_box)
                 if (oc - ctr_a).length < rad + 1.0 * scale:
                     near_other.append(o)
-            # Small C1 sin^2 offset sweep preserving original motion feel!
             found = False
             for (do, df, dz) in (
                 (0.08, 0.0, 0.06), (0.12, 0.0, 0.08), (0.0, 0.10, 0.06),
@@ -308,7 +408,8 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
                     fwd_v = Vector((0, 0, 1)).cross(out_v).normalized()
                     if side == "L":
                         fwd_v = -fwd_v
-                    delta = (out_v * do + fwd_v * df + Vector((0, 0, dz))) * (scale * env)
+                    u_e = _smooth_env(f, w0, fa, fb, w1, slo, shi)
+                    delta = (out_v * do + fwd_v * df + Vector((0, 0, dz))) * (scale * u_e)
                     _set_ctrl_w(arm, f"CTRL_手_IK.{side}", orig_w[f] + delta, f)
                     if orig_e.get(f) is not None:
                         _set_ctrl_w(arm, f"CTRL_肘_Pole.{side}", orig_e[f] + delta * 0.65, f)
@@ -333,7 +434,6 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
                     print(f"[auto_polish] arm_clip cleared: {pfx}.{side} F{w0}-{w1} delta=({do},{df},{dz})", flush=True)
                     break
             if not found:
-                # Restore original cleanly
                 for f in range(w0, w1 + 1):
                     _set_ctrl_w(arm, f"CTRL_手_IK.{side}", orig_w[f], f)
                     if orig_e.get(f) is not None:
@@ -362,6 +462,213 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
             touched += 1
             print(f"[auto_polish] twitch smoothed: {pfx}.{ch} F{w0 + 1}-{w1 - 1}", flush=True)
 
+    # 5. V12.13: Mild foot/lower-leg floor penetration (-0.06m <= min_z < 0) -> lift Z +4mm cushion
+    for mesh_name, reported_min_z in floor_pens:
+        if reported_min_z < -0.065 or mesh_name not in bpy.data.objects:
+            continue
+        m_obj = bpy.data.objects[mesh_name]
+        owner = None
+        side = ""
+        for pfx, arm in am.items():
+            if mesh_name.startswith(pfx + "_"):
+                owner = (pfx, arm)
+                if mesh_name.endswith(".L"):
+                    side = "L"
+                elif mesh_name.endswith(".R"):
+                    side = "R"
+                break
+        if owner is None:
+            continue
+        pfx, arm = owner
+        use_ik = bool(side in ("L", "R") and _leg_ik_active(arm, side))
+        lifted_f = 0
+        for f in range(f_start, f_end + 1):
+            sc.frame_set(f); deps.update()
+            if m_obj.hide_render:
+                continue
+            mz, _ = _mesh_z_bounds(m_obj, deps)
+            if -0.065 <= mz < 0.002:
+                lift = 0.005 - mz
+                if use_ik:
+                    fp = _get_ctrl_w(arm, f"CTRL_脚_IK.{side}", f)
+                    if fp is not None:
+                        _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", fp + Vector((0.0, 0.0, lift)), f)
+                        deps.update()
+                        mz2, _ = _mesh_z_bounds(m_obj, deps)
+                        if mz2 < 0.001:
+                            arm.location.z += (0.005 - mz2)
+                            arm.keyframe_insert(data_path="location", frame=f)
+                else:
+                    arm.location.z += lift
+                    arm.keyframe_insert(data_path="location", frame=f)
+                lifted_f += 1
+        if lifted_f > 0:
+            touched += 1
+            print(f"[auto_polish] floor_pen lifted: {mesh_name} ({lifted_f}f, reported min_z={reported_min_z:.4f}m, ik={use_ik})", flush=True)
+
+    # 6. V12.13: Mild foot/calf/ankle <-> ENV_ floor-slab or small ground-prop clip (<= 24 frames)
+    for (pfx, side, env_name), fs in sorted(foot_env_clips.items(), key=lambda kv: len(kv[1])):
+        if pfx not in am or env_name not in bpy.data.objects:
+            continue
+        uniq_fs = sorted(set(fs))
+        if len(uniq_fs) > 24:
+            continue
+        arm = am[pfx]
+        env_o = bpy.data.objects[env_name]
+        mn, mx = _obj_world_aabb(env_o)
+        ext_xy = max(mx.x - mn.x, mx.y - mn.y)
+        is_slab = (ext_xy > 2.0 and mx.z <= 0.08)
+        leg_objs = [bpy.data.objects[n] for n in (f"{pfx}_脚.{side}", f"{pfx}_踝球.{side}", f"{pfx}_小腿.{side}") if n in bpy.data.objects]
+        if not leg_objs:
+            continue
+        use_ik = _leg_ik_active(arm, side)
+        if is_slab:
+            lifted = 0
+            for fa, fb in _group_contiguous(uniq_fs, max_gap=4):
+                slo, shi = _shot_bounds_for(fa, cuts, f_end)
+                for f in range(max(slo, fa - 1), min(shi, fb + 1) + 1):
+                    sc.frame_set(f); deps.update()
+                    mz = min(_mesh_z_bounds(lo, deps)[0] for lo in leg_objs)
+                    need = (mx.z + 0.006) - mz
+                    if 0.0 < need <= 0.065:
+                        if use_ik:
+                            fp = _get_ctrl_w(arm, f"CTRL_脚_IK.{side}", f)
+                            if fp is not None:
+                                _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", fp + Vector((0.0, 0.0, need)), f)
+                                deps.update()
+                                if min(_mesh_z_bounds(lo, deps)[0] for lo in leg_objs) < mx.z + 0.002:
+                                    arm.location.z += need
+                                    arm.keyframe_insert(data_path="location", frame=f)
+                        else:
+                            arm.location.z += need
+                            arm.keyframe_insert(data_path="location", frame=f)
+                        lifted += 1
+            if lifted > 0:
+                touched += 1
+                print(f"[auto_polish] foot_slab lifted: {pfx}.{side} above {env_name} (z={mx.z:.3f}m, {lifted}f)", flush=True)
+        else:
+            # Small ground prop (e.g. bag/stone/box): smooth C1 step-over on foot IK, fallback gentle root XY sidestep
+            for fa, fb in _group_contiguous(uniq_fs, max_gap=4):
+                slo, shi = _shot_bounds_for(fa, cuts, f_end)
+                w0, w1 = max(slo, fa - 5), min(shi, fb + 5)
+                cleared = False
+                if use_ik:
+                    orig_f = {f: _get_ctrl_w(arm, f"CTRL_脚_IK.{side}", f) for f in range(w0, w1 + 1)}
+                    if all(v is not None for v in orig_f.values()):
+                        for dv in (
+                            Vector((0.0, 0.0, 0.08)), Vector((0.0, 0.0, 0.14)), Vector((0.0, 0.0, 0.20)),
+                            Vector((0.12, 0.0, 0.06)), Vector((-0.12, 0.0, 0.06)),
+                            Vector((0.0, 0.12, 0.06)), Vector((0.0, -0.12, 0.06)),
+                            Vector((0.16, 0.0, 0.12)), Vector((-0.16, 0.0, 0.12)),
+                        ):
+                            for f in range(w0, w1 + 1):
+                                env_w = _smooth_env(f, w0, fa, fb, w1, slo, shi)
+                                _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", orig_f[f] + dv * env_w, f)
+                            hit = False
+                            for f in range(fa, fb + 1):
+                                sc.frame_set(f); deps.update()
+                                te = _bvh_shrink(env_o, deps, 0.002)
+                                if te is None:
+                                    continue
+                                for lo in leg_objs:
+                                    tl = _bvh_shrink(lo, deps, 0.002)
+                                    if tl and tl.overlap(te):
+                                        hit = True; break
+                                if hit: break
+                            if not hit:
+                                cleared = True
+                                touched += 1
+                                print(f"[auto_polish] foot_prop step-over: {pfx}.{side} vs {env_name} F{w0}-{w1} dv={tuple(round(x,2) for x in dv)}", flush=True)
+                                break
+                        if not cleared:
+                            for f in range(w0, w1 + 1):
+                                _set_ctrl_w(arm, f"CTRL_脚_IK.{side}", orig_f[f], f)
+                if not cleared and len(range(fa, fb + 1)) <= 10:
+                    # Gentle C1 lateral root sidestep (checks ALL nearby ENV_ so we never push into a wall!)
+                    w0_s, w1_s = max(slo, fa - 6), min(shi, fb + 6)
+                    orig_loc = {}
+                    for f in range(w0_s, w1_s + 1):
+                        sc.frame_set(f)
+                        orig_loc[f] = arm.location.copy()
+                    sc.frame_set((fa + fb) // 2)
+                    all_env = [o for o in bpy.data.objects if o.type == "MESH" and o.name.startswith("ENV_") and not o.hide_render and not any(k in o.name for k in ("地面", "地板", "天花"))]
+                    near_env = []
+                    for o in all_env:
+                        omn, omx = _obj_world_aabb(o)
+                        if (0.5 * (omn + omx) - arm.location).length < (omx - omn).length + 1.2:
+                            near_env.append(o)
+                    both_legs = [
+                        bpy.data.objects[n]
+                        for s_x in ("L", "R")
+                        for n in (f"{pfx}_脚.{s_x}", f"{pfx}_踝球.{s_x}", f"{pfx}_小腿.{s_x}")
+                        if n in bpy.data.objects
+                    ]
+                    for dv in (
+                        Vector((0.0, 0.14, 0.0)), Vector((0.0, -0.14, 0.0)),
+                        Vector((0.14, 0.0, 0.0)), Vector((-0.14, 0.0, 0.0)),
+                        Vector((0.0, 0.22, 0.0)), Vector((0.0, -0.22, 0.0)),
+                        Vector((0.22, 0.0, 0.0)), Vector((-0.22, 0.0, 0.0)),
+                    ):
+                        for f in range(w0_s, w1_s + 1):
+                            env_w = _smooth_env(f, w0_s, fa, fb, w1_s, slo, shi)
+                            arm.location = orig_loc[f] + dv * env_w
+                            arm.keyframe_insert(data_path="location", frame=f)
+                        hit = False
+                        for f in range(w0_s, w1_s + 1):
+                            sc.frame_set(f); deps.update()
+                            bls = [_bvh_shrink(lo, deps, 0.002) for lo in both_legs]
+                            for eo in near_env:
+                                te = _bvh_shrink(eo, deps, 0.002)
+                                if te and any(tl and tl.overlap(te) for tl in bls):
+                                    hit = True; break
+                            if hit: break
+                        if not hit:
+                            cleared = True
+                            touched += 1
+                            print(f"[auto_polish] foot_prop sidestep: {pfx} vs {env_name} F{w0_s}-{w1_s} dv={tuple(round(x,2) for x in dv)}", flush=True)
+                            break
+                    if not cleared:
+                        for f in range(w0_s, w1_s + 1):
+                            arm.location = orig_loc[f]
+                            arm.keyframe_insert(data_path="location", frame=f)
+
+    # 7. V12.13: Fast aerial flip `head_boundary_snap` -> shot-clamped angular damping until <= 0.145 m/f
+    for pfx, fs in head_snaps.items():
+        if pfx not in am or not fs:
+            continue
+        arm = am[pfx]
+        pbs = arm.pose.bones
+        pb_head = pbs.get("头")
+        if pb_head is None:
+            continue
+        rot_bones = [pbs[bn] for bn in ("髋", "腰", "躯干", "颈", "头") if bn in pbs]
+        for fa, fb in _group_contiguous(fs, max_gap=4):
+            slo, shi = _shot_bounds_for(fa, cuts, f_end)
+            w0, w1 = max(slo, fa - 5), min(shi, fb + 5)
+            if w1 - w0 < 4:
+                continue
+            def _max_hrel_step() -> float:
+                prev_hr = None
+                mx_s = 0.0
+                for ff in range(w0, w1 + 1):
+                    sc.frame_set(ff)
+                    hr = (arm.matrix_world @ pb_head.tail) - arm.matrix_world.translation
+                    if prev_hr is not None:
+                        mx_s = max(mx_s, (hr - prev_hr).length)
+                    prev_hr = hr
+                return mx_s
+            before_s = _max_hrel_step()
+            for _it in range(24):
+                if _max_hrel_step() <= 0.130:
+                    break
+                _smooth_euler_window(arm, "rotation_euler", w0, w1, passes=2)
+                for rb in rot_bones:
+                    _smooth_euler_window(rb, "rotation_euler", w0, w1, passes=2)
+            after_s = _max_hrel_step()
+            if after_s < before_s - 0.002:
+                touched += 1
+                print(f"[auto_polish] head_snap damped: {pfx} F{w0}-{w1} max_step {before_s:.3f} -> {after_s:.3f} m/f", flush=True)
+
     if touched > 0:
         bk.lock_shot_interpolation(list(arms) + cams, cut_frames=cuts)
         bpy.ops.wm.save_mainfile()
@@ -373,7 +680,7 @@ def run_polish(audit_path: Path, contacts_path: Path | None) -> int:
 
 def main() -> int:
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    ap = argparse.ArgumentParser(description="V12.12 0-token residual redline polisher")
+    ap = argparse.ArgumentParser(description="V12.13 0-token residual redline polisher")
     ap.add_argument("--audit-json", required=True)
     ap.add_argument("--contacts-json", default="")
     a = ap.parse_args(argv)

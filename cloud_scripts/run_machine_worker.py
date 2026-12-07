@@ -66,11 +66,14 @@ def run_v125_prepass(shot_id: str, skill_dir: Path, local_src: Path, work_dir: P
     if report_path.is_file():
         return json.loads(report_path.read_text(encoding="utf-8"))
     cmd = [sys.executable, str(skill_dir / "scripts" / "v125_prepass.py"), "--video", str(local_src),
-           "--work-dir", str(work_dir), "--device", "cuda", "--license-mode", license_mode]
+           "--work-dir", str(work_dir), "--device", "cuda", "--license-mode", license_mode,
+           "--mocap-lock-slots", str(GPU_PREPASS_SLOTS)]
     cuts_all = ",".join(str(int(c)) for c in (cuts or []) if int(c) >= 1)
     if cuts_all:
         cmd += ["--cuts", cuts_all]
-    fh = acquire_gpu_prepass_slot(shot_id)
+    # V12.13: Fine-grained GPU slot locking happens INSIDE v125_prepass.py so the 2-slot mocap lock
+    # is released IMMEDIATELY once mocap_raw.json is written (~45-75s earlier for queued 3rd+ clips!),
+    # while VGGT stays serialized via wm_vggt_gpu.lock and MoGe-2 is capped to GPU_PREPASS_SLOTS!
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -80,8 +83,6 @@ def run_v125_prepass(shot_id: str, skill_dir: Path, local_src: Path, work_dir: P
     except subprocess.TimeoutExpired:
         rc = -9
         log_path.write_text(f"TIMEOUT after {V125_PREPASS_TIMEOUT}s", encoding="utf-8")
-    finally:
-        fh.close()  # releases the flock
     print(f"[{shot_id}] V12.5 pre-pass rc={rc} in {time.time() - t0:.0f}s (log: {log_path})", flush=True)
     if report_path.is_file():
         return json.loads(report_path.read_text(encoding="utf-8"))
@@ -423,52 +424,58 @@ def run_zero_token_residual_polish(
     if err0 <= 0 or err0 > max_errors_to_try:
         return False, 0.0, ""
 
+    # V12.13: Run up to 2 polish passes as long as error count strictly decreases (e.g. 12 -> 4 -> 0!)
     t0 = time.time()
-    bak = blend_path.with_suffix(".blend.pre_polish_bak")
-    shutil.copy2(blend_path, bak)
+    cur_err = err0
+    last_summ = ""
     blender_bin = _resolve_blender_bin(worker_env)
-    cmd = [
-        blender_bin, "--background", "--factory-startup", "-y", "--python-exit-code", "1",
-        str(blend_path), "--python", str(pol_script), "--",
-        "--audit-json", str(audit_json),
-    ]
-    if contacts_json and contacts_json.is_file():
-        cmd += ["--contacts-json", str(contacts_json)]
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            stdin=subprocess.DEVNULL, timeout=120, env=worker_env,
-        )
-        if proc.returncode != 0 or "AUTO_POLISH_APPLIED" not in (proc.stdout or ""):
-            shutil.copy2(bak, blend_path)
-            bak.unlink(missing_ok=True)
-            return False, round(time.time() - t0, 2), ""
-        ok, _adt, summ = run_deterministic_audit(
-            shot_id, skill_dir, blend_path, audit_json, audit_tier, contacts_json, worker_env
-        )
-        dt = round(time.time() - t0, 2)
-        if ok:
-            print(f"[{shot_id}] V12.12 0-Token auto_polish_residuals CLEARED {err0} -> 0 err in {dt}s!", flush=True)
-            bak.unlink(missing_ok=True)
-            return True, dt, ""
+    for _p_idx in (1, 2):
+        bak = blend_path.with_suffix(".blend.pre_polish_bak")
+        shutil.copy2(blend_path, bak)
+        cmd = [
+            blender_bin, "--background", "--factory-startup", "-y", "--python-exit-code", "1",
+            str(blend_path), "--python", str(pol_script), "--",
+            "--audit-json", str(audit_json),
+        ]
+        if contacts_json and contacts_json.is_file():
+            cmd += ["--contacts-json", str(contacts_json)]
         try:
-            err1 = int(json.loads(audit_json.read_text(encoding="utf-8")).get("error_count", 999))
-        except Exception:
-            err1 = 999
-        if err1 < err0:
-            print(f"[{shot_id}] V12.12 0-Token auto_polish reduced errors {err0} -> {err1} in {dt}s (kept)", flush=True)
-            bak.unlink(missing_ok=True)
-            return False, dt, summ
-        # Roll back if not strictly better
-        shutil.copy2(bak, blend_path)
-        bak.unlink(missing_ok=True)
-        return False, dt, ""
-    except Exception as _pe:
-        print(f"[{shot_id}] WARN: auto_polish_residuals error (rolled back): {_pe}", flush=True)
-        if bak.is_file():
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.DEVNULL, timeout=120, env=worker_env,
+            )
+            if proc.returncode != 0 or "AUTO_POLISH_APPLIED" not in (proc.stdout or ""):
+                shutil.copy2(bak, blend_path)
+                bak.unlink(missing_ok=True)
+                break
+            ok, _adt, summ = run_deterministic_audit(
+                shot_id, skill_dir, blend_path, audit_json, audit_tier, contacts_json, worker_env
+            )
+            if ok:
+                dt = round(time.time() - t0, 2)
+                print(f"[{shot_id}] V12.13 0-Token auto_polish_residuals CLEARED {err0} -> 0 err (pass {_p_idx}) in {dt}s!", flush=True)
+                bak.unlink(missing_ok=True)
+                return True, dt, ""
+            try:
+                err1 = int(json.loads(audit_json.read_text(encoding="utf-8")).get("error_count", 999))
+            except Exception:
+                err1 = 999
+            if err1 < cur_err:
+                print(f"[{shot_id}] V12.13 0-Token auto_polish pass {_p_idx} reduced errors {cur_err} -> {err1} (kept)", flush=True)
+                cur_err = err1
+                last_summ = summ
+                bak.unlink(missing_ok=True)
+                continue
             shutil.copy2(bak, blend_path)
             bak.unlink(missing_ok=True)
-        return False, round(time.time() - t0, 2), ""
+            break
+        except Exception as _pe:
+            print(f"[{shot_id}] WARN: auto_polish_residuals pass {_p_idx} error (rolled back): {_pe}", flush=True)
+            if bak.is_file():
+                shutil.copy2(bak, blend_path)
+                bak.unlink(missing_ok=True)
+            break
+    return False, round(time.time() - t0, 2), last_summ
 
 
 def verify_and_restore_scaffold_readonly(
@@ -923,12 +930,13 @@ def process_one_shot(
     repair_feedback = ""
     prev_critic_json_path = ""
     eff_critic_eng = (critic_engine or engine).strip().lower()
-    # V12.12 HARD CIRCUIT BREAKER:
+    # V12.13 HARD CIRCUIT BREAKER (Single Coherent Session — NO 600s mid-work kill + amnesia restart!):
     #   - Default 1 initial build + AT MOST 1 post-render visual rework round (MAX 2 renders!)
-    #   - Tight per-attempt timeouts (G1: 6m, G2: 8m, G3: 10m, G4: 14m; NO 1.5x bloat!)
+    #   - Coherent per-attempt timeout (G1: 8m, G2: 11m, G3: 15m, G4: 18m; NO 1.5x bloat!)
+    #   - `max_crash_retries = 0` on timeout (never wastes a fresh zero-memory 10m restart after timeout!)
     #   - Global --max-batch-minutes deadline enforces immediate stop + full timing telemetry!
     max_rework_rounds = 1 if critic_rounds < 0 else min(2, max(0, critic_rounds))
-    max_crash_retries = min(1, max(0, max_retries))
+    max_crash_retries = 0 if max_retries <= 0 else min(1, max_retries)
     rework_used = 0
     crash_used = 0
     attempt = 0
@@ -1061,7 +1069,7 @@ def process_one_shot(
             audit_tier = str(strat_prof.get("audit_tier", tier_code))
             cuts_list = ctx.get("detected_cut_start_frames") or [1]
             cuts_csv = ",".join(str(c) for c in cuts_list if int(c) > 1)
-            tier_timeout_sec = {"G1": 360, "G2": 480, "G3": 600, "G4": 840}.get(tier_code, 480)
+            tier_timeout_sec = {"G1": 480, "G2": 660, "G3": 900, "G4": 1080}.get(tier_code, 660)
             vspec = ctx.get("video_spec") or {}
             if batch_deadline_ts > 0:
                 _left = _rem_sec(tier_timeout_sec, reserve_s=90)
@@ -1203,6 +1211,12 @@ def process_one_shot(
                         raise RuntimeError(f"{engine} exited with code {proc.returncode}: {proc.stderr[-600:]}")
                 except subprocess.TimeoutExpired as _te:
                     timed_out_exc = _te
+                    try:
+                        _to_out = _te.stdout if isinstance(_te.stdout, str) else ((_te.stdout or b"").decode("utf-8", errors="replace"))
+                        _to_err = _te.stderr if isinstance(_te.stderr, str) else ((_te.stderr or b"").decode("utf-8", errors="replace"))
+                        log_file.write_text(_to_out + f"\n--- TIMEOUT AFTER {tier_timeout_sec}s STDERR ---\n" + _to_err, encoding="utf-8")
+                    except OSError:
+                        pass
                 finally:
                     timings_sec["llm_total_s"] = round(timings_sec["llm_total_s"] + (time.time() - attempt_start_ts), 2)
 
@@ -1466,7 +1480,10 @@ def process_one_shot(
             else:
                 last_err = str(exc)[:600]
             print(f"[{shot_id}] Attempt #{attempt} ({engine}) crashed/timed out: {last_err}", file=sys.stderr, flush=True)
-            if crash_used < max_crash_retries and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
+            # V12.13: NEVER launch an amnesiac second full session after a subprocess TimeoutExpired!
+            # Only allow 1 fast crash retry for genuine early crashes (e.g. transient proxy drop < 60s).
+            _is_timeout = isinstance(exc, subprocess.TimeoutExpired)
+            if (not _is_timeout) and crash_used < max_crash_retries and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
                 crash_used += 1
                 time.sleep(3)
                 continue
@@ -1493,7 +1510,7 @@ def main():
     ap.add_argument("--workspace-root", default="/data/workspaces", help="Per-shot isolated scratch root")
     ap.add_argument("--batch-out-root", default="/data/batch_output", help="Output batch root containing data/{id}/v1/")
     ap.add_argument("--concurrency", type=int, default=6, help="Max concurrent subagents on this machine (recommended: 6)")
-    ap.add_argument("--max-retries", type=int, default=2, help="Per-shot automatic retries on failure")
+    ap.add_argument("--max-retries", type=int, default=0, help="V12.13: non-timeout transient crash retries (default 0; timeouts NEVER trigger zero-memory restarts!)")
     ap.add_argument("--engine", choices=["agy", "claude", "codex", "mixed"], default="agy", help="Primary CLI agent engine (or 'mixed' to round-robin --engines)")
     ap.add_argument("--engines", default="", help="Optional comma-separated engine pool, e.g. 'agy,claude,codex' or 'claude,codex'")
     ap.add_argument("--agy-bin", default="/usr/local/bin/agy-worker", help="Proxied agy wrapper binary")

@@ -548,6 +548,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             continue
         prop_groups[rt.name].append(mo)
     prev_prop_center = {}
+    prev_prop_held = {}
     floating_prop_frames = defaultdict(list)
     static_floating_prop_frames = defaultdict(list)
     prop_teleport_frames = defaultdict(list)
@@ -558,7 +559,13 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
     contact_results = []
     contacts_by_frame = defaultdict(list)
     for ci, cspec in enumerate(contacts_spec or []):
-        f0_c, f1_c = int(cspec["frames"][0]), int(cspec["frames"][1])
+        if not isinstance(cspec, dict):
+            continue
+        _fr = cspec.get("frames")
+        if not isinstance(_fr, (list, tuple)) or len(_fr) < 2:
+            warnings.append(f"contacts_spec[{ci}] missing valid 'frames' pair -> skipped")
+            continue
+        f0_c, f1_c = int(_fr[0]), int(_fr[1])
         for fc_i in range(f0_c, f1_c + 1):
             contacts_by_frame[fc_i].append((ci, cspec))
     contact_gaps = defaultdict(list)
@@ -953,10 +960,14 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         # V4.0 Guard F: Exact 3D Physical Contact-Proximity Measurement (eliminates hovering air-gap hands!)
         if f in contacts_by_frame:
             for ci, cspec in contacts_by_frame[f]:
-                a_pref = cspec["actor"]
-                t_pref = cspec["target_actor"]
-                a_objs = [bpy.data.objects.get(f"{a_pref}_{pt}") for pt in cspec["parts"]]
-                t_objs = [bpy.data.objects.get(f"{t_pref}_{pt}") for pt in cspec["target_parts"]]
+                a_pref = str(cspec.get("actor") or cspec.get("src_actor") or "")
+                t_pref = str(cspec.get("target_actor") or cspec.get("dst_actor") or "")
+                _a_parts = cspec.get("parts") or ([cspec["part"]] if cspec.get("part") else [])
+                _t_parts = cspec.get("target_parts") or ([cspec["target_part"]] if cspec.get("target_part") else [])
+                if not a_pref or not t_pref or not _a_parts or not _t_parts:
+                    continue
+                a_objs = [bpy.data.objects.get(f"{a_pref}_{pt}") for pt in _a_parts]
+                t_objs = [bpy.data.objects.get(f"{t_pref}_{pt}") for pt in _t_parts]
                 a_objs = [o for o in a_objs if o is not None and o.name in local_geo]
                 t_objs = [o for o in t_objs if o is not None and o.name in local_geo]
                 min_dist_m = 999.0
@@ -1074,6 +1085,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 vis_parts = [po for po in plist if not po.hide_render]
                 if not vis_parts:
                     prev_prop_center.pop(gname, None)
+                    prev_prop_held.pop(gname, None)
                     continue
                 plist_names = {po.name for po in plist}
                 # Use bbox center average across visible parts of the prop group
@@ -1084,17 +1096,14 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 gc /= float(len(vis_parts))
                 prev_gc = prev_prop_center.get(gname)
                 prev_prop_center[gname] = gc.copy()
-                if prev_gc is None or f in cut_frames:
-                    is_moving = False
-                else:
-                    spd_m = (gc - prev_gc).length
-                    if spd_m > 0.35:
-                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
-                        continue
-                    is_moving = spd_m > 0.002
+                prev_held = None if (prev_gc is None or f in cut_frames) else prev_prop_held.get(gname)
+                spd_m = 0.0 if (prev_gc is None or f in cut_frames) else (gc - prev_gc).length
+                is_moving = (spd_m > 0.002)
 
                 # Measure exact min surface-to-surface gap across all parts in prop group vs visible hands
                 min_gap_m = 999.0
+                best_hand_name = None
+                best_hand_center = None
                 all_pvs = []
                 p_x0 = p_y0 = p_z0 = 1e9
                 p_x1 = p_y1 = p_z1 = -1e9
@@ -1128,22 +1137,43 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         hbvh, hvs = hb_pair
                         if hbvh is None:
                             continue
+                        hc_now = Vector((0.5 * (h_ab[0] + h_ab[1]), 0.5 * (h_ab[2] + h_ab[3]), 0.5 * (h_ab[4] + h_ab[5])))
                         if pbvh.overlap(hbvh):
                             min_gap_m = 0.0
+                            best_hand_name = ho.name
+                            best_hand_center = hc_now
                             break
                         for hv in hvs:
                             _, _, _, d = pbvh.find_nearest(hv)
                             if d is not None and d < min_gap_m:
                                 min_gap_m = d
+                                best_hand_name = ho.name
+                                best_hand_center = hc_now
                         if min_gap_m > _HAND_GAP_LIM:
                             for pv in pvs[::p_step]:
                                 _, _, _, d = hbvh.find_nearest(pv)
                                 if d is not None and d < min_gap_m:
                                     min_gap_m = d
+                                    best_hand_name = ho.name
+                                    best_hand_center = hc_now
                         if min_gap_m <= _HAND_GAP_LIM:
                             break
                     if min_gap_m <= _HAND_GAP_LIM:
                         break
+                held_now = (min_gap_m <= 0.012 and best_hand_name is not None and best_hand_center is not None)
+                prev_prop_held[gname] = (best_hand_name, best_hand_center.copy()) if held_now else None
+                if spd_m > 0.35:
+                    # V12.13: Exempt fast aerial/combat swing ONLY when prop stays continuously locked to the
+                    # EXACT SAME hand across f-1 -> f (<=12mm gap both frames) & relative offset jump <= 45cm;
+                    # still hard-flags any unheld teleport, table->hand if/else snap, or hand-swap pop!
+                    same_hand_swing = False
+                    if held_now and prev_held is not None and prev_held[0] == best_hand_name and spd_m <= 1.25:
+                        rel_jump = ((gc - best_hand_center) - (prev_gc - prev_held[1])).length
+                        if rel_jump <= 0.45:
+                            same_hand_swing = True
+                    if not same_hand_swing:
+                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
+                        continue
                 if min_gap_m <= _HAND_GAP_LIM:
                     continue
                 if is_moving:
@@ -1562,10 +1592,15 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             is_pass = bool(best_cm <= max_lim)
         else:
             is_pass = bool(mean_cm <= max_lim and p95_cm <= max_lim and worst_cm <= max_lim + 0.8)
+        cname = str(
+            cspec.get("name")
+            or f"{cspec.get('actor', 'actor')}->{cspec.get('target_actor', 'target')}_{ci}"
+        )
+        cframes = cspec.get("frames") or [1, 1]
         rec = {
-            "name": cspec["name"],
+            "name": cname,
             "mode": mode,
-            "frames": cspec["frames"],
+            "frames": cframes,
             "max_gap_cm": max_lim,
             "best_cm": best_cm,
             "best_frame": best_f,
@@ -1578,7 +1613,7 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
         contact_results.append(rec)
         if not rec["pass"]:
             errors.append(
-                f"[物理接触-悬空未贴合] '{cspec['name']}' F{cspec['frames'][0]}-F{cspec['frames'][1]} "
+                f"[物理接触-悬空未贴合] '{cname}' F{cframes[0]}-F{cframes[1]} "
                 f"实测间距 best={best_cm}cm(F{best_f}), mean={mean_cm}cm, p95={p95_cm}cm, worst={worst_cm}cm(F{worst_f}) > 阈值 {max_lim}cm！"
             )
 
