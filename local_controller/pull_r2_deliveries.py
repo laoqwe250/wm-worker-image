@@ -137,7 +137,7 @@ def main():
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="Path to cluster_config.json")
     ap.add_argument("--remote", default="", help="Optional explicit rclone remote root (default: cluster_config rclone_dest)")
     ap.add_argument("--out-dir", default=str(CLUSTER_ROOT / "batch_deliveries" / "r2_synced"), help="Local destination folder")
-    ap.add_argument("--mode", choices=["full", "comparisons", "quarantine"], default="full", help="What to pull from R2")
+    ap.add_argument("--mode", choices=["full", "comparisons", "quarantine", "qa_meta"], default="full", help="What to pull from R2 (qa_meta = tiny JPG sheets + critic JSONs for 3,000+ clip HTML dashboard!)")
     ap.add_argument("--transfers", type=int, default=16, help="Parallel download streams (default 16)")
     ap.add_argument("--list", action="store_true", help="Only list finished & quarantined clips currently in R2")
     args = ap.parse_args()
@@ -160,6 +160,17 @@ def main():
 
     if args.mode == "quarantine":
         run_rclone(["copy", f"{r2_root}/quarantine", str(out_dir / "quarantine")] + common)
+    elif args.mode == "qa_meta":
+        run_rclone(["copy", f"{r2_root}/qa_meta", str(out_dir / "qa_meta")] + common)
+        run_rclone(["copy", f"{r2_root}/quarantine", str(out_dir / "quarantine"), "--include", "*.jpg", "--include", "*.json"] + common)
+        for csv_n in ("manifest_v1.csv", "movie_titles_v1.csv"):
+            subprocess.run(
+                [rclone_bin()] + (["--config", str(RCLONE_CONF)] if RCLONE_CONF.is_file() else [])
+                + ["copyto", f"{r2_root}/{csv_n}", str(out_dir / csv_n)],
+                check=False, env=direct_env(),
+            )
+        print(f"R2_QA_META_PULL_OK -> {out_dir / 'qa_meta'}")
+        return
     elif args.mode == "comparisons":
         run_rclone(
             [

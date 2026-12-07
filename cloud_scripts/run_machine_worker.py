@@ -58,6 +58,88 @@ def acquire_gpu_prepass_slot(tag: str):
         time.sleep(2.0)
 
 
+class _CrossProcessSlotLock:
+    """V12.16 Linux cross-process flock slot pool so independent 1-shot `run_machine_worker.py`
+    invocations (launched by `queue_dispatcher.py` dynamic work-stealing!) share pod-wide CPU
+    solve slots and LLM concurrency caps cleanly without thrashing. No-op on Windows."""
+
+    def __init__(self, name: str, slots: int, tag: str = ""):
+        self.name = name
+        self.slots = max(1, int(slots))
+        self.tag = tag or name
+        self._fh = None
+
+    def __enter__(self):
+        if os.name == "nt":
+            return self
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        lock_dir = Path(os.environ.get("WM_LOCK_DIR", "/tmp"))
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        t0 = time.time()
+        while True:
+            for i in range(self.slots):
+                fh = open(lock_dir / f"{self.name}_{i}.lock", "w")
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fh.close()
+                    continue
+                self._fh = fh
+                waited = time.time() - t0
+                if waited >= 2.0:
+                    print(f"[{self.tag}] Acquired cross-process {self.name} slot {i}/{self.slots} after {waited:.1f}s", flush=True)
+                return self
+            time.sleep(1.0)
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fh, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+        return False
+
+
+_RATE_LIMIT_PATTERNS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota exceeded",
+    "quota_exceeded",
+    "usage limit",
+    "hit your limit",
+    "rolling quota",
+    "capacity exhausted",
+)
+
+
+def is_rate_limit_error(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(tok in low for tok in _RATE_LIMIT_PATTERNS)
+
+
+def extract_critic_score(verdict: dict | None) -> float | None:
+    if not isinstance(verdict, dict):
+        return None
+    for k in ("overall_score", "score", "total_score", "final_score"):
+        v = verdict.get(k)
+        if isinstance(v, (int, float)):
+            return round(float(v), 2)
+    return None
+
+
 def run_v125_prepass(shot_id: str, skill_dir: Path, local_src: Path, work_dir: Path, cuts: list,
                      license_mode: str, env: dict, log_path: Path) -> dict:
     """Run scripts/v125_prepass.py once per clip (mocap -> camera v12 -> scene bundle -> body params).
@@ -185,6 +267,39 @@ def stream_upload_trio(delivery_dir: Path, shot_id: str, rclone_dest: str, repai
             check=True,
             env=direct_network_env(),
         )
+
+
+def export_and_upload_qa_meta(
+    scratch_dir: Path,
+    qa_meta_dir: Path,
+    shot_id: str,
+    rclone_dest: str,
+    summary_payload: dict,
+) -> str:
+    """V12.16 Export lightweight QA thumbnails (~250KB JPG sheets) + critic/audit JSON outside
+    strict 3-file V1.1 `data/{id}/v1/` so 3,000+ clip HTML QA dashboards load without pulling 130GB ZIPs!"""
+    qa_meta_dir.mkdir(parents=True, exist_ok=True)
+    qa_src = scratch_dir / "post_export_qa_verify"
+    if qa_src.is_dir():
+        for jp in sorted(qa_src.glob("*.jpg")):
+            shutil.copy2(jp, qa_meta_dir / jp.name)
+    for vp in sorted(scratch_dir.glob("critic_verdict_r*.json")):
+        shutil.copy2(vp, qa_meta_dir / vp.name)
+    aud_src = scratch_dir / "audit_report.json"
+    if aud_src.is_file():
+        shutil.copy2(aud_src, qa_meta_dir / "audit_report.json")
+    (qa_meta_dir / "meta_summary.json").write_text(
+        json.dumps(summary_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    if rclone_dest:
+        remote_m = f"{rclone_dest.rstrip('/')}/qa_meta/{shot_id}"
+        subprocess.run(
+            ["rclone", "copy", str(qa_meta_dir), remote_m, "--transfers", "4"],
+            check=False,
+            env=direct_network_env(),
+        )
+        return remote_m
+    return str(qa_meta_dir)
 
 
 def _resolve_blender_bin(worker_env: dict) -> str:
@@ -1430,8 +1545,13 @@ def process_one_shot(
             log_file = shot_ws / f"{engine}_attempt_{attempt}.json"
             _t_wait = time.time()
             _sem_ctx = llm_semaphore if llm_semaphore is not None else nullcontext()
+            _xp_llm = (
+                _CrossProcessSlotLock("wm_llm_slot", int(os.environ.get("WM_POD_LLM_SLOTS", "0")), shot_id)
+                if int(os.environ.get("WM_POD_LLM_SLOTS", "0") or "0") > 0
+                else nullcontext()
+            )
             timed_out_exc = None
-            with _sem_ctx:
+            with _sem_ctx, _xp_llm:
                 timings_sec["llm_wait_s"] = round(timings_sec["llm_wait_s"] + (time.time() - _t_wait), 2)
                 attempt_start_ts = time.time()
                 print(
@@ -1491,7 +1611,9 @@ def process_one_shot(
             if auto_pack and scaffold_path.is_file() and (_patch_fresh or _blend_fresh):
                 _t_sw = time.time()
                 _ssem_ctx = solve_semaphore if solve_semaphore is not None else nullcontext()
-                with _ssem_ctx:
+                _xp_slv_n = int(os.environ.get("WM_POD_SOLVE_SLOTS", os.environ.get("WM_SOLVE_CONCURRENCY", "2")) or "2")
+                _xp_slv = _CrossProcessSlotLock("wm_outer_solve", _xp_slv_n, shot_id)
+                with _ssem_ctx, _xp_slv:
                     timings_sec["solve_wait_s"] = round(timings_sec["solve_wait_s"] + (time.time() - _t_sw), 2)
                     _solve_tmo = min(540, max(120, _rem_sec(540, reserve_s=90))) if batch_deadline_ts > 0 else 540
                     if batch_deadline_ts > 0 and _rem_sec(180, reserve_s=75) < 90:
@@ -1724,19 +1846,59 @@ def process_one_shot(
                 )
                 print(f"[{shot_id}] CIRCUIT BREAKER TRIPPED after {max_rework_rounds} rework rounds -> QUARANTINED to {q_dest} (batch continues uninterrupted!)", flush=True)
                 timings_sec["total_s"] = round(time.time() - t0, 2)
+                _q_verd = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {}
+                _fps_v = float(vspec.get("fps") or 24.0) / max(1.0, float(vspec.get("fps_base") or 1.0))
+                _dur_v = round(float(vspec.get("frames") or 0) / max(1.0, _fps_v), 2)
                 return {
                     "shot_id": shot_id,
                     "status": "QUARANTINED_NEEDS_HUMAN",
                     "engine": engine,
                     "critic_engine": eff_critic_eng,
+                    "tier": tier_prof.get("tier", tier_code),
+                    "video_duration_sec": _dur_v,
+                    "video_frames": int(vspec.get("frames") or 0),
+                    "critic_score": extract_critic_score(_q_verd),
+                    "critic_verdict": _q_verd,
                     "attempts": attempt,
                     "rework_rounds_used": rework_used,
                     "quarantine_path": q_dest,
                     "elapsed_sec": timings_sec["total_s"],
                     "timings_sec": timings_sec,
+                    "rate_limited": is_rate_limit_error(last_err),
                     "error": last_err,
                 }
             verified["critic_verdict"] = json.loads(verdict_out.read_text(encoding="utf-8")) if verdict_out.is_file() else {"verdict": "PASS"}
+            verified["critic_score"] = extract_critic_score(verified["critic_verdict"])
+            _fps_v = float(vspec.get("fps") or 24.0) / max(1.0, float(vspec.get("fps_base") or 1.0))
+            verified["video_duration_sec"] = round(float(vspec.get("frames") or 0) / max(1.0, _fps_v), 2)
+            verified["video_frames"] = int(vspec.get("frames") or 0)
+
+            timings_sec["total_s"] = round(time.time() - t0, 2)
+            verified["qa_meta_path"] = export_and_upload_qa_meta(
+                scratch_dir,
+                batch_out_root / "qa_meta" / shot_id,
+                shot_id,
+                rclone_dest,
+                {
+                    "shot_id": shot_id,
+                    "movie_title": task.get("movie_title", shot_id.rsplit("-", 1)[0]),
+                    "status": "SUCCESS",
+                    "tier": verified.get("tier", tier_code),
+                    "engine": engine,
+                    "model": model_override,
+                    "critic_score": verified["critic_score"],
+                    "critic_verdict": verified["critic_verdict"],
+                    "video_duration_sec": verified["video_duration_sec"],
+                    "video_frames": verified["video_frames"],
+                    "width": int(vspec.get("width") or 0),
+                    "height": int(vspec.get("height") or 0),
+                    "rework_rounds_used": rework_used,
+                    "timings_sec": timings_sec,
+                    "zip_name": verified.get("zip_name", f"{shot_id}.zip"),
+                    "zip_bytes": verified.get("zip_bytes", 0),
+                    "zip_sha256": verified.get("zip_sha256", ""),
+                },
+            )
 
             if rclone_dest:
                 _t_up = time.time()
@@ -1760,6 +1922,7 @@ def process_one_shot(
             timings_sec["total_s"] = round(time.time() - t0, 2)
             verified["elapsed_sec"] = timings_sec["total_s"]
             verified["timings_sec"] = timings_sec
+            verified["rate_limited"] = False
             print(
                 f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}, reworks={rework_used}, "
                 f"auto_pack={_auto_packed}, prerun={verified['scaffold_prerun_ok']}) in {verified['elapsed_sec']}s "
@@ -1798,6 +1961,7 @@ def process_one_shot(
                 "quarantine_path": q_dest,
                 "elapsed_sec": timings_sec["total_s"],
                 "timings_sec": timings_sec,
+                "rate_limited": is_rate_limit_error(last_err),
                 "error": last_err,
             }
 

@@ -430,7 +430,7 @@ def main():
     ap.add_argument("--max-batch-minutes", type=float, default=0.0, help="Hard batch deadline in minutes passed to run_machine_worker.py (0 = unlimited)")
     ap.add_argument("--license-mode", default="noncommercial", choices=["noncommercial", "commercial"], help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--auto-down", action="store_true", help="Automatically backup slots & Terminate ALL RunPod GPU pods to $0.00/hr the instant batch finishes uploading to R2!")
-    ap.add_argument("--pull-r2-mode", default="none", choices=["none", "comparisons", "full", "quarantine"], help="After batch (and --auto-down), automatically pull finished deliveries from Cloudflare R2 via 16-stream rclone & verify SHA-256!")
+    ap.add_argument("--pull-r2-mode", default="none", choices=["none", "qa_meta", "comparisons", "full", "quarantine"], help="After batch (and --auto-down), automatically pull finished deliveries (or tiny qa_meta JPGs) from Cloudflare R2 via 16-stream rclone!")
     args = ap.parse_args()
 
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
