@@ -548,7 +548,6 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
             continue
         prop_groups[rt.name].append(mo)
     prev_prop_center = {}
-    prev_prop_held = {}
     floating_prop_frames = defaultdict(list)
     static_floating_prop_frames = defaultdict(list)
     prop_teleport_frames = defaultdict(list)
@@ -1085,7 +1084,6 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 vis_parts = [po for po in plist if not po.hide_render]
                 if not vis_parts:
                     prev_prop_center.pop(gname, None)
-                    prev_prop_held.pop(gname, None)
                     continue
                 plist_names = {po.name for po in plist}
                 # Use bbox center average across visible parts of the prop group
@@ -1096,14 +1094,17 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                 gc /= float(len(vis_parts))
                 prev_gc = prev_prop_center.get(gname)
                 prev_prop_center[gname] = gc.copy()
-                prev_held = None if (prev_gc is None or f in cut_frames) else prev_prop_held.get(gname)
-                spd_m = 0.0 if (prev_gc is None or f in cut_frames) else (gc - prev_gc).length
-                is_moving = (spd_m > 0.002)
+                if prev_gc is None or f in cut_frames:
+                    is_moving = False
+                else:
+                    spd_m = (gc - prev_gc).length
+                    if spd_m > 0.35:
+                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
+                        continue
+                    is_moving = spd_m > 0.002
 
                 # Measure exact min surface-to-surface gap across all parts in prop group vs visible hands
                 min_gap_m = 999.0
-                best_hand_name = None
-                best_hand_center = None
                 all_pvs = []
                 p_x0 = p_y0 = p_z0 = 1e9
                 p_x1 = p_y1 = p_z1 = -1e9
@@ -1137,43 +1138,22 @@ def run_audit(step=1, contacts_spec=None, allow_legacy_rig=False, freeze_limit=0
                         hbvh, hvs = hb_pair
                         if hbvh is None:
                             continue
-                        hc_now = Vector((0.5 * (h_ab[0] + h_ab[1]), 0.5 * (h_ab[2] + h_ab[3]), 0.5 * (h_ab[4] + h_ab[5])))
                         if pbvh.overlap(hbvh):
                             min_gap_m = 0.0
-                            best_hand_name = ho.name
-                            best_hand_center = hc_now
                             break
                         for hv in hvs:
                             _, _, _, d = pbvh.find_nearest(hv)
                             if d is not None and d < min_gap_m:
                                 min_gap_m = d
-                                best_hand_name = ho.name
-                                best_hand_center = hc_now
                         if min_gap_m > _HAND_GAP_LIM:
                             for pv in pvs[::p_step]:
                                 _, _, _, d = hbvh.find_nearest(pv)
                                 if d is not None and d < min_gap_m:
                                     min_gap_m = d
-                                    best_hand_name = ho.name
-                                    best_hand_center = hc_now
                         if min_gap_m <= _HAND_GAP_LIM:
                             break
                     if min_gap_m <= _HAND_GAP_LIM:
                         break
-                held_now = (min_gap_m <= 0.012 and best_hand_name is not None and best_hand_center is not None)
-                prev_prop_held[gname] = (best_hand_name, best_hand_center.copy()) if held_now else None
-                if spd_m > 0.35:
-                    # V12.13: Exempt fast aerial/combat swing ONLY when prop stays continuously locked to the
-                    # EXACT SAME hand across f-1 -> f (<=12mm gap both frames) & relative offset jump <= 45cm;
-                    # still hard-flags any unheld teleport, table->hand if/else snap, or hand-swap pop!
-                    same_hand_swing = False
-                    if held_now and prev_held is not None and prev_held[0] == best_hand_name and spd_m <= 1.25:
-                        rel_jump = ((gc - best_hand_center) - (prev_gc - prev_held[1])).length
-                        if rel_jump <= 0.45:
-                            same_hand_swing = True
-                    if not same_hand_swing:
-                        prop_teleport_frames[gname].append((f, round(spd_m * 100.0, 1)))
-                        continue
                 if min_gap_m <= _HAND_GAP_LIM:
                     continue
                 if is_moving:

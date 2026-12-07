@@ -1,21 +1,20 @@
-# Blender 白模云端速查卡（V12.12｜真动捕只读底座 + 极速补丁层）
+# Blender 白模云端速查卡（V12.14｜零降质真动捕底座 + 外层解耦求解）
 
-> **铁律（又快又像原片）**：`scaffold_build.py` 是 **SHA-256 锁定的只读真动捕底座**（已自动跑完 GVHMR 钉地步态 + SMPL-24 / RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 零翻转相机 + MoGe-2 彩色场景 + 求解前防重叠推开）。**严禁修改 `scaffold_build.py` 或新建 100 KB `build_scene.py`！** 你**只编辑 `_scratch/director_patch.py`**（硬上限 `G1/G2 ≤ 14 KB`，`G3/G4 ≤ 20 KB`）。
+> **铁律（又快又像原片，零自动改动作）**：`scaffold_build.py` 是 **SHA-256 锁定的只读真动捕底座**（已自动驱动 GVHMR 钉地步态 + SMPL-24 / RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 零翻转相机 + MoGe-2 彩色场景）。**严禁修改 `scaffold_build.py` 或新建 `build_scene.py`！** 只编辑 `_scratch/director_patch.py`（硬上限 `G1/G2 ≤ 16 KB`，`G3/G4 ≤ 32 KB`）。
 
-## 1. 极速 4 步出片（勿在 Agent 内跑 1080p 渲染封包！）
+## 1. 极速 3 步出片（求解与 1080p 渲染全部由外层 0-Token 自动跑！）
 1. **看预跑图（1 次并行 `read_file`）**：
-   - 同时读 `ref_grid_12f.png`（暗景加看 CLAHE）+ `_scratch/scaffold_preview/preview_1.jpg` + `_scratch/director_patch.py`（内含全片 `track_id` 帧段清单）。
-2. **只编辑 `_scratch/director_patch.py`（4 个钩子，~150–350 行）**：
-   - `customize_cuts_and_actors(cuts, actor_specs, mocap_doc)`：补漏/合假切镜；改 `prefix/color_key/hair_style/garment/scale/enabled/add_cap`；**用 `sp["track_spans"] = [(f0, f1, track_id), ...]` 把跨切镜的同人动捕轨串起来**（保留真实 3D 动作，省 80% 代码！）。
+   - 同时读 `ref_grid_12f.png`（暗景加看 CLAHE）+ `_scratch/scaffold_preview/preview_1.jpg` + `_scratch/director_patch.py`（含 `track_id` 帧段清单）。
+2. **只编辑 `_scratch/director_patch.py`（4 个钩子，~200–650 行）**：
+   - `customize_cuts_and_actors(cuts, actor_specs, mocap_doc)`：补漏/合假切镜；改 `prefix/color_key/hair_style/garment/scale/enabled/add_cap`；**用 `sp["track_spans"] = [(f0, f1, track_id), ...]` 串起跨切镜同人动捕轨**。
    - `customize_scene(scene, shot_ranges, v125_dir) -> bool`：返回 `True` 用 `ps.build_preset_set(...)` / `previs_terrain` 替代默认底景，或返回 `False` 在 `previs_autoset` 上叠加 `pp.add_*_prop(...)`（禁裸灰盒/卡通空壳，贴合原片明暗质感）。
-   - `customize_camera_and_acting(scene, cam_obj, actors, shot_ranges, mocap_doc, helpers)`：**在真实 3D 动捕之上**微调机位景别/头顶留白（**严禁把原片画内主角丢出画外！**），叠加关键交互（捂嘴/掐脖/扶肩/背转 180°/C² 明黄道具/弯曲 VFX 丝带），返回 `contacts_spec` 列表保护近身抓握。
+   - `customize_camera_and_acting(scene, cam_obj, actors, shot_ranges, mocap_doc, helpers)`：**在真实 3D 动捕之上**微调机位景别/头顶留白（**原片画内主角必须完整入画，禁丢出画外！**），叠加关键交互（捂嘴/掐脖/扶肩/背转 180°/C² 明黄道具/弯曲 VFX 丝带），注意脚底 `z >= 0`、非接触双人保持合理 XY 站距、返回 `contacts_spec`（建议含 `name`）。
    - `post_solve_polish(scene, cam_obj, actors, cuts)`：可选微量终修。
-   - 执行重建：`blender -b --factory-startup -y --python-exit-code 1 -P _scratch/scaffold_build.py`（先快速看构图可加 `WM_SCAFFOLD_SKIP_SOLVE=1`，仅 ~5 秒！）。
-3. **640p 快检（~3s，最多 1–2 轮）**：
-   - `fast_preview.py --source <orig> --blend <bl> --out-dir <_scratch/fast_preview> --cuts "<c>" --max-frames <N> --scale 35 [--closeups] [--orbit-3d --orbit-frame F]`
-   - **禁 `pre_audit1..6` 循环**；同问题微调 2 次无效即根因重构；禁 `except: pass`。
-4. **全帧审计过关即退出（残余 ≤20 帧小错外层会自动 0-Token `auto_polish_residuals.py` 收尾！）**：
-   - 跑 `audit_blend_redlines.py --step 1 --strict --tier <T> [--contacts-json c.json] --json-out <_scratch/audit_report.json>`（如过关 `AUDIT_REDLINES_OK` 且已 `read_file` 最新 `fast_preview`，**立即退出**！外层 Python 0-Token 自动释放并发位并跑 `compose_videos` → `export_scene_json` → `build_and_check_package` → `qa_compare_motion` → 视觉裁判 `visual_critic_judge.py`）。
+3. **`~8s` 快速预览验收后直接退出！**
+   - 环境已自动预设 **`WM_SCAFFOLD_SKIP_SOLVE=1`**（**勿手动改 `0` 在 Agent 内空等 5 分钟求解！**）：
+     - 重建（`~8s`）：`blender -b --factory-startup -y --python-exit-code 1 -P _scratch/scaffold_build.py`
+     - 快检（`~3s`）：`fast_preview.py --source <orig> --blend <bl> --out-dir <_scratch/fast_preview> --cuts "<c>" --max-frames <N> --scale 35 [--closeups] [--orbit-3d --orbit-frame F]`
+   - 用 `read_file` 确认 640p 预览构图/全员入画/场景/手势/朝向全部满意后**立即退出**！外层 Python 自动释放并发位并 0-Token 执行：**完整 `finalize_and_solve_scene()`（唯一 1 次）→ 全帧 `step=1 --strict` 严格红线审计 → 1080p 渲染封包 → 独立视觉裁判**（无任何自动篡改动作脚本；若有残留报错或裁判打回，会给出精确帧号进入定向返工）。
 
 ## 2. 六大红线 + Guard（`step=1 --strict` 一票否决）
 - **① 零穿模**：全员/群演、动态 `hide_render` 载具/滑轮、道具陷地、家具、单网格自穿（**Guard H**）全 `0`。

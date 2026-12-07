@@ -175,7 +175,7 @@ def _summarize_mocap_tracks(mocap_doc: dict | None, limit: int = 16) -> str:
 
 def patch_byte_limit_for_tier(tier_code: str) -> int:
     tc = str(tier_code or "G2").upper()[:2]
-    return 20480 if tc in ("G3", "G4") else 14336
+    return 32768 if tc in ("G3", "G4") else 16384
 
 
 def generate_scaffold(
@@ -612,9 +612,12 @@ def main():
         mk = scene.timeline_markers.new(f"Shot_{{idx}}", frame=int(f_cut))
         mk.camera = cam_obj
 
+    _solved_marker = SCRATCH_DIR / ".blend_solved_patch_sha"
+    _did_solve = False
     if os.environ.get("WM_SCAFFOLD_SKIP_SOLVE") == "1":
         bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=cuts)
         bk.purge_empty_collections()
+        _solved_marker.unlink(missing_ok=True)
         print("SCAFFOLD_SKIP_SOLVE_PREVIEW_ONLY=1", flush=True)
     else:
         contacts_spec = contacts_ret if isinstance(contacts_ret, list) else _load_json(CONTACTS_JSON)
@@ -625,10 +628,15 @@ def main():
         if dp is not None and hasattr(dp, "post_solve_polish"):
             dp.post_solve_polish(scene, cam_obj, actors, cuts)
             bk.lock_shot_interpolation(list(arm_objs) + [cam_obj], cut_frames=cuts)
+        _did_solve = True
 
     BLEND_OUT.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.wm.save_as_mainfile(filepath=str(BLEND_OUT))
-    print(f"BUILD_SCENE_OK -> {{BLEND_OUT}}", flush=True)
+    if _did_solve:
+        import hashlib as _hl
+        _psha = _hl.sha256(PATCH_PATH.read_bytes()).hexdigest() if PATCH_PATH.is_file() else "none"
+        _solved_marker.write_text(_psha, encoding="utf-8")
+    print(f"BUILD_SCENE_OK -> {{BLEND_OUT}} (solved={{int(_did_solve)}})", flush=True)
 
 
 if __name__ == "__main__":

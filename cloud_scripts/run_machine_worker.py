@@ -431,7 +431,10 @@ def run_zero_token_residual_polish(
     blender_bin = _resolve_blender_bin(worker_env)
     for _p_idx in (1, 2):
         bak = blend_path.with_suffix(".blend.pre_polish_bak")
+        aud_bak = audit_json.with_suffix(".json.pre_polish_bak")
         shutil.copy2(blend_path, bak)
+        if audit_json.is_file():
+            shutil.copy2(audit_json, aud_bak)
         cmd = [
             blender_bin, "--background", "--factory-startup", "-y", "--python-exit-code", "1",
             str(blend_path), "--python", str(pol_script), "--",
@@ -447,35 +450,92 @@ def run_zero_token_residual_polish(
             if proc.returncode != 0 or "AUTO_POLISH_APPLIED" not in (proc.stdout or ""):
                 shutil.copy2(bak, blend_path)
                 bak.unlink(missing_ok=True)
+                aud_bak.unlink(missing_ok=True)
                 break
             ok, _adt, summ = run_deterministic_audit(
                 shot_id, skill_dir, blend_path, audit_json, audit_tier, contacts_json, worker_env
             )
             if ok:
                 dt = round(time.time() - t0, 2)
-                print(f"[{shot_id}] V12.13 0-Token auto_polish_residuals CLEARED {err0} -> 0 err (pass {_p_idx}) in {dt}s!", flush=True)
+                print(f"[{shot_id}] 0-Token auto_polish_residuals CLEARED {err0} -> 0 err (pass {_p_idx}) in {dt}s!", flush=True)
                 bak.unlink(missing_ok=True)
+                aud_bak.unlink(missing_ok=True)
                 return True, dt, ""
             try:
                 err1 = int(json.loads(audit_json.read_text(encoding="utf-8")).get("error_count", 999))
             except Exception:
                 err1 = 999
             if err1 < cur_err:
-                print(f"[{shot_id}] V12.13 0-Token auto_polish pass {_p_idx} reduced errors {cur_err} -> {err1} (kept)", flush=True)
+                print(f"[{shot_id}] 0-Token auto_polish pass {_p_idx} reduced errors {cur_err} -> {err1} (kept)", flush=True)
                 cur_err = err1
                 last_summ = summ
                 bak.unlink(missing_ok=True)
+                aud_bak.unlink(missing_ok=True)
                 continue
+            # Roll back BOTH .blend AND audit_report.json so report never shows reverted worse counts!
             shutil.copy2(bak, blend_path)
+            if aud_bak.is_file():
+                shutil.copy2(aud_bak, audit_json)
             bak.unlink(missing_ok=True)
+            aud_bak.unlink(missing_ok=True)
             break
         except Exception as _pe:
             print(f"[{shot_id}] WARN: auto_polish_residuals pass {_p_idx} error (rolled back): {_pe}", flush=True)
             if bak.is_file():
                 shutil.copy2(bak, blend_path)
                 bak.unlink(missing_ok=True)
+            if aud_bak.is_file():
+                shutil.copy2(aud_bak, audit_json)
+                aud_bak.unlink(missing_ok=True)
             break
     return False, round(time.time() - t0, 2), last_summ
+
+
+def run_deterministic_outer_solve(
+    shot_id: str,
+    scaffold_path: Path,
+    scratch_dir: Path,
+    blend_path: Path,
+    worker_env: dict,
+    timeout_s: int = 540,
+) -> tuple[bool, float, str]:
+    """V12.14 0-Token decoupled full `finalize_and_solve_scene()` outside the LLM agent loop!
+    Executes exact read-only `scaffold_build.py` ONCE with WM_SCAFFOLD_SKIP_SOLVE=0 after the agent
+    locks framing/acting using fast ~8s SKIP_SOLVE previews (saves 5-10 min of CPU stall inside LLM!)."""
+    patch_path = scratch_dir / "director_patch.py"
+    marker = scratch_dir / ".blend_solved_patch_sha"
+    cur_psha = sha256_file(patch_path) if patch_path.is_file() else "none"
+    if (
+        marker.is_file()
+        and blend_path.is_file()
+        and blend_path.stat().st_size > 100_000
+        and marker.read_text(encoding="utf-8", errors="ignore").strip() == cur_psha
+    ):
+        return True, 0.0, ""
+    t0 = time.time()
+    solve_env = worker_env.copy()
+    solve_env["WM_SCAFFOLD_SKIP_SOLVE"] = "0"
+    blender_bin = _resolve_blender_bin(solve_env)
+    print(f"[{shot_id}] V12.14 0-Token decoupled outer solve starting (timeout={timeout_s}s, LLM slot freed)...", flush=True)
+    try:
+        proc = subprocess.run(
+            [blender_bin, "--background", "--factory-startup", "-y", "--python-exit-code", "1",
+             "--python", str(scaffold_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, timeout=max(90, int(timeout_s)), env=solve_env,
+        )
+        dt = round(time.time() - t0, 2)
+        if proc.returncode == 0 and blend_path.is_file() and blend_path.stat().st_size > 100_000:
+            print(f"[{shot_id}] V12.14 0-Token decoupled outer solve OK in {dt}s ({blend_path.stat().st_size // 1024} KB)", flush=True)
+            return True, dt, ""
+        err_msg = ((proc.stderr or "")[-1000:] + "\n" + (proc.stdout or "")[-600:]).strip()
+        print(f"[{shot_id}] V12.14 0-Token decoupled outer solve FAILED rc={proc.returncode} in {dt}s", flush=True)
+        return False, dt, err_msg
+    except subprocess.TimeoutExpired:
+        dt = round(time.time() - t0, 2)
+        msg = f"0-Token outer finalize_and_solve_scene timed out after {timeout_s}s"
+        print(f"[{shot_id}] {msg}", flush=True)
+        return False, dt, msg
 
 
 def verify_and_restore_scaffold_readonly(
@@ -513,10 +573,10 @@ def enforce_patch_mode_integrity(
     """Enforces V12.12 Read-Only Mocap Base + compact director_patch.py size cap."""
     untouched = verify_and_restore_scaffold_readonly(shot_id, scaffold_path, orig_copy, expected_sha)
     patch_path = scratch_dir / "director_patch.py"
-    max_b = 20480 if str(tier_code).upper()[:2] in ("G3", "G4") else 14336
+    max_b = 32768 if str(tier_code).upper()[:2] in ("G3", "G4") else 16384
     if patch_path.is_file() and patch_path.stat().st_size > max_b:
         return False, (
-            f"director_patch.py 体积 {patch_path.stat().st_size} B 超过 V12.12 硬上限 {max_b} B ({max_b // 1024} KB)！"
+            f"director_patch.py 体积 {patch_path.stat().st_size} B 超过 V12.14 硬上限 {max_b} B ({max_b // 1024} KB)！"
             "请精简代码：保留 scaffold_build.py 真动捕 track_spans，用 previs_sets/previs_props 与紧凑关键帧表。"
         )
     rogue_big = [
@@ -639,7 +699,7 @@ def build_agent_prompt(
     qa_sheets = int(strat.get("qa_max_sheets", 3))
     audit_tier = strat.get("audit_tier", tier_code)
     finish_phrase = (
-        "全帧 `AUDIT_REDLINES_OK`（`error_count==0`）后**直接保存 `.blend` 并结束退出**（外层 Python 0-Token 自动接管 1080p 渲染、导出、封包、QA 与旗舰盲审！）"
+        "640p `fast_preview` 构图/全员入画/手势/朝向目视确认无误后**直接保存 `director_patch.py` + 快速 `.blend` 并退出**（外层 Python 0-Token 自动接管唯一 1 次完整求解、全帧严格审计、1080p 渲染封包与独立视觉裁判！）"
         if auto_pack
         else f"全帧 `AUDIT_REDLINES_OK` 后仅跑唯一 1 次 1080p 全渲染 + `--verified-audit-json` 封包 + `qa_compare_motion.py --max-sheets {qa_sheets}`！"
     )
@@ -692,7 +752,7 @@ def build_agent_prompt(
         prerun_line = (
             f"- 【V12.12 0-Token 全身真动捕首版工程已出图！（耗时 `{prerun_info.get('elapsed_sec')}s`，可直接看图写精简补丁）】:\n"
             f"  - **只读真动捕底座（SHA-256 锁定，严禁编辑！）**: `{prerun_info.get('scaffold_path')}`\n"
-            f"  - **唯一可编辑补丁文件**: `{prerun_info.get('director_patch_path')}`（硬上限 `G1/G2 ≤ 14 KB`，`G3/G4 ≤ 20 KB`）\n"
+            f"  - **唯一可编辑补丁文件**: `{prerun_info.get('director_patch_path')}`（硬上限 `G1/G2 ≤ 16 KB`，`G3/G4 ≤ 32 KB`）\n"
             f"  - 首版 `.blend`: `{prerun_info.get('blend_path')}` (`{int(prerun_info.get('blend_bytes') or 0) // 1024} KB`)\n"
             f"  - 首版 640p 对比拼图（开局必先 `read_file`！）: `{sheets_str}`\n"
         )
@@ -701,7 +761,7 @@ def build_agent_prompt(
             f"- 【V12.12 0-Token 真动捕首版 `.blend` 已就绪】: `{prerun_info.get('blend_path')}` (`{int(prerun_info.get('blend_bytes') or 0) // 1024} KB`)，只编辑 `{prerun_info.get('director_patch_path')}`\n"
         )
     step5_line = (
-        f"5. **【V12.10 0-Token 解耦自动出片 — 禁止在 Agent 内重复跑 1080p 渲染/封包！】**：只要完成 `fast_preview` 640p 目视核验且第 4 步 `audit_blend_redlines.py --step 1 --strict --json-out {scratch_dir / 'audit_report.json'}` 输出 **`AUDIT_REDLINES_OK`（`error_count==0` 且 `.blend` 与 `audit_report.json` SHA-256 一致）**，**立即退出结束本轮！** 外层 Python 将 0-Token 自动释放账号并发位并执行 `compose_videos.py` → `export_scene_json.py` → `build_and_check_package.py` → `qa_compare_motion.py` → 独立旗舰视觉裁判 `visual_critic_judge.py`！\n"
+        f"5. **【V12.14 0-Token 解耦求解 + 自动出片 — 禁止在 Agent 内跑重型求解或 1080p 渲染！】**：环境已自动设 `WM_SCAFFOLD_SKIP_SOLVE=1`（`scaffold_build.py` 仅 `~8s`）。只要保存好 `director_patch.py`（≤{'32 KB' if tier_code in ('G3','G4') else '16 KB'}）、跑 `scaffold_build.py`（~8s）与 `fast_preview.py`（~3s）并用 `read_file` 目视确认 640p 构图/全员入画/场景/手势/朝向准确、脚底 `z>=0`，**即可立即退出结束本轮！** 外层 Python 将 0-Token 自动释放并发位并唯一执行 1 次完整 `finalize_and_solve_scene()` → 严格全帧 `step=1 --strict` 审计 → `compose_videos.py` → `export_scene_json.py` → `build_and_check_package.py` → `qa_compare_motion.py` → 独立视觉裁判 `visual_critic_judge.py`！\n"
         if auto_pack
         else f"5. **仅执行 1 次** 1080p 全渲染 + 导出 + 封包 + 质检：`compose_videos.py --comparison-mode vstack_2h` → `export_scene_json.py --source-width {spec['width']} --source-height {spec['height']}` → `build_and_check_package.py --comparison-mode vstack_2h --verified-audit-json {scratch_dir / 'audit_report.json'}{repair_flag}` 输出 `PACK_AND_CHECK_OK` → `qa_compare_motion.py --comparison {delivery_dir / 'comparison.mp4'} --out-dir {scratch_dir / 'post_export_qa'} --cuts \"{cuts_csv}\" --max-sheets {qa_sheets} --skip-pose-align` 输出 `QA_COMPARE_OK`，并用 `read_file` 亲眼核验全部拼图！\n"
     )
@@ -726,10 +786,10 @@ def build_agent_prompt(
         f"- 最终三件套目录 `<delivery_dir>`: `{delivery_dir}`\n\n"
         f"{tier_playbook}\n\n"
         f"V12.0 硬性红线与交付命令（全组别统一底线）：\n"
-        f"0. **【V12.12 硬架构铁律：只读真动捕底座 + 极简 `director_patch.py`（程序强制校验！）】**：\n"
-        f"   - `{scratch_dir / 'scaffold_build.py'}` **已 SHA-256 只读锁定**（已自动驱动 GVHMR 钉地步态 + SMPL-24/RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 相机 + MoGe-2 彩色场景 + 求解前 XY 防重叠推开），**严禁修改它，也严禁绕开它新建 `build_scene.py` 大脚本（程序会拦截并重置！）**。\n"
-        f"   - **你只需编辑 `{scratch_dir / 'director_patch.py'}`**（硬上限 **`{'20 KB (~450 行)' if tier_code in ('G3','G4') else '14 KB (~320 行)'}`**，超字节 `scaffold_build.py` 直接拒绝运行！），填好 4 个钩子（用 `sp['track_spans']` 串起跨切镜同人动捕轨、用 `previs_sets`/`previs_props`/`previs_terrain`/`previs_vfx` 升级场景与道具、在真实动捕之上微调机位与关键交互接触并**确保原片画内全员完整入画绝不丢人出画**），运行 `blender -b --factory-startup -y --python-exit-code 1 -P {scratch_dir / 'scaffold_build.py'}` 生成 `.blend`（快速看构图先加 `WM_SCAFFOLD_SKIP_SOLVE=1` 仅 ~5s！）。\n"
-        f"   - 严禁 `pre_audit1..6` 循环！全帧审计后若仅剩少量机械微穿模/抽搐/静帧，**外层 Python 会 0-Token 自动调用 `auto_polish_residuals.py` 收尾**，无需在 Agent 内死磕微调。\n"
+        f"0. **【V12.14 零降质极速架构：只读真动捕底座 + `director_patch.py` + 外层 0-Token 解耦求解！】**：\n"
+        f"   - `{scratch_dir / 'scaffold_build.py'}` **已 SHA-256 只读锁定**（驱动 GVHMR 钉地步态 + SMPL-24/RTMW3D-X 全身 3D 脊柱/头/双臂 IK + VGGT 相机 + MoGe-2 彩色场景），**严禁修改它或绕开它新建 `build_scene.py` 大脚本**。\n"
+        f"   - **只编辑 `{scratch_dir / 'director_patch.py'}`**（硬上限 **`{'32 KB (~750 行)' if tier_code in ('G3','G4') else '16 KB (~380 行)'}`**），把精力 100% 放在导演级画面还原（场景细节/道具/全员入画绝不丢人/精准手势交互/朝向眼神/`contacts.json`）。\n"
+        f"   - **【极速解耦求解 — 禁止在 Agent 内空等 5 分钟重求解！】**：你的环境已自动预设 **`WM_SCAFFOLD_SKIP_SOLVE=1`**，运行 `blender -b --factory-startup -y --python-exit-code 1 -P {scratch_dir / 'scaffold_build.py'}` 仅需 **`~8 秒`**！请用 `8s` 重建 + `fast_preview.py`（`3s`）目视调准构图、站位、入画、动作与 `contacts.json`（**务必保证角色脚底 `z>=0`、双人躯干不严重重叠、勿覆写 `WM_SCAFFOLD_SKIP_SOLVE=0`**），**确认 640p 预览满意后直接退出本轮！** 外层 Python 将 0-Token 自动释放并发位并唯一执行 1 次完整 `finalize_and_solve_scene()` → 严格全帧 `step=1 --strict` 审计 → 1080p 渲染封包 → 独立视觉裁判！（无任何自动篡改动作的脚本！）\n"
         f"1. **默认 V12 曲面哑光球手人偶与高对比色卡**：`create_blockman(..., silhouette='volumetric_v12', with_hands=True, hand_style='ball', use_arm_ik=True)`（26 骨骼流畅腰胸收腰 + 肌肉饱满胶囊四肢 + 贴合曲面纯白胸贴 + 球手），胸贴眼片纯白、身前道具明黄（`PROP_FRONT_YELLOW`）、全员五色；**多人场景中持明黄杯/碗/道具的主角避开 `ROLE_YELLOW`（优先蓝/红/绿/紫，确保手与黄道具高对比分离！）**、**彩色精细 3D 背景（严禁黑白灰盒！）**、0 空集合。\n"
         f"2. **V12.8 黄金动捕 + 零空气缝抓握 + 掌窝承托 + 真挽臂 + 反晃动**：直接复用上方 V12.5 预处理产出的 `mocap_raw.json`（仅当预处理动捕失败时才手动跑 `mocap_extract.py --device cuda --mocap-backend auto --depth-backend auto --reid auto`，商用任务改传 `--mocap-backend rtmw3d`）。\n"
         f"   - **Guard K1+K2 硬红线（严禁 >6.0mm 空气缝与静止悬空！）**：运动手持物距最近球手表面必须 **`≤ 6.0 mm`**；**静止/慢速手持物**也必须要么在手中（`≤ 6.0 mm`）、要么底面落于桌/地面（`≤ 2.5 cm`），严禁半空悬浮！\n"
@@ -739,7 +799,7 @@ def build_agent_prompt(
         f"   - **Guard J3 反手风琴晃动 + 群演密度**：严禁把带噪 2D 框高直接映射为角色根骨 `Y` 深度（同镜 ≥3 次往复折返直接硬拦！）；原片有宴会/散场人群穿行时必布 **`≥ 8–10` 名错峰路人**沿正确前后纵深（`-Y/+Y`）掠肩走过，调用 `finalize_and_solve_scene()` 时建议传 `active_prefixes=[主角列表]` 避免对纯背景群演空耗求解时间；固定/缓推镜零反向（`camera_sign_flips == 0`），切镜首尾内帧零抽搐（Guard J1），头部单帧零瞬转 ≤18°/f（Guard J2）；\n"
         f"   - **真实斜躺/卧姿**：若原片人物斜躺于床榻，须**沿床面长度方向横向/斜向平躺**并由支撑肘撑于抱枕上（`orbit-3d` 四视角必检），严禁垂直床沿像跳水板趴着或直立人偶侧歪 50°！\n"
         f"3. 先 `fast_preview.py --source {staging_dir / 'target' / 'original.mp4'} --blend {staging_dir / 'model_3d' / f'{shot_id}.blend'} --out-dir {scratch_dir / 'fast_preview'} --cuts \"{cuts_csv}\" --max-frames {prev_frames} --scale 40{prev_cu_flag}` 极速核验并清零问题。\n"
-        f"4. 全帧零盲区硬门禁：`audit_alignment_2d.py --step 1 --strict` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...] --json-out {scratch_dir / 'audit_report.json'}`（已涵盖动态 `hide_render` 父级载具/滑轮穿模、道具陷地与 11 项必需肢体完整性校验）输出 `AUDIT_REDLINES_OK`。\n"
+        f"4. **外层严格硬门禁（Agent 内默认跳过重求解）**：退出后外层 Python 会 0-Token 跑唯一 1 次完整 `finalize_and_solve_scene()` + `audit_blend_redlines.py --step 1 --strict --tier {audit_tier} [--contacts-json ...]`（全红线 `0` 放宽，**无任何自动改动作脚本**）；仅当 `--no-auto-pack` 手动模式时才在 Agent 内跑全帧审计。\n"
         f"{step5_line}"
         f"6. **严禁死循环刷补丁（硬熔断纪律）**：同一穿模/对齐/动作问题最多局部微调 `2` 次；第 2 次仍未消除必须立刻停手微调，改用根因重构（如拉开站距 3–4cm、切换 `previs_sets` 场景或简化接触姿态），单轮内严禁反复全量 1080p 重渲！"
     )
@@ -884,6 +944,7 @@ def process_one_shot(
     scaffold_prerun: bool = True,
     llm_semaphore: threading.Semaphore | None = None,
     batch_deadline_ts: float = 0.0,
+    enable_auto_polish: bool = False,
 ) -> dict:
     shot_id = task["shot_id"]
     repair = bool(task.get("repair", False))
@@ -916,6 +977,7 @@ def process_one_shot(
         "scaffold_prerun_s": 0.0,
         "llm_wait_s": 0.0,
         "llm_total_s": 0.0,
+        "auto_solve_s": 0.0,
         "auto_audit_s": 0.0,
         "auto_polish_s": 0.0,
         "auto_render_pack_s": 0.0,
@@ -1172,7 +1234,7 @@ def process_one_shot(
                     )
             if repair_feedback:
                 _rew_tail = (
-                    "通过 `audit_blend_redlines.py --step 1 --strict --json-out audit_report.json`（`0` 错误）与 `fast_preview.py` 目视确认后即可直接保存退出（外层 Python 0-Token 自动重渲封包）"
+                    "修改 `director_patch.py` 后跑 `~8s` `scaffold_build.py`（保持 `WM_SCAFFOLD_SKIP_SOLVE=1`）与 `fast_preview.py` 目视确认后立即退出（外层 Python 0-Token 自动跑唯一 1 次完整求解 + 全帧严格审计 + 1080p 重渲封包）"
                     if auto_pack
                     else "先用 `audit_blend_redlines.py --frame-range` 与 `fast_preview.py` 验证通过后，再跑唯一 1 次 1080p 渲染与封包"
                 )
@@ -1195,6 +1257,11 @@ def process_one_shot(
                     f"timeout={tier_timeout_sec}s, engine={engine}, auto_pack={auto_pack})...",
                     flush=True,
                 )
+                agent_env = worker_env.copy()
+                if auto_pack and scaffold_path.is_file():
+                    # V12.14: Agent iterates in ~8s SKIP_SOLVE preview mode; outer Python runs full
+                    # finalize_and_solve_scene() EXACTLY ONCE with 0 LLM tokens after agent exits!
+                    agent_env["WM_SCAFFOLD_SKIP_SOLVE"] = "1"
                 try:
                     proc = subprocess.run(
                         cmd,
@@ -1204,7 +1271,7 @@ def process_one_shot(
                         encoding="utf-8",
                         errors="replace",
                         timeout=tier_timeout_sec,
-                        env=worker_env,
+                        env=agent_env,
                     )
                     log_file.write_text(proc.stdout + "\n--- STDERR ---\n" + proc.stderr, encoding="utf-8")
                     if proc.returncode != 0:
@@ -1236,7 +1303,30 @@ def process_one_shot(
                         continue
                     raise RuntimeError(_int_msg)
 
-            # All post-agent audit / 0-token residual polish / 1080p render / export / pack / QA run 0-Token!
+            # V12.14: 0-Token decoupled outer solve (LLM slot already freed!). Runs full
+            # finalize_and_solve_scene() EXACTLY ONCE whenever director_patch.py hasn't been solved yet!
+            _patch_fresh = patch_path.is_file() and patch_path.stat().st_mtime >= attempt_start_ts - 0.5
+            _blend_fresh = _blend_main.is_file() and _blend_main.stat().st_size > 100_000 and _blend_main.stat().st_mtime >= attempt_start_ts - 0.5
+            if auto_pack and scaffold_path.is_file() and (_patch_fresh or _blend_fresh):
+                _solve_tmo = min(540, max(120, _rem_sec(540, reserve_s=90))) if batch_deadline_ts > 0 else 540
+                if batch_deadline_ts > 0 and _rem_sec(180, reserve_s=75) < 90:
+                    return _deadline_stop(f"before_outer_solve_attempt_{attempt}")
+                _slv_ok, _slv_dt, _slv_err = run_deterministic_outer_solve(
+                    shot_id, scaffold_path, scratch_dir, _blend_main, worker_env, timeout_s=_solve_tmo,
+                )
+                timings_sec["auto_solve_s"] = round(timings_sec["auto_solve_s"] + _slv_dt, 2)
+                if not _slv_ok:
+                    if timed_out_exc is None and rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
+                        rework_used += 1
+                        repair_feedback = f"外层完整求解 `scaffold_build.py` 执行失败，请修复 `director_patch.py`：\n{_slv_err[:1500]}"
+                        print(f"[{shot_id}] Outer solve failed -> rework {rework_used}/{max_rework_rounds}", flush=True)
+                        continue
+                    if batch_deadline_ts > 0 and _rem_sec(120, reserve_s=60) < 90:
+                        return _deadline_stop(f"outer_solve_attempt_{attempt}")
+                    raise RuntimeError(f"Decoupled outer solve failed: {_slv_err[:400]}")
+
+            # All post-agent audit / 1080p render / export / pack / QA run 0-Token!
+            # (V12.14: auto_polish_residuals is OFF by default — zero automatic motion tampering!)
             _audit_json = scratch_dir / "audit_report.json"
             _contacts_cand = scratch_dir / "contacts.json"
             _sw = int(vspec.get("width") or 1920)
@@ -1252,7 +1342,7 @@ def process_one_shot(
                     )
             else:
                 _ok_aud, _why_aud, _ = is_audit_fresh_zero_err(_blend_main, _audit_json, attempt_start_ts)
-                # Rescue fresh .blend even on timeout if agent saved it during this attempt!
+                # Rescue fresh .blend even on timeout if agent saved/updated it during this attempt!
                 if not _ok_aud and auto_pack and _blend_main.is_file() and _blend_main.stat().st_size > 100_000 and _blend_main.stat().st_mtime >= attempt_start_ts - 0.5:
                     print(f"[{shot_id}] Running 0-Token deterministic full audit ({_why_aud})...", flush=True)
                     _aud_pass, _aud_dt, _aud_err = run_deterministic_audit(
@@ -1263,19 +1353,20 @@ def process_one_shot(
                     if _aud_pass:
                         _ok_aud = True
                     else:
-                        # V12.12: Try 0-Token deterministic residual polisher BEFORE burning a whole LLM rework round!
-                        _pol_ok, _pol_dt, _pol_err = run_zero_token_residual_polish(
-                            shot_id, skill_dir, _blend_main, _audit_json, audit_tier,
-                            _contacts_cand if _contacts_cand.is_file() else None, worker_env,
-                        )
-                        timings_sec["auto_polish_s"] = round(timings_sec["auto_polish_s"] + _pol_dt, 2)
+                        _pol_ok, _pol_err = False, ""
+                        if enable_auto_polish:
+                            _pol_ok, _pol_dt, _pol_err = run_zero_token_residual_polish(
+                                shot_id, skill_dir, _blend_main, _audit_json, audit_tier,
+                                _contacts_cand if _contacts_cand.is_file() else None, worker_env,
+                            )
+                            timings_sec["auto_polish_s"] = round(timings_sec["auto_polish_s"] + _pol_dt, 2)
                         if _pol_ok:
                             _ok_aud = True
                         elif timed_out_exc is None:
                             _final_err = _pol_err or _aud_err
-                            repair_feedback = f"全帧 step=1 --strict 红线审计未通过（0-Token 自动收尾后仍残余），请从根因清零：\n{_final_err[:1600]}"
+                            repair_feedback = f"外层完整求解后的全帧 step=1 --strict 红线审计未通过，请针对以下具体帧在 `director_patch.py` 从根因清零：\n{_final_err[:1600]}"
                             last_err = f"Post-agent deterministic audit failed: {_final_err[:400]}"
-                            if rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(120, reserve_s=90) >= 90):
+                            if rework_used < max_rework_rounds and (batch_deadline_ts <= 0 or _rem_sec(180, reserve_s=90) >= 120):
                                 rework_used += 1
                                 print(f"[{shot_id}] Deterministic audit rejected -> targeted rework {rework_used}/{max_rework_rounds}!", flush=True)
                                 continue
@@ -1467,7 +1558,8 @@ def process_one_shot(
                 f"[{shot_id}] PASS (Builder={engine}, Critic={eff_critic_eng}, reworks={rework_used}, "
                 f"auto_pack={_auto_packed}, prerun={verified['scaffold_prerun_ok']}) in {verified['elapsed_sec']}s "
                 f"[pre={timings_sec['prepass_s']}s scaf={timings_sec['scaffold_prerun_s']}s llm={timings_sec['llm_total_s']}s "
-                f"rp={timings_sec['auto_render_pack_s']}s qa={timings_sec['verify_qa_s']}s crit={timings_sec['critic_s']}s] "
+                f"slv={timings_sec['auto_solve_s']}s aud={timings_sec['auto_audit_s']}s rp={timings_sec['auto_render_pack_s']}s "
+                f"qa={timings_sec['verify_qa_s']}s crit={timings_sec['critic_s']}s] "
                 f"({verified['zip_bytes']} bytes)",
                 flush=True,
             )
@@ -1528,7 +1620,8 @@ def main():
     ap.add_argument("--critic-model", default="", help="Optional critic model override")
     ap.add_argument("--license-mode", choices=["noncommercial", "commercial"], default=os.environ.get("WM_LICENSE_MODE", "noncommercial"), help="noncommercial: GVHMR+VGGT-1B; commercial: RTMW3D-X+blender-json")
     ap.add_argument("--no-auto-pack", action="store_true", help="Disable V12.10 decoupled 0-token post-audit render/export/pack (legacy agent-run mode)")
-    ap.add_argument("--no-scaffold-prerun", action="store_true", help="Disable V12.10 0-token initial scaffold build + 640p fast_preview before attempt #1")
+    ap.add_argument("--no-scaffold-prerun", action="store_true", help="Disable 0-token initial scaffold build + 640p fast_preview before attempt #1")
+    ap.add_argument("--enable-auto-polish", action="store_true", help="Opt-in experimental 0-token post-audit residual polisher (OFF by default in V12.14 for zero automatic motion tampering)")
     ap.add_argument("--llm-concurrency", type=int, default=int(os.environ.get("WM_LLM_CONCURRENCY", "0")), help="Max simultaneous active LLM sessions (0 = match --concurrency; e.g. --concurrency 8 --llm-concurrency 5 overlaps render/prepass with LLM!)")
     ap.add_argument("--report-out", default="/data/batch_output/worker_report.json", help="Summary report JSON path")
     args = ap.parse_args()
@@ -1599,6 +1692,7 @@ def main():
                 scaffold_prerun_enabled,
                 llm_sem,
                 batch_deadline_ts,
+                bool(args.enable_auto_polish),
             )
             fut_map[fut] = task["shot_id"]
 
