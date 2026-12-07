@@ -1,7 +1,10 @@
 """
-manage_runpod_pods.py (V11 Elastic Multi-GPU Fleet Controller: 1..150 Pods)
+manage_runpod_pods.py (V12.17 Elastic Multi-GPU Fleet & Standby Slot Rotation Controller: 1..150 Pods)
 Zero-Browser One-Command RunPod Cloud GPU Lifecycle Controller:
   - `--status`: Queries RunPod API for credit balance, spendLimit, current $/hr, and active pods.
+  - `--list-slots`: Local read-only ($0) inventory of all machine_XX / slot_XX entries (`LIVE`,
+                    `STANDBY_READY`, `NEEDS_AUTH`), auth source, and secret-safe 8-char proxy hashes
+                    for verifying 1:1 unique Static ISP proxy isolation before batch rotation.
   - `--quota-check`: Audits current RunPod spendLimit & balance, lists ALL >=24GB GPU stock across
                      Secure + Community Cloud, computes max concurrent pods, and writes a ready-to-send
                      RunPod Support GPU Quota Increase ticket (`runpod_quota_ticket.txt`)!
@@ -10,17 +13,193 @@ Zero-Browser One-Command RunPod Cloud GPU Lifecycle Controller:
               `L40S`, `RTX 6000 Ada`, `RTX PRO 4000 Blackwell`) so single-SKU shortages never block
               a 3-hour burst! Auto-assigns `slot_01..slot_NN`, updates `cluster_config.json`, and runs
               `deploy_two_machines.py` in parallel (auto-skips bootstrap when `prebaked_image: true`).
+  - `--up-machine machine_XX`: Launch + deploy 1 dedicated RunPod pod (`wm-{slot}`) with orphan
+                               auto-terminate on Direct TCP SSH or deploy failure.
+  - `--down-machine machine_XX`: Backup OAuth slot + terminate ONLY 1 RunPod pod (siblings untouched).
+  - `--swap-machine old:new`: Atomic single-pod failover — backs up & terminates `old` FIRST, then
+                              launches & deploys fresh standby slot `new` (peak active pods unchanged!).
   - `--down`: Parallel encrypted OAuth slot backup + parallel pod termination to `$0.000/hr`!
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+_CFG_FILE_LOCK = threading.Lock()
+
+
+def _atomic_save_cfg(cfg_path: Path, cfg: dict) -> None:
+    """Atomically write cluster_config.json via temp file + os.replace to avoid torn reads/writes."""
+    tmp = cfg_path.with_name(f"{cfg_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, cfg_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _raw_proxy_value(m: dict) -> str:
+    return (m.get("static_isp_proxy") or m.get("static_isp_socks5") or "").strip()
+
+
+def proxy_key_sha256(m: dict) -> str:
+    """Return full SHA-256 hex digest of a slot's proxy string (empty if none); never exposes credentials."""
+    raw = _raw_proxy_value(m)
+    if not raw:
+        return ""
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def proxy_hash8(m: dict) -> str:
+    h = proxy_key_sha256(m)
+    return h[:8] if h else ""
+
+
+def active_agy_proxy_hashes(cfg: dict, exclude_names: set[str] | None = None) -> set[str]:
+    """Return full SHA-256 proxy digests currently used by live agy OAuth machines."""
+    excl = exclude_names or set()
+    def_eng = (cfg.get("default_engine") or "agy").strip().lower()
+    out: set[str] = set()
+    for m in cfg.get("machines") or []:
+        name = str(m.get("name") or "")
+        if name in excl:
+            continue
+        if not (m.get("ssh_host") or "").strip():
+            continue
+        eng = (m.get("engine") or def_eng or "agy").strip().lower()
+        has_api = bool((m.get("gemini_api_key") or "").strip())
+        if eng == "agy" and not has_api:
+            ph = proxy_key_sha256(m)
+            if ph:
+                out.add(ph)
+    return out
+
+
+def inspect_slot_entry(m: dict, cfg: dict, project_root: Path) -> dict:
+    """Inspect a single machine_XX / slot_XX entry without ever returning secrets or proxy URLs."""
+    from deploy_two_machines import _tar_auth_score
+
+    name = str(m.get("name") or "")
+    slot = str(m.get("slot") or "")
+    eng = (m.get("engine") or cfg.get("default_engine") or "agy").strip().lower()
+    if eng == "claude":
+        has_api = bool((m.get("anthropic_api_key") or "").strip())
+    elif eng == "codex":
+        has_api = bool((m.get("openai_api_key") or "").strip())
+    else:
+        has_api = bool((m.get("gemini_api_key") or "").strip())
+
+    tar_path = Path(project_root) / "persisted_slots" / f"{slot}.tar.gz" if slot else Path("")
+    kr_bytes, has_tar_creds = _tar_auth_score(tar_path, slot) if slot else (0, False)
+    if has_tar_creds:
+        auth_source = "slot_tar"
+    elif has_api:
+        auth_source = "api_key"
+    else:
+        auth_source = "none"
+
+    is_live = bool((m.get("ssh_host") or "").strip())
+    needs_proxy = (eng == "agy") and (not has_api)
+    ph_full = proxy_key_sha256(m)
+    status = "LIVE" if is_live else ("STANDBY_READY" if auth_source != "none" else "NEEDS_AUTH")
+    return {
+        "name": name,
+        "slot": slot,
+        "engine": eng,
+        "status": status,
+        "auth_source": auth_source,
+        "keyring_bytes": int(kr_bytes),
+        "has_proxy": bool(ph_full),
+        "proxy_hash8": ph_full[:8] if ph_full else "",
+        "needs_proxy": needs_proxy,
+        "pod_id": str(m.get("pod_id") or ""),
+        "pod_name": str(m.get("pod_name") or ""),
+    }
+
+
+def is_slot_standby_ready(
+    m: dict,
+    cfg: dict,
+    active_proxy_set: set[str],
+    project_root: Path,
+    allow_unproxied: bool = False,
+) -> tuple[bool, str]:
+    """Check whether machine dict `m` can safely take over as a fresh isolated 1:1 standby slot.
+    `active_proxy_set` accepts either full 64-char SHA-256 digests or 8-char proxy_hash8 strings."""
+    if (m.get("ssh_host") or "").strip():
+        return False, "already_live"
+    info = inspect_slot_entry(m, cfg, project_root)
+    if info["auth_source"] == "none":
+        return False, "missing_auth"
+    if info["needs_proxy"]:
+        ph_full = proxy_key_sha256(m)
+        ph8 = ph_full[:8] if ph_full else ""
+        if not ph_full:
+            if not allow_unproxied:
+                return False, "missing_static_isp_proxy"
+        elif ph_full in active_proxy_set or ph8 in active_proxy_set:
+            return False, f"duplicate_proxy:{ph8}"
+    return True, "ok"
+
+
+def cmd_list_slots(cfg_path: Path) -> dict:
+    """Read-only ($0) inventory of all machine_XX / slot_XX entries with zero secret leakage."""
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    project_root = cfg_path.parent
+    machines = cfg.get("machines") or []
+    active_hashes = active_agy_proxy_hashes(cfg)
+
+    slots_out = []
+    proxy_groups: dict[str, list[str]] = {}
+    for m in machines:
+        info = inspect_slot_entry(m, cfg, project_root)
+        if info["status"] == "LIVE":
+            info["rotatable"] = False
+            info["rotate_reason"] = "already_live"
+        else:
+            ok, reason = is_slot_standby_ready(m, cfg, active_hashes, project_root, allow_unproxied=False)
+            info["rotatable"] = ok
+            info["rotate_reason"] = reason
+        slots_out.append(info)
+        ph8 = info["proxy_hash8"]
+        if ph8 and info["needs_proxy"]:
+            proxy_groups.setdefault(ph8, []).append(info["name"])
+
+    dup_groups = {k: v for k, v in proxy_groups.items() if len(v) > 1}
+    summary = {
+        "total_slots": len(slots_out),
+        "live_count": sum(1 for s in slots_out if s["status"] == "LIVE"),
+        "standby_ready_count": sum(1 for s in slots_out if s["status"] == "STANDBY_READY"),
+        "standby_rotatable_count": sum(1 for s in slots_out if s["rotatable"]),
+        "needs_auth_count": sum(1 for s in slots_out if s["status"] == "NEEDS_AUTH"),
+        "duplicate_proxy_groups": dup_groups,
+        "slots": slots_out,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
 
 
 GPU_CANDIDATES_ORDERED = [
@@ -206,10 +385,11 @@ def cmd_create_volume(api_key: str, cfg_path: Path, name: str, size_gb: int, dat
         "size": int(size_gb),
         "dataCenterId": datacenter_id,
     }})["createNetworkVolume"]
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-    cfg["runpod_network_volume_id"] = vol["id"]
-    cfg["runpod_network_volume_dc"] = vol.get("dataCenterId", datacenter_id)
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _CFG_FILE_LOCK:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg["runpod_network_volume_id"] = vol["id"]
+        cfg["runpod_network_volume_dc"] = vol.get("dataCenterId", datacenter_id)
+        _atomic_save_cfg(cfg_path, cfg)
     print(json.dumps({"created_volume": vol, "est_monthly_usd": round(int(size_gb) * 0.07, 2)}, ensure_ascii=False, indent=2))
     return vol
 
@@ -252,6 +432,77 @@ def cmd_quota_check(api_key: str, cfg_path: Path, target_gpus: int = 120) -> Non
     print("Submit at: https://www.runpod.io/console/user/settings -> Support / Contact Us (usually approved in 1-4 hours).")
 
 
+def _resolve_gpu_candidates(
+    api_key: str,
+    gpu_id_override: str,
+    cloud_type: str = "SECURE",
+    max_price: float = 1.25,
+    min_vcpu: int = 16,
+    min_memory_gb: int = 32,
+) -> list[tuple[str, float, str, str]]:
+    if gpu_id_override:
+        if cloud_type == "ALL":
+            return [
+                (gpu_id_override, 0.0, "high", "SECURE"),
+                (gpu_id_override, 0.0, "medium", "COMMUNITY"),
+            ]
+        return [(gpu_id_override, 0.0, "high", "COMMUNITY" if cloud_type == "COMMUNITY" else "SECURE")]
+    try:
+        return list_in_stock_gpus(
+            api_key,
+            cloud_type=cloud_type,
+            max_price=max_price,
+            min_vcpu=max(8, min(16, int(min_vcpu))),
+            min_memory_gb=min(32, int(min_memory_gb)),
+        )
+    except RuntimeError:
+        return list_in_stock_gpus(
+            api_key, cloud_type=cloud_type, max_price=max_price, min_vcpu=8, min_memory_gb=24
+        )
+
+
+def _terminate_pod_id(api_key: str, pod_id: str) -> None:
+    if not pod_id:
+        return
+    mut = """
+    mutation($input: PodTerminateInput!) {
+      podTerminate(input: $input)
+    }
+    """
+    gql(api_key, mut, {"input": {"podId": pod_id}})
+
+
+def _parse_deploy_summary(stdout_text: str) -> list[dict]:
+    marker = "=== DEPLOYMENT SUMMARY ==="
+    idx = (stdout_text or "").rfind(marker)
+    if idx < 0:
+        return []
+    tail = stdout_text[idx + len(marker):].lstrip()
+    if not tail.startswith("["):
+        return []
+    dec = json.JSONDecoder()
+    try:
+        obj, _ = dec.raw_decode(tail)
+        return obj if isinstance(obj, list) else []
+    except Exception:
+        return []
+
+
+def _clear_machine_endpoint(cfg_path: Path, machine_name: str, expected_pod_id: str = "") -> None:
+    with _CFG_FILE_LOCK:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for m in cfg.get("machines") or []:
+            if m.get("name") == machine_name:
+                if expected_pod_id and m.get("pod_id") not in ("", expected_pod_id):
+                    break
+                m["pod_id"] = ""
+                m["pod_name"] = ""
+                m["ssh_host"] = ""
+                m["ssh_port"] = 22
+                break
+        _atomic_save_cfg(cfg_path, cfg)
+
+
 def _launch_one_pod(
     api_key: str,
     idx: int,
@@ -261,8 +512,9 @@ def _launch_one_pod(
     min_vcpu: int = 16,
     min_memory_gb: int = 32,
     network_volume_id: str = "",
+    pod_name_override: str = "",
 ) -> tuple[int, dict | None, str]:
-    m_name = f"wm-worker-{idx + 1:03d}"
+    m_name = pod_name_override.strip() or f"wm-worker-{idx + 1:03d}"
     # Rotate candidate preference slightly on high-stock SKUs to balance across datacenters/GPUs
     high_cnt = sum(1 for c in candidates if c[2] == "high")
     if high_cnt >= 2:
@@ -329,22 +581,14 @@ def cmd_up(
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     tpl_id = cfg.get("runpod_template_id", "7mfwt2hpqn")
     eff_netvol = (network_volume_id or cfg.get("runpod_network_volume_id") or "").strip()
-    if gpu_id_override:
-        if cloud_type == "ALL":
-            candidates = [
-                (gpu_id_override, 0.0, "high", "SECURE"),
-                (gpu_id_override, 0.0, "medium", "COMMUNITY"),
-            ]
-        else:
-            candidates = [(gpu_id_override, 0.0, "high", "COMMUNITY" if cloud_type == "COMMUNITY" else "SECURE")]
-    else:
-        try:
-            candidates = list_in_stock_gpus(
-                api_key, cloud_type=cloud_type, max_price=max_price,
-                min_vcpu=max(8, min(16, int(min_vcpu))), min_memory_gb=min(32, int(min_memory_gb)),
-            )
-        except RuntimeError:
-            candidates = list_in_stock_gpus(api_key, cloud_type=cloud_type, max_price=max_price, min_vcpu=8, min_memory_gb=24)
+    candidates = _resolve_gpu_candidates(
+        api_key,
+        gpu_id_override=gpu_id_override,
+        cloud_type=cloud_type,
+        max_price=max_price,
+        min_vcpu=min_vcpu,
+        min_memory_gb=min_memory_gb,
+    )
 
     mut = """
     mutation($input: PodFindAndDeployOnDemandInput!) {
@@ -432,7 +676,8 @@ def cmd_up(
             cfg["machines"][idx]["ssh_port"] = port
             live_count += 1
 
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _CFG_FILE_LOCK:
+        _atomic_save_cfg(cfg_path, cfg)
     print(f"Updated {cfg_path} with {live_count} live SSH endpoint(s).")
 
     unproxied_agy = [
@@ -460,6 +705,295 @@ def cmd_up(
         subprocess.run(cmd, check=True)
 
 
+def cmd_down_machine(
+    api_key: str,
+    cfg_path: Path,
+    machine_name: str,
+    skip_backup: bool = False,
+) -> bool:
+    """Backup OAuth slot & terminate ONLY one machine's RunPod pod (never touches sibling pods!)."""
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    target = next((m for m in (cfg.get("machines") or []) if m.get("name") == machine_name), None)
+    if target is None:
+        raise ValueError(f"Machine '{machine_name}' not found in {cfg_path}")
+
+    pod_id = str(target.get("pod_id") or "").strip()
+    ssh_host = str(target.get("ssh_host") or "").strip()
+    slot = str(target.get("slot") or "")
+
+    if not skip_backup and ssh_host:
+        print(f"[{machine_name}] Backing up encrypted slot '{slot}' before termination...", flush=True)
+        deployer = cfg_path.parent / "local_controller" / "deploy_two_machines.py"
+        if deployer.is_file():
+            subprocess.run(
+                [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name, "--backup-slots"],
+                check=False,
+            )
+
+    if pod_id:
+        print(f"[{machine_name}] Terminating single pod {pod_id} (slot={slot})...", flush=True)
+        try:
+            _terminate_pod_id(api_key, pod_id)
+        except Exception as exc:
+            # Verify whether the pod is already gone (e.g. preempted/terminated earlier) before clearing state
+            try:
+                me = get_myself(api_key)
+                still_exists = any(p.get("id") == pod_id for p in (me.get("pods") or []))
+            except Exception:
+                still_exists = True
+            if still_exists:
+                raise RuntimeError(f"Failed to terminate pod {pod_id} for '{machine_name}': {exc}") from exc
+            print(f"[{machine_name}] Pod {pod_id} already absent on RunPod; clearing stale endpoint.", flush=True)
+    else:
+        print(f"[{machine_name}] No pod_id recorded; clearing local endpoint fields.", flush=True)
+
+    _clear_machine_endpoint(cfg_path, machine_name, expected_pod_id=pod_id)
+    print(f"[{machine_name}] Single-pod shutdown complete (siblings untouched).", flush=True)
+    return True
+
+
+def cmd_up_machine(
+    api_key: str,
+    cfg_path: Path,
+    machine_name: str,
+    gpu_id_override: str = "",
+    cloud_type: str = "SECURE",
+    max_price: float = 1.25,
+    min_vcpu: int = 16,
+    min_memory_gb: int = 32,
+    network_volume_id: str = "",
+    skip_deploy: bool = False,
+    wait_sec: int = 240,
+    require_auth: bool = False,
+    enforce_unique_proxy: bool = True,
+) -> dict:
+    """Launch + deploy 1 dedicated RunPod pod (`wm-{slot}`) for `machine_name`.
+    Automatically terminates any orphan pod if Direct TCP SSH or deploy fails."""
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    machines = cfg.get("machines") or []
+    m_idx = next((i for i, m in enumerate(machines) if m.get("name") == machine_name), -1)
+    if m_idx < 0:
+        raise ValueError(f"Machine '{machine_name}' not found in {cfg_path}")
+    target = machines[m_idx]
+    if (target.get("ssh_host") or "").strip():
+        raise RuntimeError(f"Machine '{machine_name}' already has a live ssh_host configured.")
+
+    slot = str(target.get("slot") or (f"slot_{m_idx + 1:02d}" if (m_idx + 1) < 100 else f"slot_{m_idx + 1:03d}"))
+    info = inspect_slot_entry(target, cfg, cfg_path.parent)
+    if require_auth and info["auth_source"] == "none":
+        raise RuntimeError(f"Machine '{machine_name}' ({slot}) has no authenticated slot tar or API key.")
+    if enforce_unique_proxy and info["needs_proxy"]:
+        ph_full = proxy_key_sha256(target)
+        if ph_full and ph_full in active_agy_proxy_hashes(cfg, exclude_names={machine_name}):
+            raise RuntimeError(
+                f"Anti-ban guard rejected '{machine_name}' ({slot}): proxy hash {ph_full[:8]} "
+                "is already active on another live agy OAuth pod!"
+            )
+
+    tpl_id = cfg.get("runpod_template_id", "7mfwt2hpqn")
+    eff_netvol = (network_volume_id or cfg.get("runpod_network_volume_id") or "").strip()
+    candidates = _resolve_gpu_candidates(
+        api_key,
+        gpu_id_override=gpu_id_override,
+        cloud_type=cloud_type,
+        max_price=max_price,
+        min_vcpu=min_vcpu,
+        min_memory_gb=min_memory_gb,
+    )
+    mut = """
+    mutation($input: PodFindAndDeployOnDemandInput!) {
+      podFindAndDeployOnDemand(input: $input) {
+        id
+        name
+        costPerHr
+      }
+    }
+    """
+    pod_label = f"wm-{slot}"
+    print(
+        f"[{machine_name}] Launching single pod '{pod_label}' "
+        f"(cloud_type={cloud_type}, max_price=${max_price}/hr, min_vcpu>={min_vcpu}, netvol={eff_netvol or 'none'})...",
+        flush=True,
+    )
+    _, res, err = _launch_one_pod(
+        api_key,
+        m_idx,
+        tpl_id,
+        candidates,
+        mut,
+        min_vcpu=min_vcpu,
+        min_memory_gb=min_memory_gb,
+        network_volume_id=eff_netvol,
+        pod_name_override=pod_label,
+    )
+    if res is None:
+        raise RuntimeError(f"Failed to launch pod for '{machine_name}' ({slot}): {err}")
+
+    pod_id = str(res["id"])
+    pod_name = str(res.get("name") or pod_label)
+    cost_hr = float(res.get("costPerHr") or 0.0)
+
+    # Wait for Direct TCP SSH (22/tcp); auto-terminate orphan on timeout!
+    t0 = time.time()
+    ssh_ep: tuple[str, int] | None = None
+    while time.time() - t0 < max(10, int(wait_sec)):
+        me = get_myself(api_key)
+        for p in me.get("pods") or []:
+            if p.get("id") == pod_id:
+                pod_name = str(p.get("name") or pod_name)
+                ssh_ep = extract_direct_ssh(p)
+                break
+        if ssh_ep is not None:
+            break
+        time.sleep(5.0)
+
+    if ssh_ep is None:
+        print(f"[{machine_name}] Direct TCP SSH timeout ({wait_sec}s) -> terminating orphan pod {pod_id}!", flush=True)
+        try:
+            _terminate_pod_id(api_key, pod_id)
+        except Exception as texc:
+            print(f"[{machine_name}] WARN: Orphan terminate error for {pod_id}: {texc}", flush=True)
+        raise RuntimeError(f"Pod {pod_id} for '{machine_name}' did not expose Direct TCP SSH within {wait_sec}s (terminated).")
+
+    ip, port = ssh_ep
+    with _CFG_FILE_LOCK:
+        fresh = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for m in fresh.get("machines") or []:
+            if m.get("name") == machine_name:
+                m["slot"] = m.get("slot") or slot
+                m["pod_id"] = pod_id
+                m["pod_name"] = pod_name
+                m["ssh_host"] = ip
+                m["ssh_port"] = int(port)
+                break
+        _atomic_save_cfg(cfg_path, fresh)
+
+    if info["needs_proxy"] and not info["has_proxy"]:
+        print(
+            f"[ANTI-BAN WARN] Live agy OAuth slot '{machine_name}' ({slot}) has NO static_isp_proxy configured!",
+            flush=True,
+        )
+
+    deploy_entry: dict | None = None
+    if not skip_deploy:
+        time.sleep(6.0)
+        deployer = cfg_path.parent / "local_controller" / "deploy_two_machines.py"
+        cmd = [sys.executable, str(deployer), "--config", str(cfg_path), "--only", machine_name]
+        if cfg.get("prebaked_image"):
+            cmd.append("--skip-bootstrap")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.stdout:
+            print(proc.stdout, end="" if proc.stdout.endswith("\n") else "\n", flush=True)
+        if proc.stderr:
+            print(proc.stderr, end="" if proc.stderr.endswith("\n") else "\n", file=sys.stderr, flush=True)
+        summary_rows = _parse_deploy_summary(proc.stdout or "")
+        deploy_entry = next((r for r in summary_rows if r.get("name") == machine_name), None)
+        fail_reason = ""
+        if proc.returncode != 0:
+            fail_reason = f"deploy rc={proc.returncode}"
+        elif deploy_entry is None:
+            fail_reason = "deploy summary missing machine entry"
+        elif deploy_entry.get("status") in ("ERROR", "SKIPPED"):
+            fail_reason = f"deploy status={deploy_entry.get('status')}: {deploy_entry.get('error') or deploy_entry.get('reason') or ''}"
+        elif require_auth and not bool(deploy_entry.get("auth_ready")):
+            fail_reason = f"deploy status={deploy_entry.get('status')} (auth_ready=false)"
+
+        if fail_reason:
+            print(
+                f"[{machine_name}] Deploy failed ({fail_reason}) -> terminating orphan pod {pod_id} & clearing endpoint!",
+                flush=True,
+            )
+            try:
+                _terminate_pod_id(api_key, pod_id)
+            except Exception as texc:
+                print(f"[{machine_name}] WARN: Orphan terminate error for {pod_id}: {texc}", flush=True)
+            _clear_machine_endpoint(cfg_path, machine_name, expected_pod_id=pod_id)
+            raise RuntimeError(f"Single-pod deploy failed for '{machine_name}' ({slot}): {fail_reason}")
+
+    out = {
+        "name": machine_name,
+        "slot": slot,
+        "pod_id": pod_id,
+        "pod_name": pod_name,
+        "ssh_host": ip,
+        "ssh_port": int(port),
+        "cost_per_hr": cost_hr,
+        "proxy_hash8": info["proxy_hash8"],
+        "auth_ready": bool((deploy_entry or {}).get("auth_ready", False)),
+    }
+    print(json.dumps({"up_machine": out}, ensure_ascii=False, indent=2), flush=True)
+    return out
+
+
+def cmd_swap_machine(
+    api_key: str,
+    cfg_path: Path,
+    old_name: str,
+    new_name: str,
+    gpu_id_override: str = "",
+    cloud_type: str = "SECURE",
+    max_price: float = 1.25,
+    min_vcpu: int = 16,
+    min_memory_gb: int = 32,
+    network_volume_id: str = "",
+    skip_backup: bool = False,
+    skip_deploy: bool = False,
+    wait_sec: int = 240,
+    require_auth: bool = True,
+    allow_unproxied: bool = False,
+) -> dict:
+    """Atomic single-pod failover: pre-validates standby `new_name`, backs up & terminates `old_name`
+    FIRST (so peak active pod count NEVER increases!), then launches & deploys `new_name`."""
+    if old_name == new_name:
+        raise ValueError(f"Cannot swap a machine with itself ('{old_name}').")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    machines = cfg.get("machines") or []
+    old_m = next((m for m in machines if m.get("name") == old_name), None)
+    new_m = next((m for m in machines if m.get("name") == new_name), None)
+    if old_m is None:
+        raise ValueError(f"Old machine '{old_name}' not found in {cfg_path}")
+    if new_m is None:
+        raise ValueError(f"Standby machine '{new_name}' not found in {cfg_path}")
+
+    # Include ALL currently active proxies (including old_m's own proxy!) so two accounts never reuse 1 IP.
+    active_hashes = active_agy_proxy_hashes(cfg)
+    old_ph = proxy_key_sha256(old_m)
+    if old_ph:
+        active_hashes.add(old_ph)
+    ok, reason = is_slot_standby_ready(new_m, cfg, active_hashes, cfg_path.parent, allow_unproxied=allow_unproxied)
+    if not ok:
+        if not (not require_auth and reason == "missing_auth"):
+            raise RuntimeError(f"Standby machine '{new_name}' rejected before swap: {reason}")
+
+    print(
+        f"[swap] Starting 1:1 isolated failover: {old_name} ({old_m.get('slot','')}) -> "
+        f"{new_name} ({new_m.get('slot','')}) [terminate-first]",
+        flush=True,
+    )
+    cmd_down_machine(api_key, cfg_path, old_name, skip_backup=skip_backup)
+    launched = cmd_up_machine(
+        api_key,
+        cfg_path,
+        new_name,
+        gpu_id_override=gpu_id_override,
+        cloud_type=cloud_type,
+        max_price=max_price,
+        min_vcpu=min_vcpu,
+        min_memory_gb=min_memory_gb,
+        network_volume_id=network_volume_id,
+        skip_deploy=skip_deploy,
+        wait_sec=wait_sec,
+        require_auth=require_auth,
+        enforce_unique_proxy=True,
+    )
+    res = {
+        "swapped_out": {"name": old_name, "slot": str(old_m.get("slot") or "")},
+        "swapped_in": launched,
+    }
+    print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+    return res
+
+
 def cmd_down(api_key: str, cfg_path: Path, skip_backup: bool) -> None:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not skip_backup and any(m.get("ssh_host") for m in cfg.get("machines", [])):
@@ -469,38 +1003,42 @@ def cmd_down(api_key: str, cfg_path: Path, skip_backup: bool) -> None:
 
     me = get_myself(api_key)
     pods = me.get("pods") or []
-    mut = """
-    mutation($input: PodTerminateInput!) {
-      podTerminate(input: $input)
-    }
-    """
 
     def _term(p):
         print(f"Terminating pod {p['name']} ({p['id']})...", flush=True)
-        gql(api_key, mut, {"input": {"podId": p["id"]}})
+        _terminate_pod_id(api_key, p["id"])
 
     if pods:
         with ThreadPoolExecutor(max_workers=min(len(pods), 16)) as pool:
             list(pool.map(_term, pods))
 
-    for m in cfg.get("machines", []):
-        m["pod_id"] = ""
-        m["pod_name"] = ""
-        m["ssh_host"] = ""
-        m["ssh_port"] = 22
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _CFG_FILE_LOCK:
+        fresh = json.loads(cfg_path.read_text(encoding="utf-8"))
+        for m in fresh.get("machines", []):
+            m["pod_id"] = ""
+            m["pod_name"] = ""
+            m["ssh_host"] = ""
+            m["ssh_port"] = 22
+        _atomic_save_cfg(cfg_path, fresh)
 
     time.sleep(3.0)
     cmd_status(api_key)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Manage RunPod 1..150 Multi-GPU elastic cluster via API")
+    ap = argparse.ArgumentParser(description="Manage RunPod 1..150 Multi-GPU elastic cluster & 1:1 standby slot rotation via API")
     ap.add_argument("--config", default=str(Path(__file__).resolve().parent.parent / "cluster_config.json"))
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--list-slots", action="store_true", help="List all machine_XX/slot_XX auth status & secret-safe proxy hashes (local read-only, $0)")
     ap.add_argument("--quota-check", action="store_true", help="Audit balance, spendLimit, live GPU stock & generate RunPod quota ticket")
     ap.add_argument("--target-gpus", type=int, default=120, help="Target GPU count for --quota-check calculation")
     ap.add_argument("--up", type=int, default=0, help="Spin up N pods in parallel (1..150) and auto-deploy")
+    ap.add_argument("--up-machine", default="", help="Launch + deploy 1 dedicated pod (`wm-{slot}`) for a specific machine_XX (auto-cleans orphans)")
+    ap.add_argument("--down-machine", default="", help="Backup slot & terminate ONLY 1 specific machine_XX pod (sibling pods untouched)")
+    ap.add_argument("--swap-machine", default="", help="Atomic 1:1 failover `old_machine:new_machine` (backup+terminate old FIRST, then launch+deploy new)")
+    ap.add_argument("--require-auth", action="store_true", help="For --up-machine: terminate pod if auth_ready=false after deploy")
+    ap.add_argument("--allow-unproxied", action="store_true", help="Allow --swap-machine to pick an agy OAuth slot without static_isp_proxy (NOT recommended)")
+    ap.add_argument("--wait-sec", type=int, default=240, help="Direct TCP SSH wait timeout in seconds for --up-machine/--swap-machine")
     ap.add_argument("--gpu", default="", help="Optional explicit RunPod gpuTypeId")
     ap.add_argument("--cloud-type", choices=["SECURE", "COMMUNITY", "ALL"], default="SECURE", help="Use ALL for 100+ burst multi-cloud mixing")
     ap.add_argument("--max-price", type=float, default=1.25, help="Max $/hr per single-GPU pod")
@@ -517,6 +1055,10 @@ def main():
     args = ap.parse_args()
 
     cfg_path = Path(args.config).resolve()
+    if args.list_slots:
+        cmd_list_slots(cfg_path)
+        return
+
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     api_key = cfg.get("runpod_api_key", "").strip()
     if not api_key:
@@ -528,6 +1070,45 @@ def main():
         cmd_create_volume(api_key, cfg_path, args.create_volume.strip(), args.volume_size_gb, args.volume_dc.strip())
     elif args.quota_check:
         cmd_quota_check(api_key, cfg_path, target_gpus=args.target_gpus)
+    elif args.swap_machine.strip():
+        pair = args.swap_machine.strip()
+        if ":" not in pair:
+            raise SystemExit("`--swap-machine` expects `old_machine:new_machine` (e.g. machine_01:machine_11)")
+        old_n, new_n = [x.strip() for x in pair.split(":", 1)]
+        cmd_swap_machine(
+            api_key,
+            cfg_path,
+            old_n,
+            new_n,
+            gpu_id_override=args.gpu,
+            cloud_type=args.cloud_type,
+            max_price=args.max_price,
+            min_vcpu=args.min_vcpu,
+            min_memory_gb=args.min_memory,
+            network_volume_id=args.network_volume_id.strip(),
+            skip_backup=args.skip_backup,
+            skip_deploy=args.skip_deploy,
+            wait_sec=args.wait_sec,
+            require_auth=True,
+            allow_unproxied=args.allow_unproxied,
+        )
+    elif args.up_machine.strip():
+        cmd_up_machine(
+            api_key,
+            cfg_path,
+            args.up_machine.strip(),
+            gpu_id_override=args.gpu,
+            cloud_type=args.cloud_type,
+            max_price=args.max_price,
+            min_vcpu=args.min_vcpu,
+            min_memory_gb=args.min_memory,
+            network_volume_id=args.network_volume_id.strip(),
+            skip_deploy=args.skip_deploy,
+            wait_sec=args.wait_sec,
+            require_auth=args.require_auth,
+        )
+    elif args.down_machine.strip():
+        cmd_down_machine(api_key, cfg_path, args.down_machine.strip(), skip_backup=args.skip_backup)
     elif args.up > 0:
         cmd_up(
             api_key, cfg_path, args.up, args.gpu, args.skip_deploy,

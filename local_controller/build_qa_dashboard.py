@@ -179,6 +179,7 @@ def collect_records(
 ) -> tuple[list[dict], dict]:
     records: dict[str, dict] = {}
     machines_meta: list[dict] = []
+    rotations_meta: list[dict] = []
     batch_stats: dict = {}
 
     def _ensure(sid: str) -> dict:
@@ -252,6 +253,17 @@ def collect_records(
                     rec["_qa_dir"] = Path(r["qa_meta_dir"])
             for mr in conn.execute("SELECT * FROM machines ORDER BY name ASC"):
                 machines_meta.append(dict(mr))
+            has_rot = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rotation_events'"
+            ).fetchone()
+            if has_rot:
+                for rr in conn.execute(
+                    "SELECT id, ts, old_machine, old_slot, new_machine, new_slot, reason, success, detail "
+                    "FROM rotation_events ORDER BY id DESC LIMIT 100"
+                ):
+                    rd = dict(rr)
+                    rd["success"] = bool(rd["success"])
+                    rotations_meta.append(rd)
             sr = conn.execute("SELECT value FROM batch_meta WHERE key='started_at'").fetchone()
             if sr:
                 batch_stats["started_at"] = float(sr["value"])
@@ -470,6 +482,7 @@ def collect_records(
         "total_clips": len(items),
         "total_video_sec": round(sum(float(x["video_duration_sec"] or 0.0) for x in items), 1),
         "machines": machines_meta,
+        "rotations": rotations_meta,
         "started_at": batch_stats.get("started_at"),
     }
     return items, meta
@@ -525,6 +538,11 @@ HTML_TEMPLATE = r"""<!doctype html>
   .mchip { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; color: var(--muted); }
   .mchip b { color: var(--text); }
   .mchip.ONLINE { border-color: #1e4d34; } .mchip.COOLDOWN { border-color: #78350f; color: #fcd34d; } .mchip.OFFLINE { border-color: #7f1d1d; color: #fca5a5; }
+  .rotations-bar { padding: 6px 20px 0; font-size: 11.5px; }
+  .rot-details { background: var(--panel); border: 1px solid #2b3a55; border-radius: 7px; padding: 5px 10px; color: var(--muted); }
+  .rot-details summary { cursor: pointer; color: #cbd5e1; user-select: none; }
+  .rot-list { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; max-height: 150px; overflow-y: auto; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+  .rot-ok { color: #86efac; } .rot-fail { color: #fca5a5; }
 
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; padding: 16px 20px; }
   .card { background: var(--panel); border: 1.5px solid var(--border); border-radius: 11px; overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, transform .12s; }
@@ -580,7 +598,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 <header>
   <div class="top-row">
     <div>
-      <h1>白模批量 QA 质检看板 <span class="badge-ver">V12.16 Offline</span></h1>
+      <h1>白模批量 QA 质检看板 <span class="badge-ver">V12.17 Offline</span></h1>
       <div class="meta-sub" id="metaSub"></div>
     </div>
     <div class="actions">
@@ -594,6 +612,7 @@ HTML_TEMPLATE = r"""<!doctype html>
 
 <section class="kpis" id="kpis"></section>
 <section class="machines-bar" id="machinesBar"></section>
+<section class="rotations-bar" id="rotationsBar" style="display:none"></section>
 
 <section class="toolbar">
   <div class="pills" id="filterPills"></div>
@@ -741,6 +760,25 @@ function renderHeader() {
       `<div class="mchip ${escHtml(m.status)}"><b>${escHtml(m.name)}</b> [${escHtml(m.slot||'-')}] ${escHtml(m.status)} · PASS ${m.completed_cnt} (捞回 ${m.rescue_pass_cnt||0}) · 429 ${m.rate_limit_hits||0}</div>`
     ).join('');
   } else mb.innerHTML = '';
+
+  const rb = document.getElementById('rotationsBar');
+  const rots = META.rotations || [];
+  if (rots.length) {
+    const okCnt = rots.filter(r => r.success).length;
+    const failCnt = rots.length - okCnt;
+    rb.style.display = 'block';
+    rb.innerHTML = `<details class="rot-details"><summary>🔄 <b>1:1 槽位轮换记录</b>：共 ${rots.length} 次（<span class="rot-ok">成功 ${okCnt}</span>${failCnt ? ` / <span class="rot-fail">失败 ${failCnt}</span>` : ''}）· 点击展开</summary><div class="rot-list">${
+      rots.map(r => {
+        const dt = r.ts ? new Date(r.ts * 1000).toLocaleString() : '-';
+        const from = r.old_machine ? `${r.old_machine}(${r.old_slot||'-'})` : '补位开机';
+        const to = r.new_machine ? `${r.new_machine}(${r.new_slot||'-'})` : '仅关机';
+        return `<div class="${r.success?'rot-ok':'rot-fail'}">[${escHtml(dt)}] ${r.success?'✓':'✗'} ${escHtml(from)} → ${escHtml(to)} · ${escHtml(r.reason||'')}${r.detail ? ' · ' + escHtml(r.detail) : ''}</div>`;
+      }).join('')
+    }</div></details>`;
+  } else {
+    rb.style.display = 'none';
+    rb.innerHTML = '';
+  }
 
   const defs = [
     ['all', `全部 (${ITEMS.length})`],
